@@ -515,17 +515,16 @@ async fn assignments_for_one_room_at_once_give_one_key() -> TestResult {
     let service = Service::switched_on()?;
     let stopped = {
         let serving = serve_beside(&host, service.places())?;
-        let gateway = &serving.gateway;
         eventually!(
             "the start never finished",
-            gateway.provenance_keys().is_ok()
+            serving.gateway.provenance_keys().is_ok()
         );
         let (one, other) = tokio::join!(
-            gateway.room_provenance_key(room(1), false),
-            gateway.room_provenance_key(room(1), false)
+            serving.gateway.room_provenance_key(room(1), false),
+            serving.gateway.room_provenance_key(room(1), false)
         );
         assert_eq!(one?, other?);
-        assert_eq!(rows(&gateway.store).await.len(), 1);
+        assert_eq!(rows(&serving.gateway.store).await.len(), 1);
         assert_eq!(service.count(is_reserve), 1);
         serving.stop().await
     };
@@ -541,12 +540,11 @@ async fn a_lost_connection_closes_and_a_new_start_opens() -> TestResult {
     let service = Service::switched_on()?;
     let stopped = {
         let serving = serve_beside(&host, service.places())?;
-        let gateway = &serving.gateway;
         eventually!(
             "the start never finished",
-            gateway.provenance_keys().is_ok()
+            serving.gateway.provenance_keys().is_ok()
         );
-        let key_id = gateway.room_provenance_key(room(1), false).await?;
+        let key_id = serving.gateway.room_provenance_key(room(1), false).await?;
 
         service.play(Box::new(|request, _| {
             if is_start(request) {
@@ -559,19 +557,22 @@ async fn a_lost_connection_closes_and_a_new_start_opens() -> TestResult {
         }));
         eventually!(
             "the lost connection was never noticed",
-            gateway.provenance_keys() == Err(Closed::Away)
+            serving.gateway.provenance_keys() == Err(Closed::Away)
         );
         assert_eq!(
-            gateway.room_provenance_key(room(1), false).await,
+            serving.gateway.room_provenance_key(room(1), false).await,
             Err(NoProvenanceKeyV1)
         );
 
         service.play(serve_all());
         eventually!(
             "the start never finished",
-            gateway.provenance_keys().is_ok()
+            serving.gateway.provenance_keys().is_ok()
         );
-        assert_eq!(gateway.room_provenance_key(room(1), false).await?, key_id);
+        assert_eq!(
+            serving.gateway.room_provenance_key(room(1), false).await?,
+            key_id
+        );
         assert_eq!(service.count(is_hand_out), 2);
         serving.stop().await
     };
@@ -627,13 +628,12 @@ async fn an_ended_retention_destroys_the_key_while_serving() -> TestResult {
     let service = Service::switched_on()?;
     let stopped = {
         let serving = serve_beside(&host, service.places())?;
-        let gateway = &serving.gateway;
         eventually!(
             "the start never finished",
-            gateway.provenance_keys().is_ok()
+            serving.gateway.provenance_keys().is_ok()
         );
-        let key_id = gateway.room_provenance_key(room(1), false).await?;
-        let other = gateway.room_provenance_key(room(2), false).await?;
+        let key_id = serving.gateway.room_provenance_key(room(1), false).await?;
+        let other = serving.gateway.room_provenance_key(room(2), false).await?;
         service.play(Box::new(|request, _| {
             if is_destroy(request) {
                 Turn::Say(Answer::DoesNotFit)
@@ -641,7 +641,7 @@ async fn an_ended_retention_destroys_the_key_while_serving() -> TestResult {
                 Turn::Serve
             }
         }));
-        let ended = end_retention(&gateway.store, room(1))
+        let ended = end_retention(&serving.gateway.store, room(1))
             .await
             .ok_or("not ended")?;
         let destroy = Request::Destroy {
@@ -651,15 +651,15 @@ async fn an_ended_retention_destroys_the_key_while_serving() -> TestResult {
         // A deletion that doesn't fit is asked for again, and its row waits.
         eventually!("it was not asked for again", service.count(is_destroy) > 1);
         assert!(service.asked().contains(&destroy));
-        assert!(states(&gateway.store)
+        assert!(states(&serving.gateway.store)
             .await
             .contains(&ResidentKeyStateV1::DestructionPending));
-        assert!(gateway.provenance_keys().is_ok());
+        assert!(serving.gateway.provenance_keys().is_ok());
 
         service.play(serve_all());
         eventually!(
             "the key was never destroyed",
-            states(&gateway.store)
+            states(&serving.gateway.store)
                 .await
                 .contains(&ResidentKeyStateV1::Destroyed)
         );
@@ -667,11 +667,14 @@ async fn an_ended_retention_destroys_the_key_while_serving() -> TestResult {
         assert!(service.holds(other)?);
 
         assert_eq!(
-            gateway.room_provenance_key(room(1), false).await,
+            serving.gateway.room_provenance_key(room(1), false).await,
             Err(NoProvenanceKeyV1)
         );
         assert_eq!(service.count(is_release), 1);
-        assert_eq!(gateway.room_provenance_key(room(2), false).await?, other);
+        assert_eq!(
+            serving.gateway.room_provenance_key(room(2), false).await?,
+            other
+        );
         serving.stop().await
     };
     stopped?;
@@ -895,7 +898,6 @@ async fn a_refused_start_is_recorded_and_told() -> TestResult {
     let refused = Err(Closed::Refused(ResidentStartRefusalV1::KeyFileLostOrOld));
     let stopped = {
         let serving = serve_beside(&host, service.places())?;
-        let gateway = &serving.gateway;
         for unreadable in [false, true] {
             if unreadable {
                 fs::write(service.key_file_path(), b"no key file")?;
@@ -906,9 +908,9 @@ async fn a_refused_start_is_recorded_and_told() -> TestResult {
                 "no new start was made",
                 service.count(is_start) > starts + 1
             );
-            eventually!("no refusal", gateway.provenance_keys() == refused);
+            eventually!("no refusal", serving.gateway.provenance_keys() == refused);
             for _ in 0..20 {
-                assert_eq!(gateway.provenance_keys(), refused);
+                assert_eq!(serving.gateway.provenance_keys(), refused);
                 tokio::time::sleep(TICK / 4).await;
             }
         }
@@ -916,7 +918,7 @@ async fn a_refused_start_is_recorded_and_told() -> TestResult {
             ResidentChannelRefusalV1::KeyFileLostOrOld
         )));
         assert_eq!(
-            gateway.room_provenance_key(room(1), false).await,
+            serving.gateway.room_provenance_key(room(1), false).await,
             Err(NoProvenanceKeyV1)
         );
         assert_eq!(serving.status_of("/health").await?, StatusCode::OK);
@@ -948,10 +950,12 @@ async fn a_host_without_provenance_keys_serves() -> TestResult {
     ] {
         let stopped = {
             let serving = serve_beside(&host, places)?;
-            let gateway = &serving.gateway;
-            eventually!("another state", gateway.provenance_keys() == Err(closed));
+            eventually!(
+                "another state",
+                serving.gateway.provenance_keys() == Err(closed)
+            );
             assert_eq!(
-                gateway.room_provenance_key(room(1), false).await,
+                serving.gateway.room_provenance_key(room(1), false).await,
                 Err(NoProvenanceKeyV1)
             );
             assert_eq!(serving.status_of("/health").await?, StatusCode::OK);
@@ -1065,6 +1069,7 @@ async fn an_answer_to_another_question_ends_the_connection() -> TestResult {
     );
     drop(link);
     gateway.shutdown().await?;
+    drop(gateway);
     Ok(())
 }
 

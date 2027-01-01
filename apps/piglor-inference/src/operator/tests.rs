@@ -32,7 +32,6 @@ const CREDENTIAL: &str = "pigloros.provenance-keys";
 const OLD_CREDENTIAL: &str = "pigloros.provenance-keys.old";
 /// 2027-01-15 08:00:00 UTC.
 const NOW: WallTime = WallTime::from_micros(1_800_000_000_000_000);
-const TYPE_IT: &str = "Type the private recovery key (spaces don't matter): ";
 const IN_PLACE: &str =
     "The new credential has to be put in place before the service starts; the script does that.";
 const NO_PROVEN: &str = "No proven backup of the provenance key file. If the key file is lost, the records of rooms with model residents can't be checked any more.";
