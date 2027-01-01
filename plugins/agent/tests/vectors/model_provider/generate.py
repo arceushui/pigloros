@@ -550,9 +550,25 @@ def state_vectors():
     return output
 
 
+def observation_snapshot():
+    """The `OBS1` of one present `OBR1` record, as the trusted host writes it."""
+    value = b"one observed value"
+    record = [b"OBR1", 1, RESIDENT, "projection.profile", "profile.preferences", 0]
+    record += [digest(value), TIMELINE, 7, "profile.v1"]
+    record += [fill(3), fill(4), fill(5), fill(6)]
+    record.append(domain_digest(b"PiglorOS.ObservationRecord.v1\0", record))
+    principal = [b"PRN1", 1, fill(7, 16), "host.test"]
+    snapshot = [b"OBS1", 1, principal, RESIDENT, PLUGIN, fill(0x22, 16)]
+    snapshot += [TIMELINE, 7, TIMELINE, 9, fill(0x23), fill(0x24), [fill(0x25)]]
+    snapshot += [fill(0x26), fill(0x27), 0, fill(0x28), fill(0x29), fill(6)]
+    snapshot += [[cbor(record)], [[digest(value), value]], None, fill(0x2A)]
+    snapshot.append(domain_digest(b"PiglorOS.ObservationSnapshot.v1\0", snapshot))
+    return cbor(snapshot)
+
+
 def framing_vectors(prompt_root, mac1, made):
     """One PIR1 and RCK1 pair whose every digest is computed from plaintexts."""
-    observation = b"observation plaintext"
+    observation = observation_snapshot()
     prompt = "You are Ada."
     # Given out of order; the list is encoded in order.
     answers = sorted([[FRIEND, 1, 16, True], [RESIDENT, 3, 32, False]])
@@ -607,6 +623,7 @@ def framing_vectors(prompt_root, mac1, made):
         SEED_DRAW,
     ]
     return {
+        "observation": observation,
         "observation_digest": observation_digest,
         "state_digest": state_digest,
         "prompt_digest": prompt_digest,

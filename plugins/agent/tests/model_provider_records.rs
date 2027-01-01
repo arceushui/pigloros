@@ -1143,7 +1143,10 @@ fn a_render_result_agrees_with_its_reason() {
         fields.result = rendered(words(), None);
     });
     record_refused(render_fields(), |fields| {
-        fields.result = rendered(words(), Some(local(Some([1; 32]), vec![])));
+        fields.result = rendered(
+            words(),
+            Some(local(Some([1; 32]), vec![answered_attempt(0)])),
+        );
     });
     let one_bucket = patched(&golden_bytes("record_withheld"), &[8, 1, 4], Value::Null);
     assert!(DecisionRecordV2::decode(&one_bucket).is_err());
@@ -1162,7 +1165,7 @@ fn a_choice_needs_its_digest_provider_and_weight_vector() {
     });
     record_refused(decision_fields(), |fields| fields.result.provider = None);
     record_refused(decision_fields(), |fields| {
-        fields.result = decided(chosen(), Some(local(None, vec![])));
+        fields.result = decided(chosen(), Some(local(None, vec![answered_attempt(0)])));
     });
     record_refused(decision_fields(), |fields| {
         fields.result = rendered(words(), Some(hosted(vec![])));
@@ -1173,7 +1176,7 @@ fn a_choice_needs_its_digest_provider_and_weight_vector() {
                 choice: choice(),
                 confidence: confidence(0),
             },
-            Some(local(Some([1; 32]), vec![])),
+            Some(local(Some([1; 32]), vec![answered_attempt(0)])),
         );
         fields.response_digest = Some(
             ProviderDecisionV2::Answer {
@@ -1217,6 +1220,87 @@ fn local_attempts_are_numbered_from_zero_and_at_most_four() {
             "{ordinals:?}"
         );
     }
+}
+
+/// A decision, or a render withheld or made, on the local provider.
+fn admits_local(outcome: ProviderOutcomeV2, attempts: Vec<LocalAttemptRecordV1>) -> bool {
+    let mut fields = match outcome {
+        ProviderOutcomeV2::Decision(_) => decision_fields(),
+        ProviderOutcomeV2::Render(_) => render_fields(),
+    };
+    let chosen_digest = golden_digest("weight_vector_digest");
+    let weight_vector = (outcome == ProviderOutcomeV2::Decision(chosen())).then_some(chosen_digest);
+    if let ProviderOutcomeV2::Decision(DecisionOutcomeV2::NoAction(reason)) = &outcome {
+        let refused = *reason == provider(DecisionNoActionCodeV1::ResponseValueInvalid);
+        fields.response_digest = refused.then_some([0x0C; 32]);
+    }
+    fields.result = ProviderResultV2 {
+        outcome,
+        provider: Some(local(weight_vector, attempts)),
+    };
+    sent(fields)
+        .map(|kept| assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept)))
+        .is_ok()
+}
+
+const fn withheld(reason: ModelNoActionV2) -> ProviderOutcomeV2 {
+    ProviderOutcomeV2::Render(RenderOutcomeV2::Withheld { reason, made: None })
+}
+
+const fn unmade(reason: ModelNoActionV2) -> ProviderOutcomeV2 {
+    ProviderOutcomeV2::Decision(DecisionOutcomeV2::NoAction(reason))
+}
+
+#[test]
+fn a_local_result_is_that_of_its_last_attempt() {
+    use LocalAttemptOutcomeV1::{Answered, EngineError, Late, OutOfMemory, RefusedByHostCheck};
+    let unavailable = provider(DecisionNoActionCodeV1::ProviderUnavailable);
+    let invalid = provider(DecisionNoActionCodeV1::ResponseValueInvalid);
+    let choice = ProviderOutcomeV2::Decision(chosen());
+    let made = ProviderOutcomeV2::Render(words());
+    // For each last outcome: choice, words, reason 1, reason 9, render reason 9.
+    for (last, admitted) in [
+        (Answered, [true, true, true, false, true]),
+        (EngineError, [false, false, true, false, true]),
+        (OutOfMemory, [false, false, true, false, true]),
+        (Late, [false, false, true, false, true]),
+        (RefusedByHostCheck, [false, false, false, true, true]),
+    ] {
+        let results = [
+            choice.clone(),
+            made.clone(),
+            unmade(unavailable),
+            unmade(invalid),
+            withheld(invalid),
+        ];
+        let attempts = vec![answered_attempt(0), local_attempt(1, last, true, None)];
+        assert_eq!(
+            results.map(|result| admits_local(result, attempts.clone())),
+            admitted,
+            "{last:?}"
+        );
+        assert!(admits_local(unmade(ModelNoActionV2::GateBlocked), attempts));
+    }
+    assert!(!admits_local(choice, vec![]));
+    assert!(!admits_local(made, vec![]));
+    assert!(admits_local(unmade(invalid), vec![]));
+}
+
+#[test]
+fn a_local_result_ran_on_what_its_last_attempt_ran_on() {
+    let choice = ProviderOutcomeV2::Decision(chosen());
+    let with = |change: fn(&mut LocalAttemptRecordV1)| {
+        let mut last = answered_attempt(1);
+        change(&mut last);
+        admits_local(choice.clone(), vec![failed_attempt(), last])
+    };
+    assert!(with(|_| ()));
+    assert!(with(|last| last.loaded_weights_digest = None));
+    assert!(!with(|last| last.loaded_weights_digest = Some([1; 32])));
+    assert!(!with(|last| last.mee1_digest = [1; 32]));
+    let mut earlier = failed_attempt();
+    earlier.mee1_digest = [1; 32];
+    assert!(admits_local(choice, vec![earlier, answered_attempt(1)]));
 }
 
 #[test]

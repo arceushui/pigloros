@@ -4,8 +4,8 @@ use super::choice::{ModelChoiceV1, ModelConfidenceV1, ProviderDecisionV2};
 use super::model::RequestKindV1;
 use super::recording::EmbeddedRecordV1;
 use super::wire::{
-    bytes_of, canonical, domain_hash, encoded, int_of, record_start, write_list, write_null,
-    write_optional, write_optional_digest, Decoded, Fields,
+    bytes_of, canonical, domain_hash, int_of, record_start, write_list, write_null, write_optional,
+    write_optional_digest, Decoded, Fields,
 };
 use super::{write_array, write_bytes, write_uint, AgentDecisionError, DecisionNoActionCodeV1};
 use ciborium::value::Value;
@@ -111,6 +111,14 @@ impl LocalAttemptRecordV1 {
 
     fn write(&self, output: &mut Vec<u8>) {
         output.extend(self.encode());
+    }
+
+    /// Whether the attempt ran on what a record reports as used.
+    fn ran_on(&self, loaded_weights_digest: [u8; 32], mee1_digest: [u8; 32]) -> bool {
+        self.mee1_digest == mee1_digest
+            && self
+                .loaded_weights_digest
+                .is_none_or(|loaded| loaded == loaded_weights_digest)
     }
 
     fn read(value: Value) -> Decoded<Self> {
@@ -441,6 +449,37 @@ impl ProviderOutcomeV2 {
         }
     }
 
+    /// Whether this can be the result of a local attempt that ended `last`: a
+    /// choice or words need an answer, and a decision tells a refused host
+    /// check from an unavailable provider.
+    fn can_follow(&self, last: LocalAttemptOutcomeV1) -> bool {
+        let refused = last == LocalAttemptOutcomeV1::RefusedByHostCheck;
+        match self {
+            Self::Decision(DecisionOutcomeV2::NoAction(ModelNoActionV2::Provider(code))) => {
+                match code {
+                    DecisionNoActionCodeV1::ProviderUnavailable => !refused,
+                    DecisionNoActionCodeV1::ResponseValueInvalid => refused,
+                    _ => true,
+                }
+            }
+            _ => self.reason().is_some() || last == LocalAttemptOutcomeV1::Answered,
+        }
+    }
+
+    /// Whether this is the result of `last`, the last local attempt, on what
+    /// the record reports as used. A choice or words need an attempt.
+    fn is_result_of(
+        &self,
+        last: Option<&LocalAttemptRecordV1>,
+        loaded_weights_digest: [u8; 32],
+        mee1_digest: [u8; 32],
+    ) -> bool {
+        last.map_or_else(
+            || self.reason().is_some(),
+            |last| last.ran_on(loaded_weights_digest, mee1_digest) && self.can_follow(last.outcome),
+        )
+    }
+
     fn admits_digest(&self, response_digest: Option<[u8; 32]>) -> bool {
         match self {
             Self::Decision(outcome) => {
@@ -496,8 +535,9 @@ impl ProviderReportV2 {
         match self {
             Self::Local {
                 weight_vector_digest,
+                loaded_weights_digest,
+                mee1_digest,
                 attempts,
-                ..
             } => {
                 weight_vector_digest.is_some() == confidence.is_some()
                     && confidence.is_none_or(|confidence| confidence.get() > 0)
@@ -506,6 +546,7 @@ impl ProviderReportV2 {
                         .iter()
                         .zip(0..)
                         .all(|(attempt, ordinal)| attempt.ordinal == ordinal)
+                    && outcome.is_result_of(attempts.last(), *loaded_weights_digest, *mee1_digest)
             }
             Self::Hosted { attempts, .. } => {
                 attempts.len() <= MAX_ATTEMPTS
@@ -587,12 +628,6 @@ pub struct ProviderResultV2 {
 }
 
 impl ProviderResultV2 {
-    /// The canonical `result` item, without the attempts.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        encoded(|output| self.write(output))
-    }
-
     /// Whether the record of a slot of `kind` may hold this result.
     pub(super) fn agrees(&self, kind: RequestKindV1, response_digest: Option<[u8; 32]>) -> bool {
         let presence = self
