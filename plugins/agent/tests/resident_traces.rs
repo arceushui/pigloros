@@ -5,10 +5,11 @@ include!("resident_support/shared.rs");
 include!("resident_support/rooms.rs");
 
 use pos_core::ids::EntityId;
+use pos_plugin_agent::protocol::choice::SpeechKindV1;
 use pos_plugin_agent::protocol::content::{ContentValueV1, ObservedItemV1};
 use pos_plugin_agent::protocol::result::ModelNoActionV2;
 use pos_plugin_agent::protocol::state::StateRecordV1;
-use pos_plugin_agent::resident::act::{ResidentHistoryV1, SpeechActV1, SpeechKindV1};
+use pos_plugin_agent::resident::act::{ResidentHistoryV1, SpeechActV1};
 use pos_plugin_agent::resident::speech::{check_commit, resident_catalogue};
 use pos_plugin_agent::resident::step::resident_step;
 use pos_plugin_agent::resident::ResidentRoomV1;

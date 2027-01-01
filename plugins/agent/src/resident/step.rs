@@ -1,8 +1,9 @@
 //! What a resident keeps: memory, goals and friendships that fade.
 
-use super::act::{Dialogue, ResidentHistoryV1, SpeechActV1, SpeechKindV1};
+use super::act::{Dialogue, ResidentHistoryV1, SpeechActV1};
 use super::rules::ResidentRulesV1;
 use super::ResidentRoomV1;
+use crate::protocol::choice::SpeechKindV1;
 use crate::protocol::content::{
     ContentValueV1, GoalV1, MemoryEntryV1, ObservedItemV1, RelationshipV1, ResidentStateV1,
 };
@@ -207,15 +208,13 @@ impl<'a> Dialogue<'a> {
     /// greetings the later, and the resident's own where they share a Tick.
     fn counted_at(&self, said: &'a SpeechActV1) -> Option<&'a SpeechActV1> {
         let order = |act: &SpeechActV1| (act.tick, act.actor == self.resident);
-        self.response(said)
-            .filter(|reply| reply.kind != SpeechKindV1::Refuse)
-            .map(|reply| {
-                if self.crossed(said, reply) && order(said) > order(reply) {
-                    said
-                } else {
-                    reply
-                }
-            })
+        self.response(said).map(|reply| {
+            if self.crossed(said, reply) && order(said) > order(reply) {
+                said
+            } else {
+                reply
+            }
+        })
     }
 
     /// What `act` adds to the resident's trust in and affinity for the other.

@@ -5,6 +5,7 @@ include!("resident_support/shared.rs");
 include!("resident_support/rooms.rs");
 
 use pos_core::ids::EntityId;
+use pos_plugin_agent::protocol::choice::SpeechKindV1;
 use pos_plugin_agent::protocol::content::{
     ContentValueV1, GoalV1, MemoryEntryV1, ObservedItemV1, RelationshipV1,
 };
@@ -14,7 +15,7 @@ use pos_plugin_agent::protocol::state::{
     StateRelationshipV1,
 };
 use pos_plugin_agent::protocol::AgentDecisionError;
-use pos_plugin_agent::resident::act::{ResidentHistoryV1, SpeechActV1, SpeechKindV1};
+use pos_plugin_agent::resident::act::{ResidentHistoryV1, SpeechActV1};
 use pos_plugin_agent::resident::speech::resident_catalogue;
 use pos_plugin_agent::resident::step::{faded, prompt_memory, prompt_state, resident_step};
 use pos_plugin_agent::resident::ResidentRoomV1;
@@ -310,15 +311,54 @@ fn a_full_memory_takes_sixteen_new_keys_in_one_step() {
         })
         .collect();
     let event = resident_step(&town(), &full, 5, &facts).test_ok().test_ok();
-    assert_eq!(event.fields().set_memory.len(), 16);
-    assert_eq!(event.fields().removed_memory.len(), 16);
+    // The scores tie, so the key digests choose which are kept and dropped.
+    let taken = last_integers(event.fields().set_memory.iter().map(|entry| &entry.key));
+    assert_eq!(
+        taken,
+        [0, 1, 2, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    );
+    let dropped = last_integers(event.fields().removed_memory.iter());
+    assert_eq!(
+        dropped,
+        [1, 3, 7, 11, 16, 17, 19, 20, 24, 27, 32, 38, 43, 47, 57, 58]
+    );
     let next = event.apply(&full).test_ok();
-    let new = next
-        .fields()
-        .memory
-        .iter()
-        .filter(|entry| entry.salience == 120);
-    assert_eq!((next.fields().memory.len(), new.count()), (64, 16));
+    assert_eq!(next.fields().memory.len(), 64);
+}
+
+/// The integers that end `keys`, ascending.
+fn last_integers<'a>(keys: impl Iterator<Item = &'a MemoryKeyV1>) -> Vec<i64> {
+    let mut integers: Vec<i64> = keys
+        .filter_map(|key| match key.values.last() {
+            Some(&ContentValueV1::Integer(value)) => Some(value),
+            _ => None,
+        })
+        .collect();
+    integers.sort_unstable();
+    integers
+}
+
+#[test]
+fn salience_stops_at_its_cap() {
+    let entry = StateMemoryV1 {
+        key: MemoryKeyV1 {
+            kind: 1,
+            values: vec![
+                ContentValueV1::Entity(a()),
+                ContentValueV1::Entity(r()),
+                ContentValueV1::Code(2),
+            ],
+        },
+        salience: (1 << 30) - 5,
+        tick: 0,
+    };
+    let start = state(StateRecordFieldsV1 {
+        memory: vec![entry],
+        ..fields(r())
+    });
+    let next = after(&town(), &start, 5, &[act(4, a(), r(), Ask, Some(2), None)]);
+    let salience = next.fields().memory.first().map(|entry| entry.salience);
+    assert_eq!(salience, Some(1 << 30));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! The speech acts of act table version 1 and a resident's history of them.
 
 use super::ResidentRoomV1;
-use crate::protocol::choice::WAIT_ACT_KIND;
+use crate::protocol::choice::{SpeechKindV1, WAIT_ACT_KIND};
 use crate::protocol::content::{
     CatalogueEntryV1, ContentActV1, ContentReferenceV1, ContentValueV1, ObservedItemV1,
 };
@@ -10,34 +10,7 @@ use pos_core::ids::EntityId;
 
 const INCONSISTENT: AgentDecisionError = AgentDecisionError::InconsistentModelRecord;
 
-/// A kind of speech act, numbered as act table version 1 numbers it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SpeechKindV1 {
-    Greet = 1,
-    Ask = 2,
-    Tell = 3,
-    Offer = 4,
-    Accept = 5,
-    Refuse = 6,
-    Leave = 7,
-}
-
 impl SpeechKindV1 {
-    const ALL: [Self; 7] = [
-        Self::Greet,
-        Self::Ask,
-        Self::Tell,
-        Self::Offer,
-        Self::Accept,
-        Self::Refuse,
-        Self::Leave,
-    ];
-
-    #[must_use]
-    pub const fn code(self) -> u16 {
-        self as u16
-    }
-
     /// Whether an act of this kind is about a topic.
     const fn has_topic(self) -> bool {
         !matches!(self, Self::Greet | Self::Leave)
@@ -118,21 +91,25 @@ impl SpeechActV1 {
             [ContentValueV1::Integer(at)] => Some(u64::try_from(*at).map_err(|_| INCONSISTENT)?),
             _ => return Err(INCONSISTENT),
         };
-        let kind = SpeechKindV1::ALL
-            .into_iter()
-            .find(|kind| kind.code() == act.kind)
-            .filter(|kind| kind.has_topic() == topic.is_some() && kind.may_name(names.is_some()));
-        match (kind, act.target, act.reference) {
-            (Some(kind), Some(ContentReferenceV1::Entity(target)), None) => Ok(Self {
-                tick,
-                actor,
-                target,
-                kind,
-                topic,
-                names,
-            }),
+        match (SpeechKindV1::from_code(act.kind), act.target, act.reference) {
+            (Some(kind), Some(ContentReferenceV1::Entity(target)), None) => {
+                let said = Self {
+                    tick,
+                    actor,
+                    target,
+                    kind,
+                    topic,
+                    names,
+                };
+                said.is_well_formed().then_some(said).ok_or(INCONSISTENT)
+            }
             _ => Err(INCONSISTENT),
         }
+    }
+
+    /// Whether the act has the topic and the name its kind allows.
+    pub(super) const fn is_well_formed(&self) -> bool {
+        self.kind.has_topic() == self.topic.is_some() && self.kind.may_name(self.names.is_some())
     }
 
     fn content_with(&self, topic: Option<u16>) -> ContentActV1 {
@@ -196,7 +173,8 @@ impl ResidentHistoryV1 {
     /// # Errors
     ///
     /// Returns [`AgentDecisionError::InconsistentModelRecord`] for an act that
-    /// is no speech act, or one the resident neither did nor was the target of.
+    /// is no speech act, one the resident neither did nor was the target of, or
+    /// a second act by one participant in one Tick.
     pub fn try_new(
         resident: EntityId,
         items: &[ObservedItemV1],
@@ -215,7 +193,11 @@ impl ResidentHistoryV1 {
             }
         }
         acts.sort_by_key(|act| (act.tick, act.actor));
-        Ok(Self { resident, acts })
+        // An answer names an act by its actor and Tick, so that names one act.
+        acts.windows(2)
+            .all(|pair| (pair[0].tick, pair[0].actor) != (pair[1].tick, pair[1].actor))
+            .then_some(Self { resident, acts })
+            .ok_or(INCONSISTENT)
     }
 
     #[must_use]

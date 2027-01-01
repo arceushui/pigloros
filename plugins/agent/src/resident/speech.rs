@@ -1,8 +1,8 @@
 //! Who may say what: the catalogue of one request and the check at commit.
 
-use super::act::{Dialogue, ResidentHistoryV1, SpeechActV1, SpeechKindV1};
+use super::act::{Dialogue, ResidentHistoryV1, SpeechActV1};
 use super::ResidentRoomV1;
-use crate::protocol::choice::WAIT_ACT_KIND;
+use crate::protocol::choice::{SpeechKindV1, WAIT_ACT_KIND};
 use crate::protocol::content::{CatalogueEntryV1, ContentActV1};
 use crate::protocol::result::ModelNoActionV2;
 use pos_core::ids::EntityId;
@@ -49,14 +49,16 @@ pub fn resident_catalogue(
 /// # Errors
 ///
 /// Returns [`ModelNoActionV2::ExchangeClosed`] where the act has no place any
-/// more, or [`ModelNoActionV2::TargetCap`] for a starting act at the cap.
+/// more or is none the resident could have chosen, or
+/// [`ModelNoActionV2::TargetCap`] for a starting act at the cap.
 pub fn check_commit(
     room: &ResidentRoomV1,
     history: &ResidentHistoryV1,
     act: &SpeechActV1,
 ) -> Result<(), ModelNoActionV2> {
     let dialogue = history.dialogue(room, act.target);
-    if !dialogue.has_place(act) {
+    let own = act.actor == history.resident() && act.is_well_formed();
+    if !own || !dialogue.has_place(act) {
         return Err(ModelNoActionV2::ExchangeClosed);
     }
     if act.starts() && dialogue.capped(act.tick) {

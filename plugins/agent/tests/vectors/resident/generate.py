@@ -98,7 +98,7 @@ def named_tick(names):
 
 
 def refusal(town, tick, dropped):
-    """ADR-046 reason 17 for the cap alone, else 18."""
+    """Reason 17 for the cap alone, else 18."""
     _, _, actor, target, kind, topic, names = dropped
     starting = kind in speech_model.START and names is None
     if not starting or town.said_lately(tick, actor, target, kind, topic):

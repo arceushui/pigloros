@@ -4,6 +4,7 @@
 include!("resident_support/shared.rs");
 
 use pos_core::ids::EntityId;
+use pos_plugin_agent::protocol::choice::SpeechKindV1;
 use pos_plugin_agent::protocol::content::{
     CatalogueEntryV1, ContentActV1, ContentObservationsV1, ContentReferenceV1, ContentRulesV1,
     ContentValueV1, EntityEntryV1, ObservedItemV1, PromptContentSectionsV1, PromptContentV1,
@@ -11,7 +12,7 @@ use pos_plugin_agent::protocol::content::{
 };
 use pos_plugin_agent::protocol::result::ModelNoActionV2;
 use pos_plugin_agent::protocol::AgentDecisionError;
-use pos_plugin_agent::resident::act::{ResidentHistoryV1, SpeechActV1, SpeechKindV1};
+use pos_plugin_agent::resident::act::{ResidentHistoryV1, SpeechActV1};
 use pos_plugin_agent::resident::speech::{check_commit, resident_catalogue};
 use pos_plugin_agent::resident::ResidentRoomV1;
 use SpeechKindV1::{Accept, Ask, Greet, Leave, Offer, Refuse, Tell};
@@ -227,8 +228,67 @@ fn a_waiting_offer_is_not_made_again_before_it_can_be_answered() {
         act(7, a(), b(), Accept, Some(1), Some(2)),
         act(9, a(), b(), Accept, Some(1), Some(1)),
     ];
-    assert!(!offers(&room, &acts, b(), a(), 14).contains(&"offer".to_owned()));
-    assert!(offers(&room, &acts, b(), a(), 15).contains(&"offer".to_owned()));
+    let offer = "offer".to_owned();
+    for tick in 3..=14 {
+        assert!(
+            !offers(&room, &acts, b(), a(), tick).contains(&offer),
+            "{tick}"
+        );
+    }
+    assert!(offers(&room, &acts, b(), a(), 15).contains(&offer));
+}
+
+#[test]
+fn an_offer_waiting_behind_an_open_question_is_not_made_again() {
+    let room = pair();
+    let acts = [
+        act(1, b(), a(), Offer, Some(1), None),
+        act(5, b(), a(), Ask, Some(1), None),
+    ];
+    let offer = "offer".to_owned();
+    for tick in 6..=10 {
+        assert!(
+            !offers(&room, &acts, b(), a(), tick).contains(&offer),
+            "{tick}"
+        );
+    }
+    assert!(offers(&room, &acts, b(), a(), 11).contains(&offer));
+}
+
+#[test]
+fn an_offer_does_not_wait_behind_a_question_asked_before_it() {
+    let room = pair();
+    let acts = [
+        act(1, b(), a(), Ask, Some(1), None),
+        act(2, b(), a(), Offer, Some(1), None),
+        act(5, a(), b(), Accept, Some(1), Some(1)),
+    ];
+    let accept = "accept@2".to_owned();
+    assert!(offers(&room, &acts, a(), b(), 6).contains(&accept));
+    assert!(!offers(&room, &acts, a(), b(), 7).contains(&accept));
+}
+
+#[test]
+fn a_talk_after_a_goodbye_takes_no_act_of_the_goodbyes_tick() {
+    let room = pair();
+    let leave = "leave".to_owned();
+    let bye = act(5, a(), b(), Leave, None, None);
+    let spoke = act(6, a(), b(), Tell, Some(1), None);
+    let together = [bye, act(5, b(), a(), Ask, Some(1), None), spoke];
+    assert!(!offers(&room, &together, a(), b(), 7).contains(&leave));
+    let later = [bye, act(6, b(), a(), Ask, Some(1), None), spoke];
+    assert!(offers(&room, &later, a(), b(), 7).contains(&leave));
+}
+
+#[test]
+fn an_answer_does_not_end_the_holding_back() {
+    let room = pair();
+    let acts = [
+        act(3, a(), b(), Ask, Some(1), None),
+        act(5, a(), b(), Leave, None, None),
+        act(7, b(), a(), Accept, Some(1), Some(3)),
+    ];
+    assert_eq!(offers(&room, &acts, a(), b(), 8), Vec::<String>::new());
 }
 
 #[test]
@@ -301,7 +361,7 @@ fn one_greeting_back_covers_every_greeting_before_it() {
     let back = act(6, b(), a(), Greet, None, Some(3));
     assert_eq!(check(&room, &acts, back), CLOSED);
     acts.truncate(2);
-    acts.push(act(3, a(), b(), Leave, None, None));
+    acts.push(act(3, b(), a(), Leave, None, None));
     assert_eq!(check(&room, &acts, back), CLOSED);
 }
 
@@ -514,6 +574,41 @@ fn a_history_holds_only_what_a_resident_did_or_heard() {
     };
     let history = ResidentHistoryV1::try_new(r(), &[fact]).test_ok();
     assert_eq!(history.acts(), []);
+}
+
+#[test]
+fn a_history_takes_one_act_by_one_participant_a_tick() {
+    let refused = Err(AgentDecisionError::InconsistentModelRecord);
+    let heard = [
+        act(1, a(), r(), Greet, None, None),
+        act(1, a(), r(), Ask, Some(1), None),
+    ];
+    let said = [
+        act(1, r(), a(), Greet, None, None),
+        act(1, r(), b(), Greet, None, None),
+    ];
+    for acts in [heard, said] {
+        let items = items_of(r(), &acts);
+        assert_eq!(ResidentHistoryV1::try_new(r(), &items), refused);
+    }
+}
+
+#[test]
+fn only_an_act_the_resident_could_have_chosen_commits() {
+    let room = pair();
+    let asked = [act(1, b(), a(), Ask, Some(1), None)];
+    for chosen in [
+        act(3, a(), b(), Accept, Some(1), None),
+        act(3, a(), b(), Refuse, Some(1), None),
+        act(3, a(), b(), Tell, Some(1), Some(1)),
+        act(3, a(), b(), Tell, None, None),
+        act(3, a(), b(), Greet, Some(1), None),
+    ] {
+        assert_eq!(check(&room, &asked, chosen), CLOSED, "{chosen:?}");
+    }
+    let told = act(3, a(), b(), Tell, Some(1), None);
+    assert_eq!(check(&room, &asked, told), Ok(()));
+    assert_eq!(check_commit(&room, &history(b(), &asked), &told), CLOSED);
 }
 
 /// The provisional range of the delay between a request and its commit.

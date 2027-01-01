@@ -74,7 +74,7 @@ const fn act(
     tick: u64,
     actor: pos_core::ids::EntityId,
     target: pos_core::ids::EntityId,
-    kind: pos_plugin_agent::resident::act::SpeechKindV1,
+    kind: pos_plugin_agent::protocol::choice::SpeechKindV1,
     topic: Option<u16>,
     names: Option<u64>,
 ) -> pos_plugin_agent::resident::act::SpeechActV1 {

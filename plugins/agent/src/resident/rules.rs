@@ -111,6 +111,9 @@ impl ResidentRulesV1 {
             ("resident_render_delay", 1..=8),
             ("resident_requests_per_tick", 1..=4),
             ("resident_state_events_per_cut", 1..=1),
+            ("resident_reorder_window", 0..=4),
+            ("resident_free_text", 0..=1),
+            ("resident_adult_only", 0..=1),
         ] {
             room.count(name, range)?;
         }
