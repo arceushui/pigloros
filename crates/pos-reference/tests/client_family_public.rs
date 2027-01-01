@@ -47,6 +47,13 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import client_cnr1, client_identity
 root = Path(sys.argv[2])
+for entry in client_identity.RECORDING:
+    path = root / entry
+    if (client_identity.ROOT / entry).is_dir():
+        path = path / "stand-in"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text("{}")
 source = client_identity.identity("command-line", None, root)["source_digest"]
 review = {"reviewer": "a test reviewer", "reviewer_id": "test/reviewer", "date": "a day",
           "cases_digest": client_identity.case_files_digest(root),
