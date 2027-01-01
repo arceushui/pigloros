@@ -42,7 +42,12 @@ impl MemoryKeyV1 {
         write_list(output, &self.values, ContentValueV1::write);
     }
 
-    /// The bytes entries are ordered by.
+    /// The bytes entries are ordered and told apart by: `[kind, values]`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        encoded(|output| self.write(output))
+    }
+
     fn write(&self, output: &mut Vec<u8>) {
         write_array(output, 2);
         self.write_elements(output);
@@ -420,20 +425,19 @@ impl ResidentStateEventV1 {
         if before.resident != event.resident {
             return Err(AgentDecisionError::InconsistentModelRecord);
         }
-        let key_bytes = |key: &MemoryKeyV1| encoded(|output| key.write(output));
         let mut memory: BTreeMap<_, _> = before
             .memory
             .iter()
-            .map(|entry| (key_bytes(&entry.key), entry))
+            .map(|entry| (entry.key.encode(), entry))
             .collect();
         for key in &event.removed_memory {
-            memory.remove(&key_bytes(key));
+            memory.remove(&key.encode());
         }
         memory.extend(
             event
                 .set_memory
                 .iter()
-                .map(|entry| (key_bytes(&entry.key), entry)),
+                .map(|entry| (entry.key.encode(), entry)),
         );
         let goals: BTreeMap<_, _> = before
             .goals
