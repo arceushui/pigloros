@@ -13,11 +13,11 @@ use std::sync::Arc;
 use pos_core::{AuthorityErrorV1, AuthorizationOutcomeV1, EntityId, EventId, Hash};
 use pos_plugin_society::{SocietyArea, SocietyAreaPlugin};
 use pos_runtime::{
-    HostCatalogueEntryV1, RoomInitialConditionV1, RoomParticipantKindV1, RoomParticipantV1,
-    RoomPluginRefV1, RoomRuleV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
-    ScenarioRoomErrorV1, ScenarioRoomInputV1,
+    HostCatalogueEntryV1, RoomInitialConditionV1, RoomKeyBackupV1, RoomParticipantKindV1,
+    RoomParticipantV1, RoomPluginRefV1, RoomRuleV1, ScenarioRoomCatalogueV1,
+    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomInputV1,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 use crate::{
@@ -179,6 +179,14 @@ struct WireInputV1 {
     initial_conditions: Vec<WireConditionV1>,
     governance_ref: String,
     privacy_export_ref: String,
+    #[serde(default, deserialize_with = "sent")]
+    resident_key_backup: Option<String>,
+}
+
+/// A member that was sent must carry a string: `null` is not the same as
+/// leaving the member out.
+fn sent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -267,13 +275,14 @@ impl WireInputV1 {
             .collect::<Option<Vec<_>>>();
         let refs =
             canonical_entity(&self.governance_ref).zip(canonical_entity(&self.privacy_export_ref));
+        let key_backup = RoomKeyBackupV1::from_member(self.resident_key_backup.as_deref()).ok();
         digest_bytes(&self.scheduler_seed)
             .zip(refs)
-            .zip(participants.zip(initial_conditions))
+            .zip(participants.zip(initial_conditions).zip(key_backup))
             .map(
                 |(
                     (scheduler_seed, (governance_ref, privacy_export_ref)),
-                    (participants, initial_conditions),
+                    ((participants, initial_conditions), resident_key_backup),
                 )| {
                     ScenarioRoomInputV1 {
                         schema_version: self.schema_version,
@@ -302,6 +311,7 @@ impl WireInputV1 {
                         initial_conditions,
                         governance_ref,
                         privacy_export_ref,
+                        resident_key_backup,
                     }
                 },
             )
@@ -725,7 +735,7 @@ fn descriptor_json(descriptor: &ScenarioRoomDescriptorV1) -> Value {
             })
         })
         .collect();
-    json!({
+    let body = json!({
         "room_id": descriptor.room_id().to_string(),
         "revision": descriptor.revision().get(),
         "schema_version": input.schema_version,
@@ -744,7 +754,17 @@ fn descriptor_json(descriptor: &ScenarioRoomDescriptorV1) -> Value {
         "plugin_composition_hash": hex(descriptor.plugin_composition_hash().as_bytes()),
         "rule_set_hash": hex(descriptor.rule_set_hash().as_bytes()),
         "descriptor_hash": hex(descriptor.descriptor_hash().as_bytes()),
-    })
+    });
+    with_key_backup(body, input.resident_key_backup)
+}
+
+/// `body` with the `resident_key_backup` member, which only a room that
+/// declines the backup has.
+fn with_key_backup(mut body: Value, key_backup: Option<RoomKeyBackupV1>) -> Value {
+    if let Some(key_backup) = key_backup {
+        body["resident_key_backup"] = Value::from(key_backup.as_str());
+    }
+    body
 }
 
 fn hex(bytes: &[u8]) -> String {
