@@ -104,7 +104,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn renumbers_colliding_raw_seqs_in_order() {
         // Two levels both have local seq=1: logical order must preserve segment order.
-        let mut out = vec![ev(b"parent", 1), ev(b"child", 1), ev(b"child", 2)];
+        let mut out = [ev(b"parent", 1), ev(b"child", 1), ev(b"child", 2)];
         renumber(0, &mut out[..1]);
         renumber(1, &mut out[1..]);
         let seqs: Vec<u64> = out.iter().map(|event| event.seq.as_u64()).collect();

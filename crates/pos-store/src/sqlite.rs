@@ -6419,8 +6419,12 @@ impl SqliteStore {
         if at_seq == Seq::ZERO {
             return Ok(hash);
         }
-        for event in
-            Self::read_unchecked_on(conn, timeline, SeqRange::bounded(Seq::from_u64(1), at_seq))?
+        // The hash checks the whole lineage and counts Events to the cut, as the
+        // protected Fork replay path does.
+        let cut = usize::try_from(at_seq.as_u64()).unwrap_or(usize::MAX);
+        for event in Self::read_unchecked_on(conn, timeline, SeqRange::all())?
+            .into_iter()
+            .take(cut)
         {
             hash = hasher.hash_event(&hash, event.id.to_string().as_bytes(), &event.payload);
         }
