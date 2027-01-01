@@ -40,8 +40,10 @@ The limits of "separately built":
 
 - The corpus profile of a client `CNR1` requires technical independence only.
 - The reviewer that a client `CNR1` names reviewed the client files, the case
-  files and the recording files: those that shape the transcripts and the
-  expected records. That review does not cover the evaluator.
+  files and the recording files: the test program that records the clients, the
+  host and confinement it sets up, and the contract, manifest and test vector it
+  reads. That review does not cover the Gateway or other product code, or the
+  evaluator.
 - A Claude model that also worked on the transcript checker and on the client
   case files wrote this declaration and the audit on 2027-01-01. Both were
   corrected on 2027-01-02 after a code review. It is not an independent audit.

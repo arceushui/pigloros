@@ -54,11 +54,21 @@ class Cases(unittest.TestCase):
         self.assertEqual(fixtures.cbor({"aa": None, "b": True}).hex(), "a26162f5626161f6")
 
 
+def stand_in_recording_files(root: Path) -> None:
+    """Give the tree under `root` one stand-in for every recording entry of this repository."""
+    for entry in client_identity.RECORDING:
+        directory = (client_identity.ROOT / entry).is_dir()
+        path = root / entry / "stand-in" if directory else root / entry
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+
+
 class Identity(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+        stand_in_recording_files(self.root)
         for name, content in [
             ("clients/clean-room-cli/pigloros.py", "start"),
             ("clients/clean-room-cli/pigloros_client/api.py", "api"),
@@ -138,8 +148,14 @@ class Identity(unittest.TestCase):
         declared = client_identity.declaration("command-line", source, self.root)
         self.assertEqual(declared["review"]["state"], "not yet reviewed")
 
+    def test_a_recording_entry_that_is_not_there_stops_the_digest(self) -> None:
+        (self.root / "deploy/web/client/manifest.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            client_identity.case_files_digest(self.root)
+
     def test_a_changed_recording_file_lapses_the_review(self) -> None:
         source = self.command_line()["source_digest"]
+        self.write("fixtures/client-conformance/cases.json", "{}")
         for name in [
             "apps/pos-cli/tests/web_browser.rs",
             "apps/pos-cli/tests/web_client/launch_path.rs",
@@ -311,6 +327,7 @@ class Cnr1(unittest.TestCase):
         cases = self.root / client_identity.CASES
         cases.mkdir(parents=True)
         (cases / "cases.json").write_text("{}", encoding="utf-8")
+        stand_in_recording_files(self.root)
         self.record([])
 
     def record(self, clients: list[str]) -> None:

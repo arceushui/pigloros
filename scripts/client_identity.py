@@ -35,10 +35,10 @@ COMMAND_LINE = "clients/clean-room-cli"
 WEB = "deploy/web/client"
 CASES = "fixtures/client-conformance"
 REVIEWS = f"{CASES}/reviews.json"
-# What shapes the main path's expected records and the transcripts beside the case files and the
-# client under review: the test program that drives both clients, the host it sets up, the shape
-# it confines them in, the contract it answers from, and the manifest that says what both are
-# granted.
+# The recording files, reviewed beside the case files and the client under review: the test
+# program that drives both clients and writes the main path's expected records, the host it sets
+# up, the shape it confines them in, the contract it answers from, the manifest that says what
+# both are granted, and a test vector. The Gateway and other product code are not among them.
 RECORDING = [
     "apps/piglor-gateway/src/test_composition.rs",
     "apps/piglor-gateway/src/test_composition",
@@ -106,10 +106,13 @@ def declaration(client: str, source_digest: str, root: Path) -> dict:
 
 
 def program_files(root: Path, folder: str, entries: list[str]) -> list[Path]:
-    """The files under `entries` of `folder`, without Python's caches."""
+    """The files under `entries` of `folder`, without Python's caches. An entry that is not there
+    is an error, not an empty one."""
     found = []
     for entry in entries:
         start = root / folder / entry
+        if not start.exists():
+            raise FileNotFoundError(start)
         found.extend([start] if start.is_file() else start.rglob("*"))
     return [each for each in found if each.is_file() and "__pycache__" not in each.parts]
 
