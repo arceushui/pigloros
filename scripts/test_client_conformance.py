@@ -26,12 +26,14 @@ class Cases(unittest.TestCase):
     def test_written_files_pass_the_check_and_a_changed_one_fails(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)
-            self.assertEqual(fixtures.main([], output), 0)
-            self.assertEqual(fixtures.main(["--check"], output), 0)
+            digests = output / "schema_digests.rs"
+            self.assertEqual(fixtures.main([], output, digests), 0)
+            self.assertEqual(fixtures.main(["--check"], output, digests), 0)
             (output / "denied/outcome.cbor").write_bytes(b"")
+            digests.write_bytes(b"")
             with contextlib.redirect_stderr(io.StringIO()) as said:
-                self.assertEqual(fixtures.main(["--check"], output), 1)
-            self.assertIn("denied/outcome.cbor", said.getvalue())
+                self.assertEqual(fixtures.main(["--check"], output, digests), 1)
+            self.assertIn("denied/outcome.cbor, schema_digests.rs", said.getvalue())
 
     def test_the_encoder_gives_the_deterministic_forms(self) -> None:
         # RFC 8949 appendix A and section 4.2.1.

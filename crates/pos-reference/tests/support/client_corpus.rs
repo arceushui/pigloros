@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use super::subject_crate::bounded_input::read_bounded;
 use super::subject_crate::client_family::{
     client_family_executor_v1, client_family_record_v1, ClientFamilyAdapterV1, CLIENT_CAPABILITY,
-    CLIENT_FAMILIES, CLIENT_FAMILY_SCHEMAS, CLIENT_PROVIDER_ID, CLIENT_PROVIDER_VERSION,
+    CLIENT_FAMILIES, CLIENT_PROVIDER_ID, CLIENT_PROVIDER_VERSION,
 };
 use super::subject_crate::client_transcript::{GatewayContractV1, MAX_TRANSCRIPT_BYTES};
 use super::subject_crate::evaluator::evaluate;
@@ -112,7 +112,7 @@ fn positive_record(request: &Request, mode: &str) -> TestResult<Vec<u8>> {
 fn families(request: &Request) -> TestResult<RealProviderFixtures> {
     let folder = request.cases.join("families");
     let mut members = Vec::new();
-    for (family, schema) in CLIENT_FAMILIES.into_iter().zip(CLIENT_FAMILY_SCHEMAS) {
+    for family in CLIENT_FAMILIES {
         let (case_id, oracle) = if family == "positive" {
             let case_id = format!("client-conformance-positive-{}", MODES[0]);
             (case_id, positive_record(request, MODES[0])?)
@@ -122,7 +122,7 @@ fn families(request: &Request) -> TestResult<RealProviderFixtures> {
         };
         members.push(RealFamilyMembers {
             case_id,
-            schema: schema.to_vec(),
+            schema: fs::read(folder.join(format!("{family}.schema.json")))?,
             payload: fs::read(folder.join(format!("{family}.payload.cbor")))?,
             evidence: EVIDENCE.to_vec(),
             oracle,

@@ -6,6 +6,8 @@
 //! `pigloros.client-family-outcome.v1`, `family` and `cases`, each an `id` and the case's
 //! canonical `outcome`.
 
+mod schema_digests;
+
 use std::collections::BTreeMap;
 
 use ciborium::value::Value;
@@ -39,19 +41,6 @@ pub const CLIENT_FAMILIES: [&str; 7] = [
     "downgrade",
     "independent-evaluation",
 ];
-/// The schema member of each family, which the executor declaration pins.
-pub const CLIENT_FAMILY_SCHEMAS: [&[u8]; 7] = [
-    include_bytes!("../../../fixtures/client-conformance/families/positive.schema.json"),
-    include_bytes!("../../../fixtures/client-conformance/families/denied.schema.json"),
-    include_bytes!("../../../fixtures/client-conformance/families/malformed.schema.json"),
-    include_bytes!("../../../fixtures/client-conformance/families/resource-exhaustion.schema.json"),
-    include_bytes!("../../../fixtures/client-conformance/families/deletion-redaction.schema.json"),
-    include_bytes!("../../../fixtures/client-conformance/families/downgrade.schema.json"),
-    include_bytes!(
-        "../../../fixtures/client-conformance/families/independent-evaluation.schema.json"
-    ),
-];
-
 const PAYLOAD_FORMAT: &str = "pigloros.client-family-payload.v1";
 const RECORD_FORMAT: &str = "pigloros.client-family-outcome.v1";
 
@@ -101,7 +90,7 @@ pub fn client_family_executor_v1(implementation_digest: [u8; 32]) -> FixtureExec
             abi_minor: 0,
         },
         subject_adapter: SubjectAdapterKind::ExportedArtifact,
-        schema_digests: CLIENT_FAMILY_SCHEMAS.map(|schema| *blake3::hash(schema).as_bytes()),
+        schema_digests: schema_digests::PINNED,
         implementation_digest,
         capability_ids: vec![CLIENT_CAPABILITY.to_owned()],
     }

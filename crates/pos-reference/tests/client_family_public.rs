@@ -10,7 +10,7 @@ use std::process::Command;
 use ciborium::value::Value;
 use pos_reference::client_family::{
     client_family_executor_v1, client_family_record_v1, ClientFamilyAdapterV1, CLIENT_CAPABILITY,
-    CLIENT_FAMILIES, CLIENT_FAMILY_SCHEMAS, CLIENT_PROVIDER_ID,
+    CLIENT_FAMILIES, CLIENT_PROVIDER_ID,
 };
 use pos_reference::client_transcript::GatewayContractV1;
 use pos_reference::evaluator::{
@@ -225,7 +225,7 @@ fn a_family_record_is_the_one_the_generator_wrote() -> TestResult {
 }
 
 #[test]
-fn the_executor_declares_the_provider_and_the_seven_schemas() {
+fn the_executor_declares_the_provider_and_the_seven_schemas() -> TestResult {
     let executor = client_family_executor_v1(DIGEST);
     assert_eq!(executor.provider.provider_id, CLIENT_PROVIDER_ID);
     assert_eq!(executor.provider.contract_version, "1.0.0");
@@ -239,17 +239,11 @@ fn the_executor_declares_the_provider_and_the_seven_schemas() {
     );
     assert_eq!(executor.implementation_digest, DIGEST);
     assert_eq!(executor.capability_ids, [CLIENT_CAPABILITY]);
-    for ((family, schema), digest) in CLIENT_FAMILIES
-        .iter()
-        .zip(CLIENT_FAMILY_SCHEMAS)
-        .zip(executor.schema_digests)
-    {
-        assert_eq!(digest, *blake3::hash(schema).as_bytes());
-        let quoted = format!("\"{family}\"");
-        assert!(schema
-            .windows(quoted.len())
-            .any(|window| window == quoted.as_bytes()));
+    for (family, digest) in CLIENT_FAMILIES.iter().zip(executor.schema_digests) {
+        let schema = fs::read(cases().join(format!("families/{family}.schema.json")))?;
+        assert_eq!(digest, *blake3::hash(&schema).as_bytes(), "{family}");
     }
+    Ok(())
 }
 
 #[test]
