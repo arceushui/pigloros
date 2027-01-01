@@ -32,6 +32,7 @@ use super::connection::use_keys;
 use super::*;
 use crate::jobs::PlaceJobV1;
 use crate::socket::{bind, write_answer};
+use crate::status::NOT_OURS_HOLD;
 use crate::wire;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -1079,6 +1080,40 @@ fn the_state_says_that_new_keys_did_not_fit() -> TestResult {
     let holder = empty_holder(&host)?;
     assert!(wire::state(&holder, None, true).full);
     assert!(!wire::state(&holder, None, false).full);
+    Ok(())
+}
+
+/// The state and the status keep saying that a copy isn't ours while the disk
+/// that holds it is away.
+#[test]
+fn a_foreign_copy_stays_held_while_its_place_is_away() -> TestResult {
+    const COPY: &str = "provenance-keys.v1.copy";
+    let other = Host::backed_up()?;
+    other.serve()?;
+    let mut client = other.connect()?;
+    client.started()?;
+    client.copy_is_confirmed()?;
+    drop(client);
+
+    let host = Host::backed_up()?;
+    fs::copy(other.place.path().join(COPY), host.place.path().join(COPY))?;
+    let mut holder = empty_holder(&host)?;
+    let mut look = |holder: &mut ResidentKeyHolder| -> TestResult {
+        let found = holder.begin_look(TIME)?.run();
+        holder.take_look(&found)?;
+        Ok(())
+    };
+    look(&mut holder)?;
+    let not_ours = Some(ResidentChannelPlaceV1::NotOurs);
+    assert_eq!(wire::state(&holder, None, false).second_place, not_ours);
+
+    for entry in fs::read_dir(host.place.path())? {
+        fs::remove_file(entry?.path())?;
+    }
+    look(&mut holder)?;
+    assert_eq!(wire::state(&holder, None, false).second_place, not_ours);
+    let text = status_text(StandingV1::default(), Some(&holder.status()));
+    assert!(text.lines().any(|line| line == NOT_OURS_HOLD), "{text}");
     Ok(())
 }
 

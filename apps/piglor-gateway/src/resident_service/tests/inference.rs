@@ -691,6 +691,28 @@ async fn an_ended_retention_destroys_the_key_while_serving() -> TestResult {
     Ok(())
 }
 
+/// A key that is destroyed is not asked for again when another one ends.
+#[tokio::test]
+async fn only_what_waits_to_be_destroyed_is_asked_for() -> TestResult {
+    let host = Host::switched_off()?;
+    let service = Service::switched_on()?;
+    let (gateway, _, _) = host.composed(ResidentPlaceRunnerV1::default())?;
+    let started = LinkV1::start(&service.places(), &gateway.store).await;
+    let mut link = started?;
+    for byte in [1, 2] {
+        let given = link.assign(&gateway.store, room(byte), false).await?;
+        assert!(given.is_some());
+        end_retention(&gateway.store, room(byte))
+            .await
+            .ok_or("not ended")?;
+        link.sync(&gateway.store).await?;
+    }
+    assert_eq!(service.count(is_destroy), 2);
+    drop(link);
+    gateway.shutdown().await?;
+    Ok(())
+}
+
 /// A room with a key whose retention has ended while the service was away.
 async fn ended_while_away(host: &Host, service: &Service) -> TestResult<[u8; 16]> {
     let key_id = {
@@ -1044,6 +1066,48 @@ async fn a_connection_lost_at_any_step_is_made_good() -> TestResult {
     lost_once(is_hand_out, Turn::Bytes(Vec::new())).await?;
     lost_once(is_hand_out, Turn::Lost).await?;
     lost_once(is_destroy, Turn::Lost).await
+}
+
+/// A copy at the second place that the service may not replace closes model
+/// rooms while it serves, until a look finds the place ours again.
+#[tokio::test]
+async fn a_foreign_copy_closes_while_serving() -> TestResult {
+    let host = Host::switched_off()?;
+    let service = Service::switched_on()?;
+    let stopped = {
+        let serving = serve_beside(&host, service.places())?;
+        let gateway = &serving.gateway;
+        eventually!(
+            "the start never finished",
+            gateway.provenance_keys().is_ok()
+        );
+        service.play(Box::new(|request, _| {
+            if is_sync(request) {
+                Turn::Say(Answer::State(ResidentChannelStateV1 {
+                    second_place: Some(ResidentChannelPlaceV1::NotOurs),
+                    ..state_of_service()
+                }))
+            } else {
+                Turn::Serve
+            }
+        }));
+        let closed = Err(Closed::Refused(ResidentStartRefusalV1::CopyNotOurs));
+        eventually!("the rooms stayed open", gateway.provenance_keys() == closed);
+        assert_eq!(
+            gateway.room_provenance_key(room(1), false).await,
+            Err(NoProvenanceKeyV1)
+        );
+        assert_eq!(service.count(is_reserve), 0);
+
+        service.play(serve_all());
+        eventually!("the rooms stayed closed", gateway.provenance_keys().is_ok());
+        assert!(gateway.room_provenance_key(room(1), false).await.is_ok());
+        // One connection served all of this.
+        assert_eq!(service.count(is_start), 1);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
 }
 
 /// A host without the service, and one whose provenance keys were never

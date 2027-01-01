@@ -142,6 +142,10 @@ service also logs each reason: `journalctl -u piglor-inference`.
 | `... active provenance keys are lost` | Put the right key file or database back, restore, or start again |
 | `the database lacks the reason of a destruction` | Put another database back |
 
+A copy that isn't ours can also turn up while the services run. Rooms with model residents then
+close as well, and `status` shows `Copy that isn't ours:`, also while that disk is away. They open
+again once a look finds a copy that the service may replace, or an empty marked place.
+
 After an older database was put back, both key files are checked against it, each on its own.
 
 ### A restore

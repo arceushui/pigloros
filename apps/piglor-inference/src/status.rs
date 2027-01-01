@@ -14,14 +14,17 @@ use pos_core::{ResidentHolderV1, WallTime};
 use pos_crypto::resident::keys::ResidentCheckingKeyV1;
 use pos_crypto::resident::text::ResidentSignerTextV1;
 use pos_resident_keys::{
-    resident_utc_text, ResidentPlaceAnswerV1, ResidentReceiptStateV1, ResidentRestoreNoteV1,
-    ResidentStatusV1,
+    resident_utc_text, ResidentNotOursHoldV1, ResidentPlaceAnswerV1, ResidentReceiptStateV1,
+    ResidentRestoreNoteV1, ResidentStatusV1,
 };
 
 use crate::end::ConnectionEndV1;
 
 /// What the status and the set-up of a backup say until a copy is proven.
 pub(crate) const NO_PROVEN_BACKUP: &str = "No proven backup of the provenance key file. If the key file is lost, the records of rooms with model residents can't be checked any more.";
+
+/// What the status says while a copy that isn't ours is at the second place.
+pub(crate) const NOT_OURS_HOLD: &str = "Copy that isn't ours: deletions and new keys are held back, and rooms with model residents are closed.";
 
 const HEADER: &str = "PiglorOS.ProvenanceKeysStatus.v1";
 
@@ -68,6 +71,9 @@ pub(crate) fn key_lines(status: &ResidentStatusV1) -> Vec<String> {
     lines.push(format!("Ready keys: {ready}"));
     if status.file_is_large {
         lines.push("Key file size: 16 MiB reached, so no key is made".to_owned());
+    }
+    if status.not_ours_hold == ResidentNotOursHoldV1::On {
+        lines.push(NOT_OURS_HOLD.to_owned());
     }
     lines.push(restore_line(status.restore));
     lines.push(format!("Second place: {}", place_text(status.last_answer)));

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use pos_core::EntityId;
-use pos_crypto::resident::channel::ResidentChannelStateV1;
+use pos_crypto::resident::channel::{ResidentChannelPlaceV1, ResidentChannelStateV1};
 use pos_resident_keys::ResidentStartRefusalV1;
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -201,9 +201,11 @@ impl InferenceKeysV1 {
             return false;
         };
         let synced = link.sync(store).await;
+        // The state is set before an assignment can take the connection.
         let state = self.settle(&mut held, link, synced);
+        let answered = state.map(|state| self.set_state(told(state))).is_some();
         drop(held);
-        state.map(|state| self.set_state(Ok(state))).is_some()
+        answered
     }
 
     /// Sync at once, on every tick and after every change, until the
@@ -236,6 +238,9 @@ impl InferenceKeysV1 {
         kept_out_of_copy: bool,
     ) -> Option<[u8; 16]> {
         let mut held = self.link.lock().await;
+        if matches!(self.state(), Err(ProvenanceClosedV1::Refused(_))) {
+            return None;
+        }
         let mut link = held.take()?;
         let assigned = link.assign(store, room, kept_out_of_copy).await;
         let key_id = self.settle(&mut held, link, assigned);
@@ -243,6 +248,18 @@ impl InferenceKeysV1 {
         // The next sync follows at once, and a lost connection is made again.
         self.wake.notify_one();
         key_id.flatten()
+    }
+}
+
+/// How the keys stand by what the service said of them. Rooms with model
+/// residents close while its second place holds a copy that it may not
+/// replace.
+fn told(state: ResidentChannelStateV1) -> ProvenanceStateV1 {
+    match state.second_place {
+        Some(ResidentChannelPlaceV1::NotOurs) => Err(ProvenanceClosedV1::Refused(
+            ResidentStartRefusalV1::CopyNotOurs,
+        )),
+        _ => Ok(state),
     }
 }
 

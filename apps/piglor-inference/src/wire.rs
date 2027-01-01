@@ -10,7 +10,7 @@ use pos_crypto::resident::channel::{
 use pos_crypto::resident::key_file::ResidentReceiptNoteV1;
 use pos_resident_keys::{
     ResidentFileActionsV1, ResidentFileFactsV1, ResidentFilePlanV1, ResidentKeyHolder,
-    ResidentPlaceAnswerV1, ResidentReceiptStateV1,
+    ResidentNotOursHoldV1, ResidentPlaceAnswerV1, ResidentReceiptStateV1,
 };
 
 /// What the key file says, which has no key in it.
@@ -92,7 +92,11 @@ pub(crate) fn state(
         },
         deletions_not_final: status.deletions_not_final as u64,
         backup_proven: status.check_code_entered,
-        second_place: status.last_answer.map(place),
+        // A copy that isn't ours holds back, also while its disk is away.
+        second_place: match status.not_ours_hold {
+            ResidentNotOursHoldV1::On => Some(ResidentChannelPlaceV1::NotOurs),
+            ResidentNotOursHoldV1::Off => status.last_answer.map(place),
+        },
         full: full || status.file_is_large,
     }
 }

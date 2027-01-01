@@ -4,7 +4,6 @@ use std::error::Error;
 
 use pos_crypto::resident::keys::ResidentSigningSeedV1;
 use pos_crypto::resident::text::ResidentReceiptTextV1;
-use pos_resident_keys::ResidentNotOursHoldV1;
 
 use super::*;
 
