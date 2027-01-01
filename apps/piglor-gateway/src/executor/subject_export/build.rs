@@ -390,9 +390,9 @@ impl ExportBuildV1 {
             })
             .collect();
         // Nothing shares the pins before the volume is built.
-        Arc::get_mut(&mut self.pins)
-            .into_iter()
-            .for_each(|pins| pins.retain_taken(&taken));
+        if let Some(pins) = Arc::get_mut(&mut self.pins) {
+            pins.retain_taken(&taken);
+        }
         self.holds = self.pins.holds(host, &self.stop);
     }
 
