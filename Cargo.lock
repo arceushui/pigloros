@@ -5678,6 +5678,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "piglor-inference"
+version = "0.1.0"
+dependencies = [
+ "pos-core",
+ "pos-crypto",
+ "pos-local-erasure-loader",
+ "pos-resident-keys",
+ "rustix 1.1.7",
+ "tempfile",
+ "thiserror 2.0.27",
+ "ulid",
+ "zeroize",
+]
+
+[[package]]
 name = "piglor-ledger"
 version = "0.1.0"
 dependencies = [
