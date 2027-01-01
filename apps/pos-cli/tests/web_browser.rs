@@ -39,6 +39,8 @@ pub mod rules;
 mod saved_export;
 #[path = "web_client/series_export.rs"]
 mod series_export;
+#[path = "web_client/series_measure.rs"]
+mod series_measure;
 #[path = "web_client/sources.rs"]
 mod sources;
 #[path = "web_client/starter_worlds.rs"]

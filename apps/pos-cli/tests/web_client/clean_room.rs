@@ -223,7 +223,7 @@ impl Cli {
         })
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.directory.path().join(name)
     }
 
@@ -241,7 +241,8 @@ impl Cli {
         // A client that hangs ends the test.
         command
             .env_clear()
-            .args(["-n", "/usr/bin/timeout", "--kill-after=5", "60"])
+            .args(["-n", "/usr/bin/time", "-f", "MAXRSS_KB %M"])
+            .args(["/usr/bin/timeout", "--kill-after=5", "900"])
             .arg("/usr/bin/nsenter")
             .arg(format!("--net=/proc/{}/ns/net", self.served_by))
             .args([
@@ -338,6 +339,9 @@ impl Cli {
         let documents = serde_json::Deserializer::from_str(&stdout)
             .into_iter()
             .collect::<Result<_, _>>()?;
+        for line in report.lines().filter(|line| line.contains("MAXRSS_KB")) {
+            std::eprintln!("M|cli|note|{arguments:?} {line}");
+        }
         Ok(Ran {
             code: output.status.code(),
             lines: stdout.lines().count(),

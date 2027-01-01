@@ -1,0 +1,44 @@
+name: series-clients-measurement
+on:
+  push:
+    branches: [diag/2046-series-measure]
+    paths: [.github/workflows/series-clients-measurement.yml, apps/pos-cli/**]
+permissions:
+  contents: read
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+  RUSTFLAGS: --cap-lints=warn
+  # The test fixtures refuse to build without debug assertions.
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+  CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "false"
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          command -v /usr/bin/time || (sudo apt-get update && sudo apt-get install -y time)
+      - id: setup-chrome
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4
+        with:
+          chrome-version: 151.0.7922.47
+      - env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: test -x "${CHROME_PATH}" && printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: false
+      - run: |
+          set -o pipefail
+          cargo test --release --locked -p pos-cli --test web_browser \
+            series_measure::measure_client_saves -- --exact --ignored --nocapture 2>&1 | tee measure.log
+      - if: always()
+        run: |
+          { echo '```'; grep -o 'M|.*' measure.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          grep -o 'M|.*' measure.log || true

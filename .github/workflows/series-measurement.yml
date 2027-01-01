@@ -2,6 +2,7 @@ name: series-measurement
 on:
   push:
     branches: [diag/2046-series-measure]
+    paths: [.github/workflows/series-measurement.yml, apps/piglor-gateway/**]
 permissions:
   contents: read
 env:
