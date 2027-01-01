@@ -1767,7 +1767,8 @@ pub mod owner_seed {
 
     use super::*;
     use pos_core::{
-        store::EventStore, ErasureContainmentGateV1, SeqRange, TimelineMeta, TimelineMode,
+        store::EventStore, CapabilityRevocationDraftV1, CapabilityRevocationV1,
+        ErasureContainmentGateV1, SeqRange, TimelineMeta, TimelineMode,
         EVENT_TYPE_CONSENT_GRANTED_V1,
     };
     use pos_store::{
@@ -1781,6 +1782,40 @@ pub mod owner_seed {
     /// A boxed fixture error, which is `Send` and `Sync`.
     pub(crate) fn flat<T>(result: Result<T, Box<dyn std::error::Error>>) -> SeedResult<T> {
         result.map_err(|error| error.to_string().into())
+    }
+
+    /// The revocation of `grant`.
+    pub(crate) fn revocation(grant: &CapabilityGrantV1) -> SeedResult<CapabilityRevocationV1> {
+        Ok(CapabilityRevocationV1::try_from_draft(
+            CapabilityRevocationDraftV1 {
+                grant_id: grant.grant_id(),
+                authority_timeline: grant.issuance_timeline(),
+                fence_position: Seq::from_u64(2),
+                revocation_epoch: 1,
+                policy_revision: grant.policy_revision(),
+                authority_registry_digest: grant.authority_registry_digest(),
+            },
+        )?)
+    }
+
+    /// The authority view of the Local Principal once its grant is revoked.
+    pub(crate) fn revoked_view(
+        provision: &LocalPrincipalProvisionV1,
+    ) -> SeedResult<AuthorityViewV1> {
+        revoked_grant_view(&provision.registry, &provision.grant)
+    }
+
+    /// The authority view of `grant`, attested by `registry`, once revoked.
+    pub(crate) fn revoked_grant_view(
+        registry: &AuthorityRegistrySnapshotV1,
+        grant: &CapabilityGrantV1,
+    ) -> SeedResult<AuthorityViewV1> {
+        let host = AuthorityPersistenceHostV1::new(registry);
+        let mut state = AuthorityPersistenceStateV1::new();
+        state.issue_grant(host.authorize_grant(grant)?, grant.clone())?;
+        let revocation = revocation(grant)?;
+        state.revoke_grant(host.authorize_revocation(grant, &revocation)?, revocation)?;
+        Ok(state.view(grant.grant_id())?)
     }
 
     /// The owner's grant of the consent `expected` at position `index`.
@@ -1960,9 +1995,8 @@ mod tests {
     };
     use piglor_ledger::LedgerView;
     use pos_core::{
-        AuthorityViewV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
-        ErasureRecoveryLimitsV1, Event, Kind, SeqRange, EVENT_TYPE_CONSENT_GRANTED_V1,
-        EVENT_TYPE_CONSENT_REVOKED_V1,
+        CapabilityRevocationV1, ErasureRecoveryLimitsV1, Event, Kind, SeqRange,
+        EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
     };
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
@@ -1973,7 +2007,8 @@ mod tests {
     use crate::{
         consent_read::fixtures::{grant_payload, signer, Signer, GATEWAY_WRITER},
         local_principal::owner_seed::{
-            consent_ledger, documented_grants, flat, seed_gateway_grants, seed_grants,
+            consent_ledger, documented_grants, flat, revocation, revoked_view, seed_gateway_grants,
+            seed_grants,
         },
         operation::{CreateTimelineOperation, OperationAuthority, ACTOR_ENTITY_HEADER},
         router,
@@ -2033,34 +2068,6 @@ mod tests {
         let mut store = MemoryStore::new();
         provision_local_principal(&mut store, provision)?;
         load_local_principal(&store)?.ok_or_else(|| "a provisioned store recomposes".into())
-    }
-
-    fn revocation(grant: &CapabilityGrantV1) -> TestResult<CapabilityRevocationV1> {
-        Ok(CapabilityRevocationV1::try_from_draft(
-            CapabilityRevocationDraftV1 {
-                grant_id: grant.grant_id(),
-                authority_timeline: grant.issuance_timeline(),
-                fence_position: Seq::from_u64(2),
-                revocation_epoch: 1,
-                policy_revision: grant.policy_revision(),
-                authority_registry_digest: grant.authority_registry_digest(),
-            },
-        )?)
-    }
-
-    fn revoked_view(provision: &LocalPrincipalProvisionV1) -> TestResult<AuthorityViewV1> {
-        let host = AuthorityPersistenceHostV1::new(&provision.registry);
-        let mut state = AuthorityPersistenceStateV1::new();
-        state.issue_grant(
-            host.authorize_grant(&provision.grant)?,
-            provision.grant.clone(),
-        )?;
-        let revocation = revocation(&provision.grant)?;
-        state.revoke_grant(
-            host.authorize_revocation(&provision.grant, &revocation)?,
-            revocation,
-        )?;
-        Ok(state.view(provision.grant.grant_id())?)
     }
 
     fn memory_host() -> TestResult<ErasureExecutionHostV1> {

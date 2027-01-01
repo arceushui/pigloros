@@ -13,8 +13,7 @@ use pos_core::{
     ExportSealErasureHostV1, Kind, Seq, TimelineId,
 };
 use pos_runtime::{
-    decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReadBudgetV1,
-    ExportReplayReleaseV1,
+    decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReplayReleaseV1,
 };
 use pos_store::StoreConfig;
 use ulid::Ulid;
@@ -40,7 +39,9 @@ use crate::{
             replay::{
                 append_replay_result, replay_content, replay_records,
                 run::{
-                    give_up_replay, replay_failed, run_replay, verify, ReplayRunV1, ReplayStepV1,
+                    check_replay, finish_replay_run, give_up_replay, pin_replay_run,
+                    rebuilt_verdict, replay_failed, replay_fold_step, replay_result, run_replay,
+                    verify, ReplayHistoryStateV1, ReplayPendingV1, ReplayRunV1, ReplayStepV1,
                 },
                 StoredReplayV1,
             },
@@ -48,13 +49,13 @@ use crate::{
             worker::{terminal_marker, ClaimEndV1},
         },
         subject_export::{
-            commit_subject_export, is_erased_history, is_export_results_root,
+            commit_subject_export, is_export_results_root, pin_replay_export,
             rebuild_replay_export,
             tests::{
                 append_export_event, export_admission_of, exports_events, fresh_export_commit,
                 member_bytes_of, owned_root, read_export_page, MustV1, EVENTS, PRINCIPAL,
             },
-            ExportAdmissionV1, ReplayExportRecordV1,
+            ExportAdmissionV1, ExportKeepV1, ExportLimitsV1, ReplayExportRecordV1,
         },
     },
     export_signer::{serve_export_signer, ExportSignerV1},
@@ -117,6 +118,13 @@ struct Lab {
     deployment: Deployment,
 }
 
+/// The served limits, with times that a slow runner does not meet.
+const UNHURRIED: ExportLimitsV1 = ExportLimitsV1 {
+    build_budget: Duration::from_mins(1),
+    replay_time: Duration::from_mins(1),
+    ..ExportLimitsV1::SERVED
+};
+
 /// The Memory store and a `SQLite` store in `directory`.
 fn stores(directory: &tempfile::TempDir) -> [StoreConfig; 2] {
     let path = store_path(directory).must();
@@ -177,7 +185,7 @@ impl Lab {
         let commit = fresh_export_commit(self.actor, "e-1", EVENTS);
         let admission = ExportAdmissionV1 {
             release: Some(self.release.release.clone()),
-            ..export_admission_of(ExportLimitsV1::SERVED)
+            ..export_admission_of(UNHURRIED)
         };
         let export =
             commit_subject_export(&mut self.host, &commit, &admission, Instant::now()).must();
@@ -207,6 +215,17 @@ impl Lab {
         request: ReplayRequestV1,
         release: ExportReplayReleaseV1,
     ) -> Result<Ulid, ReplayErrorV1> {
+        self.admit_after(key, request, release, |_| {})
+    }
+
+    /// What the admitting command of `request` under `release` and `key` runs
+    /// with.
+    fn admission(
+        &mut self,
+        key: &[u8],
+        request: ReplayRequestV1,
+        release: ExportReplayReleaseV1,
+    ) -> AdmitReplayV1 {
         let query = ReplayExportQueryV1 {
             export_id: EventId::from_ulid(request.export_id),
             principal_id: PRINCIPAL,
@@ -223,25 +242,52 @@ impl Lab {
         let profile_digest = installed_profile_digest(&release, "replay-v1")
             .ok_or("no profile digest")
             .must();
-        let admit = AdmitReplayV1 {
+        AdmitReplayV1 {
             query,
             commit,
             release,
             profile_digest,
             stop: None,
-            export_limits: ExportLimitsV1::SERVED,
             limits: CommitLimitsV1 {
                 max_roots: 64,
                 host_roots: HostTimelinesV1::of_host(&mut self.host).must().roots(),
                 actor_root_events: 64,
                 requests_events: 64,
             },
-        };
+        }
+    }
+
+    /// The export `query` names, pinned and built as a request builds it.
+    fn built_export_of(
+        &mut self,
+        query: ReplayExportQueryV1,
+    ) -> Result<(StoredExportV1, ExportBuildV1), ReplayErrorV1> {
+        let limits = (ExportKeepV1::Nothing, &UNHURRIED);
+        pin_replay_export(&mut self.host, query, limits, Instant::now())
+            .and_then(|(stored, mut build)| {
+                while !build.step(&mut self.host)? {}
+                Ok((stored, build))
+            })
+            .map_err(source_failure)
+    }
+
+    /// [`Self::admit_as`] with `built` run between the export's build and the
+    /// admission.
+    fn admit_after(
+        &mut self,
+        key: &[u8],
+        request: ReplayRequestV1,
+        release: ExportReplayReleaseV1,
+        built: impl FnOnce(&mut ErasureExecutionHostV1),
+    ) -> Result<Ulid, ReplayErrorV1> {
+        let admit = self.admission(key, request, release);
+        let export = self.built_export_of(admit.query)?;
         let ledger = CommitStateV1 {
             quota: &self.quota,
             timelines: &self.timelines,
         };
-        admit_replay(&mut self.host, &ledger, &admit).map(|admitted| match admitted {
+        built(&mut self.host);
+        admit_replay(&mut self.host, &ledger, &admit, export).map(|admitted| match admitted {
             AdmittedV1::Fresh(committed) | AdmittedV1::Retried(committed) => {
                 committed.claim_event_id
             }
@@ -1126,10 +1172,20 @@ fn a_run_without_an_export_or_record_fails_on_both_stores() {
                 ..run.clone()
             };
             assert_eq!(
-                verify(&mut lab.host, &other, &content),
+                rebuilt_verdict(&mut lab.host, &other, &content),
                 Ok(replay_failed("internal-safe-failure", false))
             );
         }
+        let mut unowned = (*run.replay).clone();
+        unowned.claim.principal_id = Ulid::generate();
+        let unowned = ReplayRunV1 {
+            replay: Arc::new(unowned),
+            ..run
+        };
+        assert_eq!(
+            verify(&mut lab.host, &unowned),
+            Ok(replay_failed("internal-safe-failure", false))
+        );
     }
 }
 
@@ -1156,15 +1212,19 @@ fn an_unreadable_history_is_told_apart_on_both_stores() {
         .must();
         let unknown = TimelineId::new();
         assert!(export.record(unknown).is_none());
-        let mut budget = ExportReadBudgetV1 {
-            deadline: Instant::now() + ExportLimitsV1::SERVED.replay_time,
-            remaining_read_bytes: ExportLimitsV1::SERVED.replay_read_bytes,
+        let limits = ExportLimitsV1::SERVED;
+        let pinned = |host: &mut ErasureExecutionHostV1| {
+            let keep = ExportKeepV1::TimelineEvents(timeline);
+            pin_replay_export(host, query, (keep, &limits), Instant::now())
+                .must()
+                .1
         };
-        let missing = export.history(&mut lab.host, unknown, &mut budget);
-        assert!(missing.is_err_and(is_erased_history));
+        let build = pinned(&mut lab.host);
+        assert!(build.ancestry(unknown).is_none());
+        assert!(build.ancestry(timeline).is_some());
         lab.host.freeze_timeline_for_test(timeline);
-        let frozen = export.history(&mut lab.host, timeline, &mut budget);
-        assert!(frozen.is_err_and(is_erased_history));
+        assert!(build.require_unchanged(&mut lab.host).is_err());
+        assert!(pinned(&mut lab.host).ancestry(timeline).is_none());
     }
 }
 
@@ -1194,4 +1254,451 @@ fn a_frozen_requests_timeline_reads_no_replay() {
     lab.host
         .freeze_timeline_for_test(pos_core::counterfactual_requests_timeline());
     assert!(lab.view(id).is_err());
+}
+
+/// What happens at one pause between two commands of an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseV1 {
+    Pinned,
+    Built,
+    Checked,
+    /// A fold step left more to fold.
+    Between,
+    /// The history is folded and its result not yet taken.
+    Finish,
+    Folded,
+}
+
+const PAUSES: [PauseV1; 5] = [
+    PauseV1::Pinned,
+    PauseV1::Built,
+    PauseV1::Checked,
+    PauseV1::Finish,
+    PauseV1::Folded,
+];
+
+/// The commands of one attempt, with `pause` run between each two of them,
+/// then the final command of `run` under `trust`.
+fn paused_attempt(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    trust: ReplayTrustV1,
+    mut pause: impl FnMut(&mut ErasureExecutionHostV1, PauseV1),
+) -> ReplayStepV1 {
+    let last = ReplayRunV1 {
+        trust: Some(trust),
+        ..run.clone()
+    };
+    let pinned = pin_replay_run(host, run, Instant::now()).ok();
+    let (stored, mut build) = pinned.ok_or("the export is pinned").must();
+    pause(host, PauseV1::Pinned);
+    loop {
+        match build.step(host) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(_) => return ReplayStepV1::Retry,
+        }
+    }
+    pause(host, PauseV1::Built);
+    let pending = match check_replay(host, run, (stored, build)) {
+        Err(step) => return step,
+        Ok(ReplayPendingV1::Open(open, mut history)) => {
+            pause(host, PauseV1::Checked);
+            loop {
+                history = match history {
+                    ReplayHistoryStateV1::Folding(fold) => {
+                        let Ok(state) = replay_fold_step(host, &open, fold) else {
+                            return ReplayStepV1::Retry;
+                        };
+                        if matches!(state, ReplayHistoryStateV1::Folding(_)) {
+                            pause(host, PauseV1::Between);
+                        }
+                        state
+                    }
+                    ReplayHistoryStateV1::Ready(fold) => {
+                        pause(host, PauseV1::Finish);
+                        replay_result(*fold).must()
+                    }
+                    done => break ReplayPendingV1::Open(open, done),
+                };
+            }
+        }
+        Ok(refused) => refused,
+    };
+    pause(host, PauseV1::Folded);
+    finish_replay_run(host, &last, pending)
+}
+
+/// An admitted Replay of a Timeline with one Event, the Timeline and its run.
+fn admitted_run(lab: &mut Lab) -> (TimelineId, ReplayRunV1) {
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let request = lab.exported(timeline);
+    let release = lab.release.release.clone();
+    let id = lab.admit(request, release).must();
+    (timeline, lab.run_of(id))
+}
+
+/// A freeze or a key step at any pause writes nothing, and the repeated
+/// attempt verifies once the freeze is lifted.
+#[test]
+fn a_freeze_or_a_key_step_between_two_commands_repeats_the_attempt_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (timeline, run) = admitted_run(&mut lab);
+        let trust = ReplayTrustV1::Installed(lab.release.clone());
+        for at in PAUSES {
+            let freeze = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+                if pause == at {
+                    host.freeze_timeline_for_test(timeline);
+                }
+            };
+            let step = paused_attempt(&mut lab.host, &run, trust.clone(), freeze);
+            assert_eq!(step, ReplayStepV1::Retry, "{at:?}");
+            lab.host.lift_timeline_freeze_for_test(timeline);
+            let actor = lab.actor;
+            let erase = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+                if pause == at {
+                    assert!(host.stop_opened_data_for_test(&[timeline], actor));
+                }
+            };
+            let step = paused_attempt(&mut lab.host, &run, trust.clone(), erase);
+            assert_eq!(step, ReplayStepV1::Retry, "{at:?}");
+        }
+        assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+    }
+}
+
+/// A freeze that the fold meets, at its last step for the claim's own
+/// Timeline and at a read for an ancestor, records nothing.
+#[test]
+fn a_freeze_met_by_the_fold_is_never_recorded_on_both_stores() {
+    for inherited in [false, true] {
+        let directory = tempfile::tempdir().must();
+        for config in stores(&directory) {
+            let mut lab = Lab::new(config);
+            let root = owned_root(&mut lab.host, lab.actor, 1);
+            let replayed = if inherited { lab.fork(root, 1) } else { root };
+            let request = lab.exported(replayed);
+            let release = lab.release.release.clone();
+            let id = lab.admit(request, release).must();
+            let run = lab.run_of(id);
+            let trust = ReplayTrustV1::Installed(lab.release.clone());
+            let freeze = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+                if pause == PauseV1::Checked {
+                    host.freeze_timeline_for_test(root);
+                }
+            };
+            let step = paused_attempt(&mut lab.host, &run, trust, freeze);
+            assert_eq!(step, ReplayStepV1::Retry, "{inherited}");
+            lab.host.lift_timeline_freeze_for_test(root);
+            assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+        }
+    }
+}
+
+/// Section 6: a freeze of an ancestor met by a later fold step records
+/// nothing; one lifted before that step changes nothing, and the stepped
+/// result is the one of one command.
+#[test]
+fn a_freeze_between_two_fold_steps_is_met_or_changes_nothing_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let root = owned_root(&mut lab.host, lab.actor, 1);
+        let payload = CanonicalBytes::from_vec(vec![1]);
+        let draft = EventDraft::new(lab.actor, Kind::new("note"), payload);
+        for chunk in vec![draft; 2_049].chunks(512) {
+            let mut commands = lab.host.command_sender().must();
+            commands.append(root, chunk).must();
+        }
+        let fork = lab.fork(root, 2_050);
+        let request = lab.exported(fork);
+        let release = lab.release.release.clone();
+        let id = lab.admit(request, release).must();
+        let mut run = lab.run_of(id);
+        run.limits = UNHURRIED;
+        let one_command = verify(&mut lab.host, &run);
+        let trust = ReplayTrustV1::Installed(lab.release.clone());
+        let met = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            if pause == PauseV1::Between {
+                host.freeze_timeline_for_test(root);
+            }
+        };
+        let step = paused_attempt(&mut lab.host, &run, trust.clone(), met);
+        assert_eq!(step, ReplayStepV1::Retry);
+        lab.host.lift_timeline_freeze_for_test(root);
+        let unmet = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            if pause == PauseV1::Between {
+                host.freeze_timeline_for_test(root);
+                host.lift_timeline_freeze_for_test(root);
+            }
+        };
+        let step = paused_attempt(&mut lab.host, &run, trust, unmet);
+        assert_eq!(recorded(&step), "VerifiedExact");
+        assert_eq!(one_command.map(ReplayStepV1::Recorded), Ok(step));
+        // The ended Replay holds nothing a key step would wait for.
+        #[cfg(target_os = "linux")]
+        assert!(!lab.host.stop_opened_data_for_test(&[root, fork], lab.actor));
+    }
+}
+
+/// A Timeline created and frozen between every two fold steps, which the
+/// Replay does not read, lets the fold go on: it ends after the same steps
+/// with the result of one command.
+#[test]
+fn what_is_added_between_the_fold_steps_never_restarts_them_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let root = owned_root(&mut lab.host, lab.actor, 0);
+        let payload = CanonicalBytes::from_vec(vec![1]);
+        let draft = EventDraft::new(lab.actor, Kind::new("note"), payload);
+        for chunk in vec![draft; 4_100].chunks(512) {
+            let mut commands = lab.host.command_sender().must();
+            commands.append(root, chunk).must();
+        }
+        let request = lab.exported(root);
+        let release = lab.release.release.clone();
+        let id = lab.admit(request, release).must();
+        let mut run = lab.run_of(id);
+        run.limits = UNHURRIED;
+        let one_command = verify(&mut lab.host, &run);
+        let trust = ReplayTrustV1::Installed(lab.release.clone());
+        let mut between = 0;
+        let added = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            if pause == PauseV1::Between {
+                between += 1;
+                let unread = owned_root(host, EntityId::new(), 1);
+                host.freeze_timeline_for_test(unread);
+            }
+        };
+        let step = paused_attempt(&mut lab.host, &run, trust, added);
+        assert_eq!(between, 2);
+        assert_eq!(recorded(&step), "VerifiedExact");
+        assert_eq!(one_command.map(ReplayStepV1::Recorded), Ok(step));
+    }
+}
+
+/// A Timeline created after the last fold step changes the inventory
+/// generation, which fails nothing: the Snapshot is already taken.
+#[test]
+fn a_timeline_created_before_the_result_is_taken_changes_nothing_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (_, run) = admitted_run(&mut lab);
+        let trust = ReplayTrustV1::Installed(lab.release.clone());
+        let actor = lab.actor;
+        let create = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            if pause == PauseV1::Finish {
+                owned_root(host, actor, 1);
+            }
+        };
+        let step = paused_attempt(&mut lab.host, &run, trust, create);
+        assert_eq!(recorded(&step), "VerifiedExact");
+    }
+}
+
+/// The final command reads the trust state after the fold, so a revocation
+/// published during the fold is the result.
+#[test]
+fn a_revocation_published_during_the_fold_is_never_verified_exact() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (_, run) = admitted_run(&mut lab);
+    let step = paused_attempt(&mut lab.host, &run, ReplayTrustV1::Revoked, |_, _| {});
+    assert_eq!(
+        refused(&step),
+        (
+            "InvalidManifest".to_owned(),
+            Some(SafeErrorCodeV1::ArtifactRevoked)
+        )
+    );
+}
+
+/// The attempt of `run` up to its final command, with nothing folded yet.
+fn checked_attempt(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> ReplayPendingV1 {
+    let pinned = pin_replay_run(host, run, Instant::now()).ok();
+    let (stored, mut build) = pinned.ok_or("the export is pinned").must();
+    while !build.step(host).must() {}
+    check_replay(host, run, (stored, build))
+        .ok()
+        .ok_or("the export is checked")
+        .must()
+}
+
+/// A final command that was given a history still to fold repeats the attempt,
+/// and one that was given an unreadable history records that.
+#[test]
+fn an_unfolded_history_repeats_and_an_unreadable_one_is_recorded() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (_, run) = admitted_run(&mut lab);
+    let folding = checked_attempt(&mut lab.host, &run);
+    assert!(matches!(
+        &folding,
+        ReplayPendingV1::Open(_, ReplayHistoryStateV1::Folding(_))
+    ));
+    let step = finish_replay_run(&mut lab.host, &run, folding);
+    assert_eq!(step, ReplayStepV1::Retry);
+    let unreadable = match checked_attempt(&mut lab.host, &run) {
+        ReplayPendingV1::Open(open, _) => {
+            ReplayPendingV1::Open(open, ReplayHistoryStateV1::Unreadable)
+        }
+        refused @ ReplayPendingV1::Refused(..) => refused,
+    };
+    let step = finish_replay_run(&mut lab.host, &run, unreadable);
+    assert_eq!(recorded(&step), "UnverifiableArtifactsMissing");
+}
+
+/// The check and the final command of an attempt read the claim first and
+/// answer the result it has.
+#[test]
+fn an_attempt_that_meets_a_result_answers_it() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (_, run) = admitted_run(&mut lab);
+    let pinned = pin_replay_run(&mut lab.host, &run, Instant::now()).ok();
+    let (stored, mut build) = pinned.ok_or("the export is pinned").must();
+    while !build.step(&mut lab.host).must() {}
+    let pending = checked_attempt(&mut lab.host, &run);
+    let first = run_replay(&mut lab.host, &run);
+    assert_eq!(recorded(&first), "VerifiedExact");
+    let checked = check_replay(&mut lab.host, &run, (stored, build));
+    assert_eq!(checked.err(), Some(first.clone()));
+    let finished = finish_replay_run(&mut lab.host, &run, pending);
+    assert_eq!(finished, first);
+}
+
+/// The admission checks the pinned rows again, so a freeze that came after the
+/// build admits nothing.
+#[test]
+fn a_freeze_after_the_build_admits_no_claim() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let request = lab.exported(timeline);
+    let release = lab.release.release.clone();
+    let refused = lab.admit_after(b"r-1", request, release, |host| {
+        host.freeze_timeline_for_test(timeline);
+    });
+    assert!(refused.is_err());
+}
+
+/// A claim appended under the key since the retry lookup answers the pin step
+/// of the same request, and refuses that of another request.
+#[tokio::test]
+async fn the_pin_step_answers_a_key_claimed_since_the_lookup() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let request = lab.exported(timeline);
+    let release = lab.release.release.clone();
+    let id = lab.admit(request.clone(), release.clone()).must();
+    let other = ReplayRequestV1 {
+        minimum_replay_claim: RequestedClaimV1::ExactAuthoritativeWithRedactedViews,
+        ..request.clone()
+    };
+    let same = lab.admission(b"r-1", request, release.clone());
+    let conflicting = lab.admission(b"r-1", other, release);
+    let actor = lab.actor;
+    let gateway = Gateway::unprotected_for_harness(lab.host).must();
+    let abandoned = AtomicBool::new(false);
+    let mut answers = Vec::new();
+    for admit in [same, conflicting] {
+        let built = gateway
+            .build_replay(
+                gateway
+                    .authorize_operation(GatewayOperationV1::CREATE_REPLAY, Some(actor), None, None)
+                    .await
+                    .must(),
+                actor,
+                (admit, EventId::new()),
+                &abandoned,
+            )
+            .await
+            .map(|(_, admitted)| admitted);
+        answers.push(match built {
+            Ok(AdmittedV1::Retried(committed)) => Ok(committed.claim_event_id),
+            Ok(_) => Err("built anew".to_owned()),
+            Err(refusal) => Err(format!("{refusal:?}")),
+        });
+    }
+    drop(gateway);
+    assert_eq!(
+        answers,
+        [
+            Ok(id),
+            Err("Counterfactual(IdempotencyConflict)".to_owned())
+        ]
+    );
+}
+
+/// The result of the final command of an attempt on a `SQLite` store, when
+/// `statement` changed the store after the checks, while no host was open.
+fn finished_after(statement: &str) -> String {
+    let directory = tempfile::tempdir().must();
+    let path = store_path(&directory).must();
+    let mut lab = Lab::new(StoreConfig::Sqlite { path: path.clone() });
+    let id = lab.admitted();
+    let run = lab.run_of(id);
+    let pending = match checked_attempt(&mut lab.host, &run) {
+        ReplayPendingV1::Open(open, _) => {
+            ReplayPendingV1::Open(open, ReplayHistoryStateV1::Unreadable)
+        }
+        refused @ ReplayPendingV1::Refused(..) => refused,
+    };
+    drop(lab.host);
+    let changed = rusqlite::Connection::open(&path)
+        .and_then(|connection| connection.execute(statement, []))
+        .must();
+    assert!(changed >= 1, "{statement}");
+    lab.host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    attach_offline_writer_v1(lab.host.gateway_mode_binding()).must();
+    lab.host.assign_test_person_key(lab.actor).must();
+    recorded(&finish_replay_run(&mut lab.host, &run, pending))
+}
+
+/// The final command reads the seal and the signing keys again: a seal that no
+/// longer decodes is recorded, and a key registry that cannot be read repeats
+/// the attempt.
+#[test]
+fn the_final_command_answers_a_seal_or_registry_it_cannot_read() {
+    // The last byte of the sealed row changes, so the row still names its key
+    // and no longer opens.
+    for (statement, expected) in [
+        (
+            "UPDATE gateway_export_seals SET content = CAST(
+                 substr(content, 1, length(content) - 1)
+                 || CASE substr(content, -1) WHEN x'00' THEN x'01' ELSE x'00' END
+             AS BLOB)",
+            "internal-safe-failure",
+        ),
+        ("UPDATE key_registry SET state_cbor = x'00'", "Retry"),
+    ] {
+        assert_eq!(finished_after(statement), expected, "{statement}");
+    }
+}
+
+/// A consent stopped after the last build step stops the admission, which
+/// claims nothing.
+#[test]
+fn a_consent_stopped_after_the_build_claims_nothing() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let request = lab.exported(timeline);
+    let release = lab.release.release.clone();
+    let mut admit = lab.admission(b"r-1", request, release);
+    admit.stop = Some(ConsentStopV1::Revoked);
+    let export = lab.built_export_of(admit.query).must();
+    let ledger = CommitStateV1 {
+        quota: &lab.quota,
+        timelines: &lab.timelines,
+    };
+    let admitted = admit_replay(&mut lab.host, &ledger, &admit, export);
+    assert!(matches!(
+        admitted,
+        Ok(AdmittedV1::Stopped(ConsentStopV1::Revoked))
+    ));
+    assert_eq!(scan_requests(&mut lab.host).must().events.len(), 0);
 }

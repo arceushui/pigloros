@@ -2,7 +2,7 @@
 use super::super::ErasureExecutionHostV1;
 use super::ConsentSnapshotReadErrorV1 as Refused;
 use super::ErasureReadSenderV1;
-use crate::subject_export::{ExportReadBudgetV1, ExportReadErrorV1, ExportTimelineReadV1};
+use crate::subject_export::{ExportReadBudgetV1, ExportReadErrorV1};
 use pos_core::{
     ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, ErasureHostErrorV1,
@@ -386,7 +386,7 @@ fn a_host_bound_to_an_unshared_permit_reads_without_a_read_authority() -> TestRe
     Ok(())
 }
 
-type Member = Result<ExportTimelineReadV1, ExportReadErrorV1>;
+type Member = Result<Vec<pos_core::Event>, ExportReadErrorV1>;
 
 fn open_member(
     host: &mut ErasureExecutionHostV1,
@@ -411,7 +411,7 @@ fn member_read(host: &mut ErasureExecutionHostV1, meta: &TimelineMeta) -> Member
     };
     host.read_sender()
         .map_err(ExportReadErrorV1::Host)
-        .and_then(|mut sender| sender.read_export_timeline_member(meta, 0, &mut budget))
+        .and_then(|mut sender| sender.read_export_timeline_member(meta, 1, 0, &mut budget))
 }
 
 fn member_refusal(error: ConsentAuthorityErrorV1) -> Member {
