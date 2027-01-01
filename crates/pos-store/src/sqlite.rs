@@ -22100,7 +22100,7 @@ mod tests {
             let refused = SqliteStore::pages_before_stop(&conn, vec![page], bounds);
             assert!(
                 matches!(&refused, Err(CoreError::Storage(text)) if text.starts_with(expected)),
-                "{refused:?}"
+                "{expected}"
             );
         }
     }

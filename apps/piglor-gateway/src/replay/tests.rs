@@ -1595,19 +1595,25 @@ async fn the_pin_step_answers_a_key_claimed_since_the_lookup() {
     let abandoned = AtomicBool::new(false);
     let mut answers = Vec::new();
     for admit in [same, conflicting] {
-        let permit = gateway
-            .authorize_operation(GatewayOperationV1::CREATE_REPLAY, Some(actor), None, None)
-            .await
-            .must();
         let built = gateway
-            .build_replay(permit, actor, (admit, EventId::new()), &abandoned)
-            .await;
+            .build_replay(
+                gateway
+                    .authorize_operation(GatewayOperationV1::CREATE_REPLAY, Some(actor), None, None)
+                    .await
+                    .must(),
+                actor,
+                (admit, EventId::new()),
+                &abandoned,
+            )
+            .await
+            .map(|(_, admitted)| admitted);
         answers.push(match built {
-            Ok((_, AdmittedV1::Retried(committed))) => Ok(committed.claim_event_id),
+            Ok(AdmittedV1::Retried(committed)) => Ok(committed.claim_event_id),
             Ok(_) => Err("built anew".to_owned()),
             Err(refusal) => Err(format!("{refusal:?}")),
         });
     }
+    drop(gateway);
     assert_eq!(
         answers,
         [
