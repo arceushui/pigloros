@@ -99,8 +99,10 @@ pub const FACTUAL_FOLD_RESERVED_EDGES_V1: usize = 3;
 
 /// The Event type whose output node is a provider request.
 const PROVIDER_REQUEST_EVENT_TYPE: &str = "agent.request_issued.v1";
-/// The Event types of a deferred response: its record and its action.
-const PROVIDER_RESPONSE_EVENT_TYPES: [&str; 2] = ["runtime.recorded_output", "agent.action"];
+/// The Event types of a deferred response, its record and its action, which
+/// share one node schema ID.
+pub const FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1: [&str; 2] =
+    ["runtime.recorded_output", "agent.action"];
 
 const OWNER_DOMAIN: &[u8] = b"PiglorOS.FactualOwner.v1";
 const ARTIFACT_DOMAIN: &[u8] = b"PiglorOS.FactualDependencyNode.v1";
@@ -504,7 +506,7 @@ pub fn factual_event_schema_id(event_type: &str) -> u32 {
 pub fn factual_node_schema_ids(event_type: &str) -> impl Iterator<Item = u32> + use<> {
     let request = (event_type == PROVIDER_REQUEST_EVENT_TYPE)
         .then_some(FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1);
-    let response = PROVIDER_RESPONSE_EVENT_TYPES
+    let response = FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1
         .contains(&event_type)
         .then_some(FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1);
     std::iter::once(factual_event_schema_id(event_type))
@@ -1148,7 +1150,9 @@ fn output_classification(
             FactualRuleV1::ProviderRequest,
             FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1,
         )
-    } else if PROVIDER_RESPONSE_EVENT_TYPES.contains(&event_type) && inputs_request(sources) {
+    } else if FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1.contains(&event_type)
+        && inputs_request(sources)
+    {
         (
             FactualRuleV1::ProviderResponseDeferred,
             FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1,
