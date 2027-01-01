@@ -332,6 +332,49 @@ fn folded_of(
     Ok(fold.into_folded())
 }
 
+/// A host over another person's root, whose one Event is of `author`, and a
+/// Fork of it that `actor` owns.
+fn fork_of_anothers_root(
+    directory: &tempfile::TempDir,
+    (actor, other): (EntityId, EntityId),
+    author: EntityId,
+) -> (ErasureExecutionHostV1, TimelineId) {
+    seeded_export_host(directory, |store| {
+        let meta = TimelineMeta::root_owned("r", other);
+        let root = store.create_timeline_with_meta(meta).must().id();
+        let payload = CanonicalBytes::from_vec(vec![1]);
+        let draft = EventDraft::new(author, Kind::new("note"), payload);
+        store.append(root, &[draft]).must();
+        let at = Seq::from_u64(1);
+        let meta = TimelineMeta::forked_from_owned(root, at, "f", actor);
+        store.create_timeline_with_meta(meta).must().id()
+    })
+}
+
+/// Another person's ancestor hides a Fork that inherits only Events of the
+/// actor, so no row of its history is withheld.
+#[test]
+fn another_persons_ancestor_hides_a_fork_without_a_withheld_row() {
+    let directory = tempfile::tempdir().must();
+    let (actor, other) = (EntityId::new(), EntityId::new());
+    let (mut host, fork) = fork_of_anothers_root(&directory, (actor, other), actor);
+    host.assign_test_person_key(actor).must();
+    host.assign_test_person_key(other).must();
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let mut new = built_new(&mut host, &commit, &admission);
+    let folded = export_ok(folded_of(&mut host, &mut new)).must();
+    let results: Vec<_> = folded
+        .results
+        .iter()
+        .map(|result| (result.timeline_id, result.event_count, result.hidden))
+        .collect();
+    assert_eq!(
+        (results, folded.skipped),
+        (vec![(fork, 1, true)], Vec::new())
+    );
+}
+
 /// The ancestor is another person's root. While its key waits for its
 /// destruction at the pin, the store freezes the Fork with it, so the Fork's
 /// member is not read and has neither a result nor a skip.
@@ -340,16 +383,7 @@ fn a_fork_of_an_ancestor_with_a_pending_key_is_a_frozen_member() {
     for pending in [false, true] {
         let directory = tempfile::tempdir().must();
         let (actor, other) = (EntityId::new(), EntityId::new());
-        let (mut host, fork) = seeded_export_host(&directory, |store| {
-            let meta = TimelineMeta::root_owned("r", other);
-            let root = store.create_timeline_with_meta(meta).must().id();
-            let payload = CanonicalBytes::from_vec(vec![1]);
-            let draft = EventDraft::new(other, Kind::new("note"), payload);
-            store.append(root, &[draft]).must();
-            let at = Seq::from_u64(1);
-            let meta = TimelineMeta::forked_from_owned(root, at, "f", actor);
-            store.create_timeline_with_meta(meta).must().id()
-        });
+        let (mut host, fork) = fork_of_anothers_root(&directory, (actor, other), other);
         host.assign_test_person_key(actor).must();
         host.assign_test_person_key(other).must();
         if pending {

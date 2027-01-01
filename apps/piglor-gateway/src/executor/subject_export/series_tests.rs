@@ -399,6 +399,29 @@ fn the_epoch_bound_drops_a_later_timeline_and_cuts_a_first_one() {
     assert_eq!(epochs(&third), [2]);
 }
 
+/// A later Timeline is dropped after its epoch was read: the volume claims
+/// only the epochs of what it holds.
+#[test]
+fn the_epochs_of_a_dropped_timeline_are_not_claimed() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let a = root_at(&mut host, actor, 1, 1);
+    let b = root_at(&mut host, actor, 2, 0);
+    let mut host = migrate_export_host(host);
+    for byte in [1, 2] {
+        append_export_event(&mut host, b, actor, "note", vec![byte]);
+    }
+    let limits = ExportLimitsV1 {
+        read_bytes: 2 * ONE_EVENT,
+        ..ExportLimitsV1::SERVED
+    };
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, limits);
+    assert_eq!(first.claim.timelines, [pinned_export_timeline(a, 1, true)]);
+    assert_eq!(first.claim.series.next, Some(position(b, 1, None)));
+    assert_eq!(claimed_epochs(&first), [1]);
+}
+
 /// A volume ends before a revision that does not fit; a first revision that
 /// does not fit is the internal-failure arm.
 #[test]
