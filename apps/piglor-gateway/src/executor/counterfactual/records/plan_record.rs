@@ -245,7 +245,7 @@ impl EnsemblePlanRecordV1 {
         Self {
             replicate_ensemble_id,
             parent_cut: request.parent_cut.clone(),
-            tier: ReplayTierV1::Strict,
+            tier: ReplayTierV1::of_profile(&request.profile_id),
             conditions: conditions.collect(),
             control: None,
             members: members.collect(),

@@ -10,7 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pos_conformance::counterfactual::plan::FrozenArtifactDescriptorV1;
+use pos_conformance::counterfactual::{
+    claim::CounterfactualClaimV1, plan::FrozenArtifactDescriptorV1,
+};
 use pos_runtime::community_plugin_host::cbor;
 use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use ulid::Ulid;
@@ -124,16 +126,6 @@ pub enum MemberStateV1 {
     Failed,
 }
 
-/// What a member result says it recomputed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CounterfactualClaimV1 {
-    /// `profile-recomputation`.
-    #[default]
-    ProfileRecomputation,
-    /// `recorded-counterfactual`.
-    RecordedCounterfactual,
-}
-
 /// The replay tier of a member or an Ensemble.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReplayTierV1 {
@@ -214,10 +206,7 @@ impl Named for MemberStateV1 {
 }
 
 impl Named for CounterfactualClaimV1 {
-    const TABLE: &'static [(&'static str, Self)] = &[
-        ("profile-recomputation", Self::ProfileRecomputation),
-        ("recorded-counterfactual", Self::RecordedCounterfactual),
-    ];
+    const TABLE: &'static [(&'static str, Self)] = &Self::TEXTS;
 }
 
 impl Named for ReplayTierV1 {
@@ -240,15 +229,30 @@ impl Named for StopReasonV1 {
     ];
 }
 
-impl CounterfactualClaimV1 {
-    /// The wire text of the claim.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        self.name()
-    }
-}
-
 impl ReplayTierV1 {
+    /// The tier the execution profile of a request fixes: strict for a
+    /// deterministic profile, and recorded, which claims less, for any other.
+    #[must_use]
+    pub fn of_profile(profile_id: &str) -> Self {
+        if matches!(
+            profile_id,
+            "deterministic-local-v1" | "deterministic-air-gapped-v1"
+        ) {
+            Self::Strict
+        } else {
+            Self::Recorded
+        }
+    }
+
+    /// What a result of this tier claims.
+    #[must_use]
+    pub const fn claim(self) -> CounterfactualClaimV1 {
+        match self {
+            Self::Strict => CounterfactualClaimV1::ProfileRecomputation,
+            Self::Recorded => CounterfactualClaimV1::RecordedCounterfactual,
+        }
+    }
+
     /// The wire text of the tier.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -1415,17 +1419,6 @@ pub struct EnsembleRefV1 {
     pub condition_index: u8,
     /// The replicate of the condition, 0 to 15.
     pub replicate_index: u8,
-}
-
-impl MemberLabelsV1 {
-    /// A strict profile recomputation with no person after the cut that ran
-    /// to its end.
-    pub const RECOMPUTED: Self = Self {
-        counterfactual_claim: CounterfactualClaimV1::ProfileRecomputation,
-        tier: ReplayTierV1::Strict,
-        people_after_cut: PeopleAfterCutV1::Absent,
-        stop_reason: None,
-    };
 }
 
 impl Wire for EnsembleRefV1 {

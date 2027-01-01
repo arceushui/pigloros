@@ -336,7 +336,7 @@ async fn a_member_without_a_fork_is_not_read() -> Result<(), Box<dyn std::error:
         cfr1_digest: None,
         failure: None,
         fork_provenance: None,
-        labels: super::super::records::MemberLabelsV1::RECOMPUTED,
+        labels: super::super::records::MemberLabelsV1::default(),
         ensemble: None,
     };
     let read = served.gateway.member_values(&result, &[], 2).await;
