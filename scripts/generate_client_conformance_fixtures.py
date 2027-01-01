@@ -71,7 +71,7 @@ def weights(*chosen: tuple[str, int]) -> dict:
 
 
 WEIGHTS = weights(("nature", 800_000), ("cost", -400_000))
-INCLUDE = {"/include": ["events", "revisions"]}
+INCLUDE = {"/include": ["events", "revisions", "ensemble"]}
 SOCIETY = "01JC0GATEWAYW90S0C1ETY0001"
 
 

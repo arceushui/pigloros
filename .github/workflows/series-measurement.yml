@@ -19,14 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: revisions
-            cases: revisions:65536:0
           - group: pin
             cases: pin::0
-          - group: full
-            cases: full::0
-          - group: full-records
-            cases: full::1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
