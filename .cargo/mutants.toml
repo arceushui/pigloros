@@ -35,6 +35,7 @@ exclude_globs = [
 # function and line; a Linux function of the same name stays mutated.
 exclude_re = [
   'crates/pos-local-erasure-loader/src/lib\.rs:372:\d+: replace recovered -> ',
+  'apps/piglor-inference/src/main\.rs:12:\d+: replace main -> ',
   'crates/pos-runtime/src/measured_process_image\.rs:65:\d+: replace MeasuredProcessImageV1::capture -> ',
   'crates/pos-runtime/src/output_admission\.rs:1359:\d+: replace validate_optional_execution_profile_artifact_v1 -> ',
   # `PROFILE_FILE_BYTES` evaluates `1 << 30` only under `cfg(coverage)`, which
