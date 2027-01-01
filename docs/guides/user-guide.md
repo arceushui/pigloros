@@ -125,8 +125,9 @@ Do this **before** you take back consent or erase.
 > **A copy of an export can't be recalled.** Once a file is saved on your computer or passed on,
 > no later erasure and no withdrawn consent removes it.
 
-Open **Finish**, then **Export your data**. Keep **Events of your Timelines** and **Preference and
-OptionSpec revisions** ticked. Tick **Requests and results of your Forks** too if you compared Forks.
+Open **Finish**, then **Export your data**. Keep **Events of your Timelines**, **Preference and
+OptionSpec revisions** and **Requests and results of your Forks** ticked: together they are all your
+data.
 Tick **I understand that copies I save cannot be recalled** and
 choose **Make the export**.
 

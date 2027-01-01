@@ -109,7 +109,7 @@ function exports(ctx) {
   const parts = [
     ["events", "Events of your Timelines", true],
     ["revisions", "Preference and OptionSpec revisions", true],
-    ["ensemble", "Requests and results of your Forks", false],
+    ["ensemble", "Requests and results of your Forks", true],
   ].map(([value, label, on]) => [value, label, box({ checked: on })]);
   const acknowledged = box();
   return h(
