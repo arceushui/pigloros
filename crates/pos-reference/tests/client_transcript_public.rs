@@ -249,10 +249,7 @@ fn a_dropped_exchange_must_be_the_one_the_case_drops() -> TestResult {
     };
     let retried = vec![withheld(export("k", lost())), export("k", receipt())];
     assert!(check_with(&drops_an_export(), retried.clone())?.is_ok());
-    let other = vec![
-        withheld(timeline("mine", lost())),
-        export("k", receipt()),
-    ];
+    let other = vec![withheld(timeline("mine", lost())), export("k", receipt())];
     for (rules_of_case, exchanges) in [
         (drops_an_export(), vec![export("k", receipt())]),
         (drops_an_export(), other),

@@ -2228,7 +2228,10 @@ fn insert_second_fixture(
     members: &mut BTreeMap<String, (Vec<u8>, u8)>,
     options: CorpusOptions<'_>,
 ) -> TestResult<()> {
-    let Some(second) = options.selected.and_then(|selected| selected.second.as_ref()) else {
+    let Some(second) = options
+        .selected
+        .and_then(|selected| selected.second.as_ref())
+    else {
         return Ok(());
     };
     members.insert(SECOND_OUTPUT.to_owned(), (second.oracle.clone(), 1));
@@ -3768,7 +3771,10 @@ fn expected_results(
         let runs = options.selected.is_none() || modes.contains(&mode);
         listed.extend(runs.then_some((case_id, path)));
     }
-    if let Some(second) = options.selected.and_then(|selected| selected.second.as_ref()) {
+    if let Some(second) = options
+        .selected
+        .and_then(|selected| selected.second.as_ref())
+    {
         let runs = second.scope.modes.contains(&mode);
         listed.extend(runs.then(|| (second.case_id.clone(), SECOND_OUTPUT.to_owned())));
     }
@@ -3783,21 +3789,23 @@ fn expected_results(
     }
     let mut expected = listed
         .into_iter()
-        .map(|(case_id, path)| -> TestResult<((String, Vec<u8>), Value)> {
-            let value = array(vec![
-                text(&case_id),
-                uint(options.claim_layer),
-                bytes(&execution),
-                uint(mode),
-                text(&path),
-                bytes(
-                    &members
-                        .get(&path)
-                        .map_or(expected_output_digest, |(member, _)| hash(member)),
-                ),
-            ]);
-            Ok(((case_id, canonical(&value)?), value))
-        })
+        .map(
+            |(case_id, path)| -> TestResult<((String, Vec<u8>), Value)> {
+                let value = array(vec![
+                    text(&case_id),
+                    uint(options.claim_layer),
+                    bytes(&execution),
+                    uint(mode),
+                    text(&path),
+                    bytes(
+                        &members
+                            .get(&path)
+                            .map_or(expected_output_digest, |(member, _)| hash(member)),
+                    ),
+                ]);
+                Ok(((case_id, canonical(&value)?), value))
+            },
+        )
         .collect::<TestResult<Vec<_>>>()?;
     // CFB1 orders expected results by case ID text, then the rest of the key; the
     // canonical CBOR bytes alone would order a shorter case ID first.

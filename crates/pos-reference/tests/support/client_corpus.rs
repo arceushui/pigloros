@@ -30,16 +30,7 @@ const CLAIM_LAYER: u64 = 3;
 const MODES: [&str; 2] = ["local", "air-gapped"];
 /// The families that hold client cases, which are the mandatory ones.
 const WITH_CASES: [&str; 4] = ["positive", "denied", "deletion-redaction", "downgrade"];
-const BUDGET: [u64; 8] = [
-    1 << 20,
-    1 << 20,
-    64,
-    64,
-    1 << 20,
-    1 << 20,
-    1 << 20,
-    1 << 30,
-];
+const BUDGET: [u64; 8] = [1 << 20, 1 << 20, 64, 64, 1 << 20, 1 << 20, 1 << 20, 1 << 30];
 const EVIDENCE: &[u8] = b"{\"evidence\":\"engineering\"}\n";
 const MAX_CONTRACT_BYTES: u64 = 8 * 1024 * 1024;
 

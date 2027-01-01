@@ -14,8 +14,7 @@ use pos_reference::client_family::{
 };
 use pos_reference::client_transcript::GatewayContractV1;
 use pos_reference::evaluator::{
-    AdapterError, AttemptArtifact, AttemptTransportCaps, CaseAttempt, SubjectAdapter,
-    SubjectResult,
+    AdapterError, AttemptArtifact, AttemptTransportCaps, CaseAttempt, SubjectAdapter, SubjectResult,
 };
 use pos_reference::evaluator_domain::{ClaimLayer, ExecutionMode, FixtureFamily};
 use pos_reference::evaluator_protocol::SubjectAdapterKind;
@@ -308,7 +307,11 @@ fn the_generated_payloads_name_the_pinned_contract_and_readable_rules() -> TestR
         let payload = fs::read(cases().join(format!("families/{family}.payload.cbor")))?;
         let kept: Vec<_> = ids.iter().map(|id| (*id, TRANSCRIPT)).collect();
         // The vector transcript is not of these cases: a case whose rules were read fails.
-        assert_eq!(observed(payload, &kept)?.is_some(), !ids.is_empty(), "{family}");
+        assert_eq!(
+            observed(payload, &kept)?.is_some(),
+            !ids.is_empty(),
+            "{family}"
+        );
     }
     Ok(())
 }
@@ -324,7 +327,10 @@ fn write(path: &Path, content: &[u8]) -> TestResult {
 /// vector transcript passes.
 fn tree(root: &Path) -> TestResult {
     write(&root.join("clients/clean-room-cli/pigloros.py"), b"start")?;
-    write(&root.join("clients/clean-room-cli/pigloros_client/a.py"), b"a")?;
+    write(
+        &root.join("clients/clean-room-cli/pigloros_client/a.py"),
+        b"a",
+    )?;
     for (file, content) in [
         ("contracts/gateway/v1/openapi.json", CONTRACT),
         (
