@@ -9,6 +9,17 @@ const RESPONSE_LIMIT: usize = 256;
 const ACTION_LIMIT: usize = 512;
 const MAX_CHOICE_VALUES: usize = 4;
 pub(crate) const WAIT_ACT_KIND: u16 = 0;
+/// The names of act table version 1, by act kind.
+const ACT_NAMES: [&str; 8] = [
+    "wait",
+    "speech.greet",
+    "speech.ask",
+    "speech.tell",
+    "speech.offer",
+    "speech.accept",
+    "speech.refuse",
+    "speech.leave",
+];
 const CERTAIN: u32 = 1 << 20;
 
 const RESPONSE_MAGIC: [u8; 4] = *b"PDP1";
@@ -161,6 +172,14 @@ impl AgentActionV2 {
     #[must_use]
     pub const fn fields(&self) -> &AgentActionFieldsV2 {
         &self.0
+    }
+
+    /// The act's name; `None` for a kind that act table version 1 does not list.
+    #[must_use]
+    pub fn act_name(&self) -> Option<&'static str> {
+        ACT_NAMES
+            .get(usize::from(self.0.choice.entry().act.kind))
+            .copied()
     }
 
     #[must_use]

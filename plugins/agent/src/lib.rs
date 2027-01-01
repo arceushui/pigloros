@@ -819,6 +819,65 @@ mod tests {
         );
     }
 
+    fn model_action(kind: u16) -> Vec<u8> {
+        let act = protocol::content::ContentActV1 {
+            kind,
+            target: Some(protocol::content::ContentReferenceV1::Entity(
+                EntityId::new(),
+            )),
+            reference: None,
+            arguments: Vec::new(),
+        };
+        let choice =
+            protocol::choice::ModelChoiceV1::try_new(protocol::content::CatalogueEntryV1 {
+                act,
+                topic: Some(8),
+            })
+            .test_ok();
+        protocol::choice::AgentActionV2::try_new(protocol::choice::AgentActionFieldsV2 {
+            choice,
+            confidence: protocol::choice::ModelConfidenceV1::try_from(2336).test_ok(),
+            driver_tick: 7,
+            catalogue_hash: [8; 32],
+            decision_record_hash: [9; 32],
+        })
+        .test_ok()
+        .encode()
+    }
+
+    #[test]
+    fn reducer_names_only_the_act_of_a_model_action() {
+        let reducer = AgentReducer;
+        let entity = EntityId::new();
+        let mut state = reducer.initial();
+
+        for (kind, name) in [
+            (1, "speech.greet"),
+            (2, "speech.ask"),
+            (3, "speech.tell"),
+            (4, "speech.offer"),
+            (5, "speech.accept"),
+            (6, "speech.refuse"),
+            (7, "speech.leave"),
+            // A kind the act table does not list keeps the last name.
+            (8, "speech.leave"),
+        ] {
+            let event = make_action_event_with_payload(entity, model_action(kind));
+            reducer.apply(&mut state, &event);
+            assert_eq!(
+                state.get("last_action").and_then(serde_json::Value::as_str),
+                Some(name),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            state
+                .get("action_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(8)
+        );
+    }
+
     #[test]
     fn reducer_rejects_cbor_boundary_forms_without_private_codec_access() {
         let reducer = AgentReducer;

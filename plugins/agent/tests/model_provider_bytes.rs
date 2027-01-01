@@ -4,6 +4,11 @@ include!("model_provider_support/shared.rs");
 
 use ciborium::value::Value;
 use pos_core::ids::{EntityId, TimelineId};
+use pos_core::{
+    CanonicalBytes, Hash, ObservationArtifactV1, ObservationRecordDraftV1, ObservationRecordV1,
+    ObservationSnapshotDraftV1, ObservationSnapshotV1, ObservationStatusV1, PluginId,
+    PrincipalRefV1, Seq,
+};
 use pos_plugin_agent::protocol::closure::{
     ComponentVersionV1, ComputeStackV1, GpuV1, InferenceEngineV1, KernelModeV1,
     ModelArtifactClosureFieldsV1, ModelArtifactClosureV1, ModelExecutionEnvironmentFieldsV1,
@@ -600,9 +605,60 @@ fn binding() -> CatalogueBindingV1 {
     }
 }
 
+/// The `OBS1` of one present record of the resident.
+fn observation_of_one_record() -> CanonicalBytes {
+    let hash = |byte| Hash::from_bytes([byte; 32]);
+    let timeline = TimelineId::from_ulid(Ulid::from(span(0)));
+    let value = CanonicalBytes::from_vec(b"one observed value".to_vec());
+    let artifact = ObservationArtifactV1::try_new(value).test_ok();
+    let record = ObservationRecordV1::try_from_draft(ObservationRecordDraftV1 {
+        participant_id: resident(),
+        resource: "projection.profile".to_owned(),
+        data_category: "profile.preferences".to_owned(),
+        status: ObservationStatusV1::Present,
+        artifact_digest: Some(artifact.digest()),
+        source_timeline: timeline,
+        source_position: Seq::from_u64(7),
+        schema: "profile.v1".to_owned(),
+        source_digest: hash(3),
+        projection_digest: Some(hash(4)),
+        provenance_digest: hash(5),
+        minimization_revision: hash(6),
+    })
+    .test_ok();
+    ObservationSnapshotV1::try_from_draft(ObservationSnapshotDraftV1 {
+        principal: PrincipalRefV1::try_new([7; 16], "host.test").test_ok(),
+        participant_id: resident(),
+        plugin_id: PluginId::from_ulid(Ulid::from(span(0x20))),
+        installation_id: [0x22; 16],
+        timeline_id: timeline,
+        observed_through: Seq::from_u64(7),
+        authority_timeline: timeline,
+        authority_position: Seq::from_u64(9),
+        authorization_request_digest: hash(0x23),
+        authorization_decision_digest: hash(0x24),
+        grant_chain_bindings: vec![hash(0x25)],
+        consent_policy_revision: hash(0x26),
+        capability_policy_revision: hash(0x27),
+        revocation_epoch: 0,
+        visibility_policy_revision: hash(0x28),
+        schema_revision: hash(0x29),
+        minimization_revision: hash(6),
+        records: vec![record],
+        artifacts: vec![artifact],
+        prior_snapshot_digest: None,
+        provenance_digest: hash(0x2A),
+    })
+    .test_ok()
+    .encode()
+    .test_ok()
+}
+
 #[test]
 fn a_bound_input_and_its_check_are_made_of_the_framed_digests() {
-    let observation = blake3::hash(b"observation plaintext");
+    let snapshot = observation_of_one_record();
+    assert_golden("observation", snapshot.as_slice());
+    let observation = blake3::hash(snapshot.as_slice());
     let state = blake3::hash(&golden_bytes("state"));
     let observed = observation_digest(&PROVENANCE_KEY, observation.as_bytes());
     let remembered = state_digest(&PROVENANCE_KEY, state.as_bytes());
