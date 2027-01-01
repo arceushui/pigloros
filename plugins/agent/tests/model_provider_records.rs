@@ -672,39 +672,6 @@ const RECORDS: [(&str, Recode); 35] = [
     ("speech_content", recode_speech),
 ];
 
-/// The value with one node at a time replaced by a float.
-fn with_a_float(value: &Value) -> Vec<Value> {
-    let mut variants = vec![Value::Float(1.5)];
-    if let Value::Array(items) = value {
-        for (index, item) in items.iter().enumerate() {
-            for variant in with_a_float(item) {
-                let mut changed = items.clone();
-                changed[index] = variant;
-                variants.push(Value::Array(changed));
-            }
-        }
-    }
-    variants
-}
-
-/// The value with one array at a time cut to a shorter length.
-fn cut_short(value: &Value) -> Vec<Value> {
-    let mut variants = Vec::new();
-    if let Value::Array(items) = value {
-        for length in 0..items.len() {
-            variants.push(Value::Array(items[..length].to_vec()));
-        }
-        for (index, item) in items.iter().enumerate() {
-            for variant in cut_short(item) {
-                let mut changed = items.clone();
-                changed[index] = variant;
-                variants.push(Value::Array(changed));
-            }
-        }
-    }
-    variants
-}
-
 #[test]
 fn golden_vectors_are_decoded_and_encoded_exactly() {
     for (name, recode) in RECORDS {

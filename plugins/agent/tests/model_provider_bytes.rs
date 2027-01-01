@@ -900,3 +900,58 @@ fn a_state_event_refuses_other_tags_horizons_and_orders() {
         Err(AgentDecisionError::MalformedWire)
     );
 }
+
+/// Decodes one record and encodes it again.
+type Recode = fn(&[u8]) -> Result<Vec<u8>, AgentDecisionError>;
+
+fn recode_closure(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
+    ModelArtifactClosureV1::decode(bytes).map(|value| value.encode())
+}
+
+fn recode_environment(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
+    ModelExecutionEnvironmentV1::decode(bytes).map(|value| value.encode())
+}
+
+fn recode_answers(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
+    ConsentAnswersV1::decode(bytes).map(|value| value.encode())
+}
+
+fn recode_state(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
+    StateRecordV1::decode(bytes).map(|value| value.encode())
+}
+
+fn recode_event(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
+    ResidentStateEventV1::decode(bytes).map(|value| value.encode())
+}
+
+const RECORDS: [(&str, Recode); 8] = [
+    ("closure", recode_closure),
+    ("environment_cpu", recode_environment),
+    ("environment_gpu", recode_environment),
+    ("answers", recode_answers),
+    ("state", recode_state),
+    ("state_later", recode_state),
+    ("state_event", recode_event),
+    ("state_event_removals", recode_event),
+];
+
+#[test]
+fn only_the_exact_bytes_of_a_record_are_read() {
+    for (name, recode) in RECORDS {
+        let bytes = golden_bytes(name);
+        assert_eq!(recode(&bytes), Ok(bytes.clone()), "{name}");
+        let tree = from_cbor(&bytes);
+        for variant in with_a_float(&tree) {
+            assert!(recode(&to_cbor(&variant)).is_err(), "{name}: {variant:?}");
+        }
+        for variant in cut_short(&tree) {
+            let shortened = to_cbor(&variant);
+            if let Ok(again) = recode(&shortened) {
+                assert_eq!(again, shortened, "{name}");
+            }
+        }
+        let mut longer = bytes;
+        longer.push(0);
+        assert!(recode(&longer).is_err(), "{name}");
+    }
+}

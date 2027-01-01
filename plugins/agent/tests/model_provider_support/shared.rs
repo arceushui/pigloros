@@ -90,3 +90,36 @@ fn friend() -> pos_core::ids::EntityId {
 fn place() -> pos_core::ids::EntityId {
     entity(0x40)
 }
+
+/// The value with one node at a time replaced by a float.
+fn with_a_float(value: &ciborium::value::Value) -> Vec<ciborium::value::Value> {
+    let mut variants = vec![ciborium::value::Value::Float(1.5)];
+    if let ciborium::value::Value::Array(items) = value {
+        for (index, item) in items.iter().enumerate() {
+            for variant in with_a_float(item) {
+                let mut changed = items.clone();
+                changed[index] = variant;
+                variants.push(ciborium::value::Value::Array(changed));
+            }
+        }
+    }
+    variants
+}
+
+/// The value with one array at a time cut to a shorter length.
+fn cut_short(value: &ciborium::value::Value) -> Vec<ciborium::value::Value> {
+    let mut variants = Vec::new();
+    if let ciborium::value::Value::Array(items) = value {
+        for length in 0..items.len() {
+            variants.push(ciborium::value::Value::Array(items[..length].to_vec()));
+        }
+        for (index, item) in items.iter().enumerate() {
+            for variant in cut_short(item) {
+                let mut changed = items.clone();
+                changed[index] = variant;
+                variants.push(ciborium::value::Value::Array(changed));
+            }
+        }
+    }
+    variants
+}
