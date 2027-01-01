@@ -3,11 +3,15 @@
 use super::model::{
     AgentDecisionRequestV2, ProviderInputV1, ReplayCheckV1, ReplaySlotV1, RequestKindV1,
 };
+use super::result::ProviderResultV2;
 use super::wire::{
-    array_of, bytes_of, canonical, domain_hash, record_start, write_list, write_optional,
-    write_value, Decoded, Fields,
+    array_of, bytes_of, canonical, domain_hash, record_start, write_optional_digest, write_value,
+    Decoded, Fields,
 };
-use super::{decode_array, write_bytes, write_uint, AgentDecisionError};
+use super::{
+    decode_array, decode_request_fields, derive_hash, write_bytes, write_uint, AgentDecisionError,
+    AgentDecisionRequestV1,
+};
 use ciborium::value::Value;
 
 const ISSUED_LIMIT: usize = 1082;
@@ -15,10 +19,8 @@ const DECISION_V2_LIMIT: usize = 4096;
 const EMBEDDED_LIMIT: usize = 2048;
 /// Levels of arrays, few enough that a decision record holding them decodes.
 const EMBEDDED_DEPTH: usize = 16;
-const RESULT_LIMIT: usize = 320;
-const ATTEMPT_LIMIT: usize = 256;
-const MAX_ATTEMPTS: usize = 4;
 const REFUSED_KIND: u8 = 4;
+const UNSENT_FORM: u8 = 4;
 
 const ISSUED_MAGIC: [u8; 4] = *b"RIR1";
 const DECISION_V2_MAGIC: [u8; 4] = *b"PDR2";
@@ -29,31 +31,33 @@ const DECISION_V2_DOMAIN: &[u8] = b"PiglorOS.DecisionRecord.v2\0";
 /// Why a request pending at a Fork cut was not sent again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReissueRefusalV1 {
-    ConsentChangedAtReissue,
-    ContentUnavailable,
-    ContentChangedAtReissue,
-    StrictTierNoWords,
+    ConsentChangedAtReissue = 1,
+    ContentUnavailable = 2,
+    ContentChangedAtReissue = 3,
+    StrictTierNoWords = 4,
+    /// The rebuilt content is the parent's, and a token bound cannot be met.
+    PromptTooLarge = 5,
 }
 
 impl ReissueRefusalV1 {
+    const ALL: [Self; 5] = [
+        Self::ConsentChangedAtReissue,
+        Self::ContentUnavailable,
+        Self::ContentChangedAtReissue,
+        Self::StrictTierNoWords,
+        Self::PromptTooLarge,
+    ];
+
     #[must_use]
     pub const fn code(self) -> u8 {
-        match self {
-            Self::ConsentChangedAtReissue => 1,
-            Self::ContentUnavailable => 2,
-            Self::ContentChangedAtReissue => 3,
-            Self::StrictTierNoWords => 4,
-        }
+        self as u8
     }
 
-    const fn from_code(code: u8) -> Decoded<Self> {
-        match code {
-            1 => Ok(Self::ConsentChangedAtReissue),
-            2 => Ok(Self::ContentUnavailable),
-            3 => Ok(Self::ContentChangedAtReissue),
-            4 => Ok(Self::StrictTierNoWords),
-            _ => Err(AgentDecisionError::MalformedWire),
-        }
+    fn from_code(code: u8) -> Decoded<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.code() == code)
+            .ok_or(AgentDecisionError::MalformedWire)
     }
 }
 
@@ -236,11 +240,11 @@ impl EmbeddedRecordV1 {
         &self.0
     }
 
-    fn write(&self, output: &mut Vec<u8>) {
+    pub(super) fn write(&self, output: &mut Vec<u8>) {
         output.extend_from_slice(&self.0);
     }
 
-    fn read(value: Value) -> Decoded<Self> {
+    pub(super) fn read(value: Value) -> Decoded<Self> {
         let elements = Value::Array(array_of(value)?);
         let mut output = Vec::new();
         write_value(&mut output, &elements, EMBEDDED_DEPTH)?;
@@ -262,7 +266,7 @@ pub enum ProviderRequestV2 {
     },
 }
 
-/// The fields of a `PDR2` record.
+/// The fields of a `PDR2` record of a request that was made.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecisionRecordFieldsV2 {
     pub request: ProviderRequestV2,
@@ -271,8 +275,7 @@ pub struct DecisionRecordFieldsV2 {
     pub integrity_tag: [u8; 32],
     pub slot: ReplaySlotV1,
     pub response_digest: Option<[u8; 32]>,
-    pub result: EmbeddedRecordV1,
-    pub attempts: Vec<EmbeddedRecordV1>,
+    pub result: ProviderResultV2,
 }
 
 impl DecisionRecordFieldsV2 {
@@ -287,46 +290,17 @@ impl DecisionRecordFieldsV2 {
         }
     }
 
-    fn items_fit(&self) -> bool {
-        self.result.as_bytes().len() <= RESULT_LIMIT
-            && self.attempts.len() <= MAX_ATTEMPTS
-            && self
-                .attempts
-                .iter()
-                .all(|attempt| attempt.as_bytes().len() <= ATTEMPT_LIMIT)
-    }
-}
-
-/// `PDR2`: the decision record of a model provider, in its decision or render form.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DecisionRecordV2(DecisionRecordFieldsV2);
-
-impl DecisionRecordV2 {
-    /// # Errors
-    ///
-    /// Returns [`AgentDecisionError::InconsistentModelRecord`] when the request,
-    /// input and slot do not agree, or a nested record or the attempt count is
-    /// over its bound.
-    pub fn try_new(fields: DecisionRecordFieldsV2) -> Result<Self, AgentDecisionError> {
-        (fields.request_agrees() && fields.items_fit())
-            .then_some(Self(fields))
-            .ok_or(AgentDecisionError::InconsistentModelRecord)
+    fn is_consistent(&self) -> bool {
+        self.request_agrees() && self.result.agrees(self.slot.kind, self.response_digest)
     }
 
-    #[must_use]
-    pub const fn fields(&self) -> &DecisionRecordFieldsV2 {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let fields = &self.0;
-        let render = matches!(fields.request, ProviderRequestV2::Render { .. });
-        let form = u64::from(render) + 2 * u64::from(fields.reissued_in_place);
+    fn encode(&self) -> Vec<u8> {
+        let render = matches!(self.request, ProviderRequestV2::Render { .. });
+        let form = u64::from(render) + 2 * u64::from(self.reissued_in_place);
         let length = 11 - usize::from(render);
         let mut output = record_start(length, DECISION_V2_MAGIC, 2);
         write_uint(&mut output, form);
-        match &fields.request {
+        match &self.request {
             ProviderRequestV2::Decision { request, input } => {
                 output.extend(request.encode());
                 write_bytes(&mut output, &request.hash());
@@ -340,14 +314,147 @@ impl DecisionRecordV2 {
                 write_bytes(&mut output, request_hash);
             }
         }
-        write_bytes(&mut output, &fields.integrity_tag);
-        fields.slot.write(&mut output);
-        write_optional(&mut output, fields.response_digest, |digest, output| {
-            write_bytes(output, &digest);
-        });
-        fields.result.write(&mut output);
-        write_list(&mut output, &fields.attempts, EmbeddedRecordV1::write);
+        write_bytes(&mut output, &self.integrity_tag);
+        self.slot.write(&mut output);
+        write_optional_digest(&mut output, self.response_digest);
+        self.result.write(&mut output);
+        self.result.write_attempts(&mut output);
         output
+    }
+
+    fn from_fields(mut fields: Fields, form: u8) -> Decoded<Self> {
+        let request = if form.is_multiple_of(2) {
+            read_decision_request(&mut fields)?
+        } else {
+            read_render_request(&mut fields)?
+        };
+        Ok(Self {
+            request,
+            reissued_in_place: form >= 2,
+            integrity_tag: fields.bytes()?,
+            slot: fields.value().and_then(ReplaySlotV1::read)?,
+            response_digest: fields.optional(bytes_of)?,
+            result: ProviderResultV2::read(fields.value()?, fields.value()?)?,
+        })
+    }
+}
+
+/// Why a decision's request was never made.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnsentReasonV1 {
+    /// The inference service is not ready or cannot be reached; live only.
+    ProviderUnavailable = 1,
+    PromptContentInvalid = 10,
+    PromptTooLarge = 14,
+}
+
+impl UnsentReasonV1 {
+    const ALL: [Self; 3] = [
+        Self::ProviderUnavailable,
+        Self::PromptContentInvalid,
+        Self::PromptTooLarge,
+    ];
+
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(code: u8) -> Decoded<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.code() == code)
+            .ok_or(AgentDecisionError::MalformedWire)
+    }
+}
+
+/// The unsent form: a decision for which no bound input could be made.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnsentDecisionV2 {
+    pub request: AgentDecisionRequestV1,
+    pub slot: ReplaySlotV1,
+    pub reason: UnsentReasonV1,
+}
+
+impl UnsentDecisionV2 {
+    fn is_consistent(&self) -> bool {
+        self.slot.kind == RequestKindV1::Decision
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut output = record_start(7, DECISION_V2_MAGIC, 2);
+        write_uint(&mut output, u64::from(UNSENT_FORM));
+        let request = self.request.encode_canonical();
+        output.extend_from_slice(&request);
+        write_bytes(
+            &mut output,
+            &derive_hash("pigloros.agent.request.v1", &request),
+        );
+        self.slot.write(&mut output);
+        write_uint(&mut output, u64::from(self.reason.code()));
+        output
+    }
+
+    fn from_fields(mut fields: Fields) -> Decoded<Self> {
+        let values = fields.value().and_then(array_of)?;
+        let request = values
+            .get(2..13)
+            .ok_or(AgentDecisionError::MalformedWire)
+            .and_then(decode_request_fields)?;
+        fields.value()?;
+        Ok(Self {
+            request,
+            slot: fields.value().and_then(ReplaySlotV1::read)?,
+            reason: fields.int().and_then(UnsentReasonV1::from_code)?,
+        })
+    }
+}
+
+/// The forms of a decision record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecisionRecordBodyV2 {
+    Sent(Box<DecisionRecordFieldsV2>),
+    Unsent(Box<UnsentDecisionV2>),
+}
+
+impl DecisionRecordBodyV2 {
+    fn is_consistent(&self) -> bool {
+        match self {
+            Self::Sent(sent) => sent.is_consistent(),
+            Self::Unsent(unsent) => unsent.is_consistent(),
+        }
+    }
+}
+
+/// `PDR2`: the decision record of a model provider.
+///
+/// It has a decision, a render and an unsent form.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecisionRecordV2(DecisionRecordBodyV2);
+
+impl DecisionRecordV2 {
+    /// # Errors
+    ///
+    /// Returns [`AgentDecisionError::InconsistentModelRecord`] when the
+    /// request, input, slot, response digest, result and attempts do not agree,
+    /// or a nested record or the attempt count is over its bound.
+    pub fn try_new(body: DecisionRecordBodyV2) -> Result<Self, AgentDecisionError> {
+        body.is_consistent()
+            .then_some(Self(body))
+            .ok_or(AgentDecisionError::InconsistentModelRecord)
+    }
+
+    #[must_use]
+    pub const fn body(&self) -> &DecisionRecordBodyV2 {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        match &self.0 {
+            DecisionRecordBodyV2::Sent(sent) => sent.encode(),
+            DecisionRecordBodyV2::Unsent(unsent) => unsent.encode(),
+        }
     }
 
     /// # Errors
@@ -357,20 +464,12 @@ impl DecisionRecordV2 {
         let mut fields = Fields::open(input, DECISION_V2_LIMIT)?;
         fields.header()?;
         let form: u8 = fields.int()?;
-        let request = if form.is_multiple_of(2) {
-            read_decision_request(&mut fields)?
+        let body = if form == UNSENT_FORM {
+            DecisionRecordBodyV2::Unsent(Box::new(UnsentDecisionV2::from_fields(fields)?))
         } else {
-            read_render_request(&mut fields)?
+            DecisionRecordBodyV2::Sent(Box::new(DecisionRecordFieldsV2::from_fields(fields, form)?))
         };
-        let record = Self::try_new(DecisionRecordFieldsV2 {
-            request,
-            reissued_in_place: form >= 2,
-            integrity_tag: fields.bytes()?,
-            slot: fields.value().and_then(ReplaySlotV1::read)?,
-            response_digest: fields.optional(bytes_of)?,
-            result: fields.value().and_then(EmbeddedRecordV1::read)?,
-            attempts: fields.list(EmbeddedRecordV1::read)?,
-        })?;
+        let record = Self::try_new(body)?;
         canonical(input, record, Self::encode)
     }
 
