@@ -759,14 +759,21 @@ fn require_export_admission(
 
 /// The ceiling of P23: one more series must fit `exports_per_store`.
 fn require_export_headroom(host: &mut ErasureExecutionHostV1, maximum: usize) -> ExportResult<()> {
+    export_claim_count(host, maximum).and_then(|count| {
+        (count < maximum)
+            .then_some(())
+            .ok_or(SubjectExportFailureV1::StoreFull)
+    })
+}
+
+/// The claims the store records, counted up to `maximum`.
+fn export_claim_count(host: &mut ErasureExecutionHostV1, maximum: usize) -> ExportResult<usize> {
     let count = if export_timeline_recorded(host)? {
         host.read_fenced(|reads| reads.export_request_count(subject_exports_timeline(), maximum))?
     } else {
         0
     };
-    (count < maximum)
-        .then_some(())
-        .ok_or(SubjectExportFailureV1::StoreFull)
+    Ok(count)
 }
 
 /// Pin the items of a fresh request from the start of its volume, in member
@@ -903,14 +910,7 @@ pub(crate) fn finish_new_export(
         .quota
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if first_volume {
-        quota
-            .check_export_quota(commit.principal_id, now, admission.limits.per_minute)
-            .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })?;
-        require_export_headroom(host, admission.limits.exports)?;
-    } else {
-        export_series_of(host, commit)?;
-    }
+    require_export_still_admitted(host, commit, admission, &mut quota, now)?;
     new.build.require_unchanged(host)?;
     let mut claim = export_binding_digest(host.gateway_mode_binding())
         .map(|digest| export_new_claim(commit, digest, &new))?;
@@ -926,6 +926,24 @@ pub(crate) fn finish_new_export(
         export_id: event.id,
         claim,
     })
+}
+
+/// Check again, under the quota lock, what the pin step admitted: the quota
+/// and the ceiling of a first volume, else the predecessor.
+fn require_export_still_admitted(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    admission: &ExportAdmissionV1,
+    quota: &mut ExportQuotaV1,
+    now: Instant,
+) -> ExportResult<()> {
+    if commit.continue_from.is_some() {
+        return export_series_of(host, commit).map(|_| ());
+    }
+    quota
+        .check_export_quota(commit.principal_id, now, admission.limits.per_minute)
+        .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })?;
+    require_export_headroom(host, admission.limits.exports)
 }
 
 /// The claim of a finished build, before its seal.
@@ -1169,13 +1187,14 @@ pub(crate) fn finish_export_page(
         export_page_start(read.cursor, generation, member_count).map(|start| (generation, start))
     })?;
     let rebuilt = assemble_export(host, stored, build.take_members())?;
-    let series = export_page_series(host, stored)?;
-    export_claim_binding(
-        host.gateway_mode_binding(),
-        stored.seq,
-        stored.claim.mode_profile_digest,
-    )
-    .map(|mode| export_page(stored, (generation, start), &rebuilt, (mode, series)))
+    export_page_series(host, stored).and_then(|series| {
+        export_claim_binding(
+            host.gateway_mode_binding(),
+            stored.seq,
+            stored.claim.mode_profile_digest,
+        )
+        .map(|mode| export_page(stored, (generation, start), &rebuilt, (mode, series)))
+    })
 }
 
 /// The place of the volume in its series, with its successor when it has one.
@@ -1406,8 +1425,19 @@ fn export_full_cut(
     (start, limits): (Option<ExportPositionV1>, &ExportLimitsV1),
 ) -> ExportResult<ExportCutV1> {
     let excluded = excluded.export_excluded_timelines(commit.actor, roots);
+    export_cut(host, commit, &excluded, (start, limits))
+        .and_then(|cut| export_fill_cut(host, commit, (roots, cut), (start, limits)))
+}
+
+/// `cut` with the revisions and the results root that follow its Timelines in
+/// the volume.
+fn export_fill_cut(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    (roots, mut cut): (&ResultsRootsV1, ExportCutV1),
+    (start, limits): (Option<ExportPositionV1>, &ExportLimitsV1),
+) -> ExportResult<ExportCutV1> {
     let listed = limits.data_members.saturating_add(1);
-    let mut cut = export_cut(host, commit, &excluded, (start, limits))?;
     let room = listed.saturating_sub(cut.events.len());
     cut.revisions = export_revision_cut(host, commit, (start, room), limits)?;
     if room > cut.revisions.len() {
@@ -1465,13 +1495,23 @@ fn export_ensemble_pin(
                 .transpose()
         });
     };
+    export_named_root(host, current, named).map(Some)
+}
+
+/// The entry of the results root `named` continues, unavailable when it is no
+/// longer `current`.
+fn export_named_root(
+    host: &mut ErasureExecutionHostV1,
+    current: TimelineId,
+    named: ExportPartPositionV1,
+) -> ExportResult<ExportCutTimelineV1> {
     if named.timeline_id != current {
-        return Ok(Some(export_continued(
+        return Ok(export_continued(
             export_unavailable_entry(named.timeline_id),
             named,
-        )));
+        ));
     }
-    export_root_entry(host, current).map(|entry| Some(export_continued(entry, named)))
+    export_root_entry(host, current).map(|entry| export_continued(entry, named))
 }
 
 /// `entry` as the series continues it from `position`: from its first row and
@@ -1545,14 +1585,32 @@ fn export_cut(
     excluded: &[TimelineId],
     (start, limits): (Option<ExportPositionV1>, &ExportLimitsV1),
 ) -> ExportResult<ExportCutV1> {
-    let from = match start {
-        None => None,
-        Some(ExportPositionV1::Timeline(part)) => Some(part),
-        Some(_) => return Ok(ExportCutV1::default()),
-    };
-    if !commit.include.events {
+    if !export_lists_events(commit.include.events, start) {
         return Ok(ExportCutV1::default());
     }
+    export_event_cut(host, commit, excluded, (export_start_part(start), limits))
+}
+
+/// Whether the volume that starts at `start` lists Timelines.
+const fn export_lists_events(requested: bool, start: Option<ExportPositionV1>) -> bool {
+    requested && matches!(start, None | Some(ExportPositionV1::Timeline(_)))
+}
+
+/// The part `start` continues the Timelines from, when it names one.
+const fn export_start_part(start: Option<ExportPositionV1>) -> Option<ExportPartPositionV1> {
+    match start {
+        Some(ExportPositionV1::Timeline(part)) => Some(part),
+        _ => None,
+    }
+}
+
+/// The Timelines of a volume that lists some, from the part `from`.
+fn export_event_cut(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    excluded: &[TimelineId],
+    (from, limits): (Option<ExportPartPositionV1>, &ExportLimitsV1),
+) -> ExportResult<ExportCutV1> {
     let (rows, left_out) = host.read_fenced(|reads| {
         room_timelines(reads).and_then(|rooms| {
             let left_out = [excluded, rooms.as_slice()].concat();

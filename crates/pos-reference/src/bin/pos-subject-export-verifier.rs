@@ -32,10 +32,17 @@ fn main() -> ExitCode {
 fn check(arguments: &[OsString]) -> (u8, String) {
     let checked = match arguments {
         [flag, rest @ ..] if flag == SERIES_FLAG => check_series(rest),
-        [directory, key] => trusted_key(key).map(|key| check_volume(Path::new(directory), &key)),
-        _ => None,
+        _ => check_single(arguments),
     };
     checked.unwrap_or_else(|| (2, USAGE.to_owned()))
+}
+
+/// The check of `<directory> <key>`, `None` for other arguments.
+fn check_single(arguments: &[OsString]) -> Option<(u8, String)> {
+    match arguments {
+        [directory, key] => trusted_key(key).map(|key| check_volume(Path::new(directory), &key)),
+        _ => None,
+    }
 }
 
 fn trusted_key(argument: &OsStr) -> Option<TrustedExportKey> {

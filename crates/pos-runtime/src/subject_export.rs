@@ -1053,6 +1053,30 @@ enum ExportRowSinkV1 {
     Held(Zeroizing<Vec<u8>>),
 }
 
+/// The digest of a hashed part, and the bytes the writer held.
+type ExportSunkV1 = (Option<[u8; 32]>, Option<Zeroizing<Vec<u8>>>);
+
+impl ExportRowSinkV1 {
+    /// What is left of a part of `written` rows under `prefix`, `size` bytes
+    /// long; `None` when a hashed part does not hold the rows it was started
+    /// with.
+    fn finished(self, prefix: &[u8], (written, size): (u64, usize)) -> Option<ExportSunkV1> {
+        match self {
+            Self::Hashed { rows, digest, kept } => (rows == written).then(|| {
+                let digest = Some(*digest.finalize().as_bytes());
+                (digest, kept)
+            }),
+            Self::Held(held) => {
+                let opening = export_part_head(prefix, written);
+                let mut bytes = Zeroizing::new(Vec::with_capacity(size));
+                bytes.extend_from_slice(&opening);
+                bytes.extend_from_slice(&held);
+                Some((None, Some(bytes)))
+            }
+        }
+    }
+}
+
 /// One `EXE3` or `EXC2` part, written as its rows are given.
 pub struct ExportMemberWriterV1 {
     actor: EntityId,
@@ -1215,20 +1239,8 @@ impl ExportMemberWriterV1 {
         let size = self.size_with(0, 0);
         let allowed = self.disclosable && size <= MAX_EXPORT_MEMBER_BYTES_V1;
         let (withheld, written) = (self.withheld, self.written);
-        let member = match self.sink {
-            ExportRowSinkV1::Hashed { rows, digest, kept } => (rows == written).then(|| {
-                let digest = Some(*digest.finalize().as_bytes());
-                (digest, kept)
-            }),
-            ExportRowSinkV1::Held(held) => {
-                let opening = export_part_head(&self.prefix, written);
-                let mut bytes = Zeroizing::new(Vec::with_capacity(size));
-                bytes.extend_from_slice(&opening);
-                bytes.extend_from_slice(&held);
-                Some((None, Some(bytes)))
-            }
-        };
-        member
+        self.sink
+            .finished(&self.prefix, (written, size))
             .filter(|_| allowed)
             .map(|(digest, bytes)| ExportWrittenMemberV1 {
                 digest,
@@ -1544,6 +1556,11 @@ fn export_ref_of(class_code: u64, source_key: &[u8]) -> [u8; 32] {
     export_domain_digest(MEMBER_REF_DOMAIN, &input)
 }
 
+/// Whether a claim names a seal only when it includes events.
+const fn export_seal_is_included(seal_id: Option<[u8; 16]>, include: ExportIncludeV1) -> bool {
+    seal_id.is_none() || include.events
+}
+
 fn export_claim_is_valid(
     claim: &ExportClaimV3,
     is_results_root: &dyn Fn(EntityId, TimelineId) -> bool,
@@ -1568,7 +1585,7 @@ fn export_claim_is_valid(
             .count()
             <= 1,
         include.revisions || revisions.is_empty(),
-        claim.seal_id.is_none() || include.events,
+        export_seal_is_included(claim.seal_id, include),
         export_claim_series_is_valid(&claim.series),
         claim
             .timelines
@@ -1947,20 +1964,24 @@ fn write_export_source_key(out: &mut Vec<u8>, source: ExportDataSourceV1) {
 fn write_export_cut(out: &mut Vec<u8>, claim: &ExportClaimV3) {
     cbor::array(out, claim.timelines.len());
     for timeline in &claim.timelines {
-        cbor::array(out, CLAIM_TIMELINE_FIELDS);
-        write_export_id(out, timeline.timeline_id.inner());
-        cbor::unsigned(out, timeline.local_head);
-        cbor::boolean(out, timeline.available_at_creation);
-        cbor::array(out, timeline.later_parts.len());
-        for first in &timeline.later_parts {
-            cbor::unsigned(out, *first);
-        }
+        write_export_claim_timeline(out, timeline);
     }
     cbor::array(out, claim.revisions.len());
     for revision in &claim.revisions {
         cbor::array(out, 4);
         write_export_revision_key(out, revision.key);
         cbor::boolean(out, revision.available_at_creation);
+    }
+}
+
+fn write_export_claim_timeline(out: &mut Vec<u8>, timeline: &ExportClaimTimelineV1) {
+    cbor::array(out, CLAIM_TIMELINE_FIELDS);
+    write_export_id(out, timeline.timeline_id.inner());
+    cbor::unsigned(out, timeline.local_head);
+    cbor::boolean(out, timeline.available_at_creation);
+    cbor::array(out, timeline.later_parts.len());
+    for first in &timeline.later_parts {
+        cbor::unsigned(out, *first);
     }
 }
 

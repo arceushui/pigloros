@@ -477,6 +477,16 @@ fn limit_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
     }
 }
 
+/// What the `400` of a continuation or of a cursor refuses.
+const fn invalid_request_detail(error: &SubjectExportFailureV1) -> &'static str {
+    match error {
+        SubjectExportFailureV1::InvalidContinuation => {
+            "the export cannot be continued with this request"
+        }
+        _ => "the cursor names a member past the export",
+    }
+}
+
 /// The non-retryable problem of a request or a cursor the export refuses.
 fn request_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
     use ProblemCodeV1 as Code;
@@ -491,15 +501,10 @@ fn request_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
             StatusCode::CONFLICT,
             "the cursor names an older redaction generation",
         ),
-        SubjectExportFailureV1::InvalidContinuation => (
+        SubjectExportFailureV1::InvalidContinuation | SubjectExportFailureV1::CursorOutOfRange => (
             Code::InvalidRequest,
             StatusCode::BAD_REQUEST,
-            "the export cannot be continued with this request",
-        ),
-        SubjectExportFailureV1::CursorOutOfRange => (
-            Code::InvalidRequest,
-            StatusCode::BAD_REQUEST,
-            "the cursor names a member past the export",
+            invalid_request_detail(error),
         ),
         _ => (
             Code::Deleted,

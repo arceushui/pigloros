@@ -156,20 +156,25 @@ impl SubjectExportReport {
         self.not_saved.is_empty()
     }
 
+    /// The line that names the volume and what it is part of.
+    fn volume_line(&self) -> String {
+        let series = if self.whole {
+            "the whole series"
+        } else {
+            "of a series"
+        };
+        format!("volume: {}, {series}", self.volume)
+    }
+
     /// The report as the lines a person reads.
     #[must_use]
     pub fn summary(&self) -> String {
         let claim = usize::try_from(self.replay_claim)
             .ok()
             .and_then(|code| CLAIMS.get(code));
-        let series = if self.whole {
-            "the whole series"
-        } else {
-            "of a series"
-        };
         let mut lines = vec![
             "signature: verified".to_owned(),
-            format!("volume: {}, {series}", self.volume),
+            self.volume_line(),
             "results not re-computed".to_owned(),
             format!("replay claim: {}", claim.copied().unwrap_or("unknown")),
             format!("members without bytes: {:?}", self.without_bytes),
