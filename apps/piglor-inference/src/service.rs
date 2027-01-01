@@ -60,7 +60,8 @@ impl ServiceV1 {
     pub(crate) fn serve(&mut self, listener: &UnixListener) -> io::Error {
         self.write_status(None);
         loop {
-            match listener.accept() {
+            let accepted = listener.accept();
+            match accepted {
                 Ok((stream, _)) => self.connected(&stream),
                 Err(error) => return error,
             }
