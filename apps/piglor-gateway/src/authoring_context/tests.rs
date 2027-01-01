@@ -440,7 +440,7 @@ async fn served_route_discloses_context_tracks_generations_and_enforces_auth() -
         send_get(&app_two, "/v1/authoring-context", Some(ACTOR), None).await?;
     assert_eq!(status_two, StatusCode::OK);
     assert_eq!(body_two["redaction_generation"], 3);
-    assert_eq!(body_two["generation"], 7);
+    assert_eq!(body_two["generation"], 8);
     assert_eq!(body_two["world_bodies"], json!([BODY_ONE, BODY_TWO]));
     assert_ne!(
         body_two["provenance"]["digest"],

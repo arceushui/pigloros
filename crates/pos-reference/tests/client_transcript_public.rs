@@ -1461,7 +1461,7 @@ fn each_keyword_that_only_answers_use_is_applied() -> TestResult {
 fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
     let digest = "0a".repeat(32);
     let cursor = |digest: &str, id: &str, sequence: &str| format!("v1.{digest}.{id}.{sequence}");
-    let cases: [(&str, Vec<String>, Vec<String>); 12] = [
+    let cases: [(&str, Vec<String>, Vec<String>); 13] = [
         (
             r"^[a-z][a-z0-9_.-]*$",
             vec!["a".into(), "a0_.-".into()],
@@ -1552,6 +1552,11 @@ fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
             r"^[0-9a-f]{128}$",
             vec!["0f".repeat(64)],
             vec!["0".repeat(127), "0".repeat(129), "A".repeat(128)],
+        ),
+        (
+            r"^[0-9a-f]{1,64}$",
+            vec!["0".into(), "f".repeat(64)],
+            vec![String::new(), "0".repeat(65), "A".into(), "g".into()],
         ),
     ];
     assert_patterns(&cases)

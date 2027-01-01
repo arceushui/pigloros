@@ -556,24 +556,22 @@ fn derive_room(
         descriptor: candidate,
     };
     let next = parent_revision.saturating_add(1);
-    match revision_at(&revisions, next) {
-        // `parent_revision` is not the head: the ADR-041 section 7 duplicate
-        // of the revision already derived from it (which an exact retry also
-        // is), or a stale proposal. Neither claims the key.
-        Some(derived) => descriptor_of(derived).and_then(|derived| {
-            if derived.descriptor_hash() == admitted.descriptor.descriptor_hash() {
-                existing_at(host, timeline, &revisions, next)
-            } else {
-                Err(RoomStoreErrorV1::StaleParent)
-            }
-        }),
-        None => {
-            let place = ClaimPlace::Room(timeline, admitted.documents.len());
-            claim_request(host, claim, admission, place, |_| Ok(())).and_then(|causation| {
-                append_admitted(host, timeline, &admitted, causation, admission)
-            })
+    let Some(derived) = revision_at(&revisions, next) else {
+        let place = ClaimPlace::Room(timeline, admitted.documents.len());
+        return claim_request(host, claim, admission, place, |_| Ok(())).and_then(|causation| {
+            append_admitted(host, timeline, &admitted, causation, admission)
+        });
+    };
+    // `parent_revision` is not the head: the duplicate of the revision already
+    // derived from it (which an exact retry also is), or a stale proposal.
+    // Neither claims the key.
+    descriptor_of(derived).and_then(|derived| {
+        if derived.descriptor_hash() == admitted.descriptor.descriptor_hash() {
+            existing_at(host, timeline, &revisions, next)
+        } else {
+            Err(RoomStoreErrorV1::StaleParent)
         }
-    }
+    })
 }
 
 /// `governance_ref` must name the host's governance record (#303
