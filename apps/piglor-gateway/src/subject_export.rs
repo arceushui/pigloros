@@ -329,7 +329,7 @@ impl Gateway {
             consent_ref,
             consent_digest,
         };
-        Box::pin(self.admit_export_commit(permit, commit, abandoned))
+        self.admit_export_commit(permit, commit, abandoned)
             .await
             .map(|admitted| export_receipt(&admitted, idempotency_key))
     }
@@ -491,7 +491,7 @@ impl Gateway {
         if let Some(admitted) = found {
             return Ok(admitted);
         }
-        self.build_export_commit(permit, commit, abandoned).await
+        Box::pin(self.build_export_commit(permit, commit, abandoned)).await
     }
 
     /// Under the build slot: pin the cut, build it in steps and, under the
