@@ -20,6 +20,8 @@ from unittest import mock
 
 import yaml
 
+from ci_stage_policy import SafeLoader
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NIGHTLY = "nightly-2026-07-01"
@@ -669,14 +671,16 @@ def check_partition(run: str, parts: list[str], packages: set[str]) -> None:
 
 class MutationWorkflowPolicyTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.workflow = yaml.safe_load(
-            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8")
+        self.workflow = yaml.load(
+            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8"),
+            Loader=SafeLoader,
         )
 
     def test_repository_contract(self) -> None:
         check_contract(self.workflow)
-        ci = yaml.safe_load(
-            (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        ci = yaml.load(
+            (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+            Loader=SafeLoader,
         )
         self.assertIn(
             {"name": "Test mutation workflow policy",
@@ -1537,8 +1541,9 @@ class ShardRunTests(unittest.TestCase):
     def run_step(
         self, assignments: str | None, statuses: dict[str, int],
     ) -> tuple[int, list[str], list[str]]:
-        workflow = yaml.safe_load(
-            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8")
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8"),
+            Loader=SafeLoader,
         )
         run = next(
             step["run"] for step in workflow["jobs"]["mutation"]["steps"]
