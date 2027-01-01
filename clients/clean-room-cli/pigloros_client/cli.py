@@ -712,7 +712,8 @@ def build_parser():
 
     s = group("export", "export of your own data")
     add = command(s, "create", cmd_export_create, "request an export", keyed=True)
-    add("--include", action="append", choices=["events", "revisions", "ensemble"])
+    add("--include", action="append", choices=["events", "revisions", "ensemble"],
+        help="a class to export, repeatable; without it all three")
     add("--acknowledge-external-copies", action="store_true")
     add("--continue-from", type=ulid, metavar="EXPORT", help="make the next volume after this one")
     add = command(s, "get", cmd_export_get, "status and member list")

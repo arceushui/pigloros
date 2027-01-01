@@ -84,7 +84,8 @@
     `more` is false) and leaves the manifest links, and joining of Timeline parts, to the offline
     evaluator. It requires `series`, which the schema leaves optional but says is always served.
 24. **What the walkthrough should include.** Step 10 does not say. *Decided by the
-    user:* `events` and `revisions`; `ensemble` only when asked for (`--include-ensemble`).
+    product owner (2027-01-01):* by default `events`, `revisions` and `ensemble`, for
+    `export create` too, so that nobody erases data that was never exported.
 25. **A series that cannot be continued.** Nothing says what to do if a later volume can never be
     made (for instance, the store is full or the consent was revoked). *Assumed:* the series stays
     incomplete, and the walkthrough revokes and erases nothing.

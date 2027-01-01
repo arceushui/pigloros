@@ -29,7 +29,8 @@ def society_id(run_id):
 def add_parser(groups, common, seconds):
     p = groups.add_parser("golden-path", parents=[common],
                           help="run the whole walkthrough, from session to erasure",
-                          description="Runs the whole walkthrough. It ENDS BY ERASING your private data "
+                          description="Runs the whole walkthrough. It exports everything (events, "
+                                      "revisions and ensemble), then ENDS BY ERASING your private data "
                                       "on the Gateway, including data made before this run.")
     p.add_argument("--acknowledge-erasure", action="store_true")
     p.add_argument("--acknowledge-external-copies", action="store_true")
@@ -37,9 +38,6 @@ def add_parser(groups, common, seconds):
     p.add_argument("--world-body")
     p.add_argument("--run-id", help="repeat an interrupted run")
     p.add_argument("--wait-timeout", type=seconds, default=60.0)
-    p.add_argument("--include-ensemble", action="store_true",
-                   help="export your counterfactual requests and results too; without it they are "
-                        "erased at the end and are in no copy")
     p.add_argument("--save-export", metavar="DIR",
                    help="write the export to this new or empty directory, your only chance to keep a copy")
     p.set_defaults(func=run)
@@ -283,9 +281,9 @@ class Run:
     def export_all(self):
         """Every volume, before anything is revoked or erased."""
         client, directory = self.client, self.args.save_export
-        include = list(exporting.DEFAULT_INCLUDE) + (["ensemble"] if self.args.include_ensemble else [])
         receipt = self.post("export", "createExport", {
-            "schema_version": 1, "include": include, "external_copy_acknowledged": True})
+            "schema_version": 1, "include": list(exporting.DEFAULT_INCLUDE),
+            "external_copy_acknowledged": True})
         export = self.export_status("export-status", receipt["request_id"])
         if directory:
             self.at("export-save", "saveExport", True)

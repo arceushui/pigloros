@@ -33,7 +33,7 @@ GONE = ("deleted", "not-found-or-unavailable")
 # README "Client cache": for a series, these statuses mean "try again".
 AGAIN = (429, 503, 504)
 MORE_TRIES = 5
-DEFAULT_INCLUDE = ("events", "revisions")  # "ensemble" only when the person asks
+DEFAULT_INCLUDE = ("events", "revisions", "ensemble")  # everything: nothing is erased unexported
 MAX_SAVED_FILE = 8388608  # export_member_bytes
 MAX_VOLUMES = 100000  # the contract sets none; this only ends a loop a broken server could feed
 VOLUME_FOLDER = re.compile(r"volume-[0-9]{4,6}(\.old-[0-9]{1,6})?\Z")

@@ -29,9 +29,8 @@ and name nobody, may ask another host.
 
 **This ends by erasing your private data on the Gateway, including data you made before.** It
 cannot be undone. It makes and reads **every volume** of your export (see below) before it revokes
-or erases anything. The export holds your Timelines and revisions; **add `--include-ensemble`** to
-have your counterfactual requests and results in it too, or they are erased without having been
-exported. The export is read but not saved. To keep a copy, add
+or erases anything. The export holds everything: `events`, `revisions` and `ensemble`. It is read but
+not saved. To keep a copy, add
 `--save-export <new or empty directory>`; if the copy is incomplete, nothing is revoked or
 erased.
 
@@ -115,13 +114,12 @@ outcome but `verified-exact` ends with exit code 9 and a note: for instance `div
 
 To get **all** your data:
 
-    python3 -I pigloros.py export create --acknowledge-external-copies \
-        --include events --include revisions --include ensemble
+    python3 -I pigloros.py export create --acknowledge-external-copies
     python3 -I pigloros.py export save <EXPORT> --series --dir my-export
 
 There are three classes: `events` (your Timelines), `revisions` (Preferences and OptionSpecs) and
 `ensemble` (your counterfactual requests and results). Without `--include`, `export create` asks
-for `events` and `revisions` only. With `--include` it asks for exactly the classes you name.
+for all three. With `--include` it asks for exactly the classes you name.
 
 ### When it does not fit in one export
 

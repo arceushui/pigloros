@@ -448,16 +448,11 @@ class WalkthroughWithASeries(GoldenPath):
     def order(self):
         return [r.operation for r in self.stub.requests]
 
-    def test_ensemble_is_exported_only_when_asked_for(self):
-        for extra, include in (([], ["events", "revisions"]),
-                               (["--include-ensemble"], ["events", "revisions", "ensemble"])):
-            with self.subTest(extra=extra):
-                self.series.made = 0
-                self.stub.requests.clear()
-                result = self.run_cli(*ARGS, *extra)
-                self.assertEqual(result.code, 0, result.err)
-                sent = [r.json()["include"] for r in self.stub.sent("createExport")]
-                self.assertEqual(sent, [include, include])  # both volumes
+    def test_everything_is_exported_before_anything_is_erased(self):
+        result = self.run_cli(*ARGS)
+        self.assertEqual(result.code, 0, result.err)
+        sent = [r.json()["include"] for r in self.stub.sent("createExport")]
+        self.assertEqual(sent, [INCLUDE, INCLUDE])  # both volumes
 
     def test_all_volumes_are_read_before_anything_is_erased(self):
         result = self.run_cli(*ARGS)
