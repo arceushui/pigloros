@@ -23,17 +23,17 @@ use pos_plugin_world::WorldPlugin;
 use pos_runtime::{
     decode_export_seal_v1, encode_export_replay_records_v1, encode_export_seal_v1,
     export_event_rows_v1, export_manifest_signature_payload_v1, export_replay_records_v1,
-    ErasureExecutionHostV1, ExportClaimV1, ExportDataSourceV1, ExportEventRowV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportReplayMemberV1, ExportReplayReducersV1,
-    ExportReplayReleaseV1, ExportSealResultV1, ExportSealV1, ExportSkipReasonV1,
-    ExportSkippedTimelineV1, HostFoldEntryV1, MAX_EXPORT_SEALED_DATA_MEMBERS_V1,
+    export_timeline_digest_v1, ErasureExecutionHostV1, ExportClaimV3, ExportDataSourceV1,
+    ExportEventRowV1, ExportReadBudgetV1, ExportReadErrorV1, ExportReplayMemberV1,
+    ExportReplayReducersV1, ExportReplayReleaseV1, ExportSealResultV1, ExportSealV1,
+    ExportSeriesV1, ExportSkipReasonV1, ExportSkippedTimelineV1, HostFoldEntryV1,
 };
 use rand::RngExt as _;
 use ulid::Ulid;
 
 use super::{
-    build::{export_changed, require_unstopped, ExportBuildV1, OpenedEventsV1},
-    export_ran,
+    build::{export_changed, require_unstopped, OpenedEventsV1},
+    export_ran, export_whole_timelines,
     fold::{before_deadline, TimelineFoldErrorV1, TimelineFoldV1},
     pins::ExportPinsV1,
     BuiltExportMemberV1, ExportBuiltRecordsV1, ExportLimitsV1, ExportResult, NewExportV1,
@@ -92,33 +92,31 @@ pub(super) struct ExportFoldStepV1 {
 /// the results so far.
 pub(super) struct ExportFoldV1 {
     actor: EntityId,
-    /// The `events` Timelines that have a member with bytes.
-    members: Arc<BTreeSet<TimelineId>>,
+    /// The Timelines outside the subject's scope.
+    left_out: Arc<BTreeSet<TimelineId>>,
     pending: VecDeque<(Vec<TimelineMeta>, OpenedEventsV1)>,
     folded: FoldedExportV1,
     context: ExportFoldContextV1,
 }
 
-/// Plan the fold of the members of `build`, ascending by Timeline. It takes
-/// their own Events, which nothing else reads again.
+/// Plan the fold of the whole Timelines of `new`'s volume, ascending by
+/// Timeline. It takes their own Events, which nothing else reads again.
 ///
 /// # Errors
 /// The internal-failure arm when the World Reducers are not installed.
-pub(super) fn plan_export_fold(build: &mut ExportBuildV1) -> ExportResult<ExportFoldV1> {
+pub(super) fn plan_export_fold(new: &mut NewExportV1) -> ExportResult<ExportFoldV1> {
+    let whole = export_whole_timelines(&new.export_series());
+    let left_out = Arc::clone(&new.left_out);
+    let build = &mut new.build;
     let pins = build.pins();
     let mut members = build.take_members();
-    let own: BTreeMap<TimelineId, OpenedEventsV1> = members
-        .iter_mut()
-        .filter(|member| matches!(member.row.source, ExportDataSourceV1::Timeline(_)))
-        .filter_map(|member| member.read.as_mut())
-        .map(|read| (read.meta.id, std::mem::take(&mut read.events)))
-        .collect();
+    let own = export_own_events(&mut members, &whole);
     build.restore_members(members);
     let limits = build.limits();
     world_reducers().map(|reducers| {
         let mut fold = ExportFoldV1 {
             actor: build.actor(),
-            members: Arc::new(own.keys().copied().collect()),
+            left_out,
             pending: VecDeque::new(),
             folded: FoldedExportV1 {
                 plugin_versions: reducers.plugin_versions,
@@ -141,6 +139,24 @@ pub(super) fn plan_export_fold(build: &mut ExportBuildV1) -> ExportResult<Export
         }
         fold
     })
+}
+
+/// The own Events of each whole `events` Timeline, its parts joined in order.
+fn export_own_events(
+    members: &mut [BuiltExportMemberV1],
+    whole: &dyn Fn(TimelineId) -> bool,
+) -> BTreeMap<TimelineId, OpenedEventsV1> {
+    let mut own: BTreeMap<TimelineId, OpenedEventsV1> = BTreeMap::new();
+    for member in members {
+        let source = member.row.source;
+        if let (ExportDataSourceV1::Timeline(id, _), Some(read)) = (source, member.read.as_mut()) {
+            if whole(id) {
+                let events = std::mem::take(&mut read.events);
+                own.entry(id).or_default().append(events);
+            }
+        }
+    }
+    own
 }
 
 impl ExportFoldV1 {
@@ -195,7 +211,7 @@ impl ExportFoldV1 {
     pub(super) fn ending(&self, fold: TimelineFoldV1) -> ExportFoldEndingV1 {
         ExportFoldEndingV1 {
             actor: self.actor,
-            members: Arc::clone(&self.members),
+            left_out: Arc::clone(&self.left_out),
             end: self.context.part_deadline(Instant::now()),
             fold,
         }
@@ -221,7 +237,7 @@ impl ExportFoldV1 {
 /// One folded Timeline whose result is still to take.
 pub(super) struct ExportFoldEndingV1 {
     actor: EntityId,
-    members: Arc<BTreeSet<TimelineId>>,
+    left_out: Arc<BTreeSet<TimelineId>>,
     end: Instant,
     fold: TimelineFoldV1,
 }
@@ -243,7 +259,7 @@ impl ExportFoldEndingV1 {
         let started = Instant::now();
         let Self {
             actor,
-            members,
+            left_out,
             end,
             fold,
         } = self;
@@ -251,7 +267,7 @@ impl ExportFoldEndingV1 {
         let timeline_id = folded.meta.id;
         let result = match folded.result {
             Ok(result) => export_history_is_hidden(
-                (actor, &members),
+                (actor, &left_out),
                 &folded.ancestry,
                 folded.history.as_slice(),
             )
@@ -350,7 +366,7 @@ impl StoreExecutor {
         if new.release.is_none() {
             return Ok(Some(new));
         }
-        let mut fold = plan_export_fold(&mut new.build)?;
+        let mut fold = plan_export_fold(&mut new)?;
         loop {
             let next = fold.next_timeline()?;
             let Some(timeline) = next else { break };
@@ -429,21 +445,16 @@ async fn end_export_fold(fold: &mut ExportFoldV1, timeline: TimelineFoldV1) -> E
 /// internal-failure arm and the store failures.
 pub(super) fn commit_export_fold(
     host: &mut ErasureExecutionHostV1,
-    claim: &ExportClaimV1,
+    claim: &ExportClaimV3,
     built: &[BuiltExportMemberV1],
     (release, folded): (&ExportReplayReleaseV1, FoldedExportV1),
     limits: &ExportLimitsV1,
 ) -> ExportResult<Option<[u8; 16]>> {
     let seal = new_seal(release.clone(), folded);
-    let members: Vec<_> = built.iter().filter_map(export_replay_member).collect();
+    let members = export_replay_members(&claim.series, built);
     fit_export_seal(seal, &members, limits.replay_records_bytes).map_or(Ok(None), |seal| {
         commit_new_seal(host, claim.actor_entity_id, &seal)
     })
-}
-
-/// Whether an export has a Timeline to replay and room for `EXP1`.
-pub(super) const fn export_can_seal(timelines: usize, revisions: usize, readable: bool) -> bool {
-    timelines + revisions <= MAX_EXPORT_SEALED_DATA_MEMBERS_V1 && readable
 }
 
 /// A fresh set of World Reducers with its Plugin versions.
@@ -470,9 +481,9 @@ fn export_history_skip(error: ExportReadErrorV1) -> ExportResult<ExportSkipReaso
 }
 
 /// Whether the history holds an Event the export withholds, or an ancestor
-/// that is no `events` member of the export.
+/// that is outside the subject's scope.
 fn export_history_is_hidden(
-    (actor, members): (EntityId, &BTreeSet<TimelineId>),
+    (actor, left_out): (EntityId, &BTreeSet<TimelineId>),
     ancestry: &[TimelineMeta],
     history: &[Event],
 ) -> ExportResult<bool> {
@@ -483,10 +494,23 @@ fn export_history_is_hidden(
         .map(|rows| {
             rows.iter()
                 .any(|row| matches!(row, ExportEventRowV1::Withheld(_)))
-                || ancestry
-                    .iter()
-                    .any(|ancestor| !members.contains(&ancestor.id))
+                || export_has_outside_ancestor((actor, left_out), ancestry)
         })
+}
+
+/// Whether an ancestor in `ancestry`, which starts at the Timeline itself, is
+/// outside the subject's scope: neither owned by the actor nor a Fork
+/// descendant of one that is, through Timelines that are not left out.
+fn export_has_outside_ancestor(
+    (actor, left_out): (EntityId, &BTreeSet<TimelineId>),
+    ancestry: &[TimelineMeta],
+) -> bool {
+    // From the root down: a Timeline is inside by its own owner or its parent.
+    let mut inside = false;
+    ancestry.iter().skip(1).rev().any(|meta| {
+        inside = !left_out.contains(&meta.id) && (inside || meta.owner == Some(actor));
+        !inside
+    })
 }
 
 /// Why a Timeline whose history gave no result has none. Every pinned row was
@@ -661,6 +685,7 @@ pub(super) fn export_built_records(
 ) -> ExportResult<Option<ExportBuiltRecordsV1>> {
     let actor = stored.claim.actor_entity_id;
     stored
+        .claim
         .seal_id
         .map(|seal_id| {
             host.command_sender()
@@ -669,20 +694,21 @@ pub(super) fn export_built_records(
                 })
                 .map_err(SubjectExportFailureV1::from)
                 .and_then(export_loaded_seal)
-                .and_then(|seal| export_records_of(stored.export_id, seal.as_ref(), built))
+                .and_then(|seal| {
+                    let members = export_replay_members(&stored.claim.series, built);
+                    export_records_of(stored.export_id, seal.as_ref(), &members)
+                })
         })
         .transpose()
 }
 
-/// The `EXP1` member of `seal` beside the members of `built`.
+/// The `EXP1` member of `seal` beside the Timelines `members`.
 fn export_records_of(
     export_id: EventId,
     seal: Option<&ExportSealV1>,
-    built: &[BuiltExportMemberV1],
+    members: &[ExportReplayMemberV1],
 ) -> ExportResult<ExportBuiltRecordsV1> {
-    let members: Vec<ExportReplayMemberV1> =
-        built.iter().filter_map(export_replay_member).collect();
-    export_replay_records_v1(export_id, seal, &members)
+    export_replay_records_v1(export_id, seal, members)
         .and_then(|records| {
             encode_export_replay_records_v1(&records)
                 .map(|bytes| ExportBuiltRecordsV1 { records, bytes })
@@ -691,18 +717,40 @@ fn export_records_of(
         .ok_or(SubjectExportFailureV1::Internal)
 }
 
-/// The Timeline of an `events` member that has bytes.
-fn export_replay_member(member: &BuiltExportMemberV1) -> Option<ExportReplayMemberV1> {
-    match (member.row.source, member.row.content, &member.read) {
-        (ExportDataSourceV1::Timeline(timeline_id), Some(content), Some(read)) => {
-            Some(ExportReplayMemberV1 {
-                timeline_id,
-                member_digest: content.digest,
-                fork_seq: read.meta.fork_point.map(|(_, fork_seq)| fork_seq.as_u64()),
-            })
+/// The whole `events` Timelines of a volume of `series` whose parts all have
+/// bytes.
+fn export_replay_members(
+    series: &ExportSeriesV1,
+    built: &[BuiltExportMemberV1],
+) -> Vec<ExportReplayMemberV1> {
+    let whole = export_whole_timelines(series);
+    let mut parts: BTreeMap<TimelineId, Vec<&BuiltExportMemberV1>> = BTreeMap::new();
+    for member in built {
+        if let ExportDataSourceV1::Timeline(id, _) = member.row.source {
+            parts.entry(id).or_default().push(member);
         }
-        _ => None,
     }
+    parts
+        .into_iter()
+        .filter(|(id, _)| whole(*id))
+        .filter_map(|(id, parts)| export_replay_member(id, &parts))
+        .collect()
+}
+
+fn export_replay_member(
+    timeline_id: TimelineId,
+    parts: &[&BuiltExportMemberV1],
+) -> Option<ExportReplayMemberV1> {
+    let digests: Option<Vec<[u8; 32]>> = parts
+        .iter()
+        .map(|member| member.row.content.map(|content| content.digest))
+        .collect();
+    let read = parts.first().and_then(|member| member.read.as_ref())?;
+    digests.map(|digests| ExportReplayMemberV1 {
+        timeline_id,
+        member_digest: export_timeline_digest_v1(&digests),
+        fork_seq: read.meta.fork_point.map(|(_, fork_seq)| fork_seq.as_u64()),
+    })
 }
 
 /// The export key's signature of the manifest with `manifest_digest`.

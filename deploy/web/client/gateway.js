@@ -100,11 +100,13 @@ export const requests = {
   },
   events: (timeline, from) => get(`/timelines/${id(timeline)}/events?from_seq=${id(from)}&limit=100`),
   projection: (timeline) => get(`/timelines/${id(timeline)}/projection`),
-  createExport: (include) =>
+  // With `continue_from`, the next volume of that export's series.
+  createExport: (include, continue_from) =>
     json("createExport", "/me/exports", {
       schema_version: 1,
       include,
       external_copy_acknowledged: true,
+      continue_from,
     }),
   export: (exported, cursor) =>
     get(`/me/exports/${id(exported)}${cursor ? `?cursor=${id(cursor)}` : ""}`),

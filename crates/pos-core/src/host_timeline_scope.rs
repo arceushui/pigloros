@@ -59,8 +59,9 @@ impl HostTimelineReadPermitV1 {
 /// selects them. Timelines named in `excluded` are left out before the
 /// lineage is followed, so a descendant of an excluded Timeline is in the
 /// scope only when `owner` owns it. The rows come back in ascending Timeline
-/// order, at most `maximum + 1` of them: a longer answer than `maximum` tells
-/// the caller that the scope is over its bound. The selection reads metadata
+/// order, those before `from` left out after the lineage is followed, at most
+/// `maximum + 1` of them: a longer answer than `maximum` tells the caller that
+/// more follow. The selection reads metadata
 /// only: the flags of each row are carried through untouched, so a store can
 /// select first and fence only the selected rows.
 #[must_use]
@@ -68,6 +69,7 @@ pub fn select_subject_timeline_scope(
     rows: Vec<HostTimelineScopeRowV1>,
     owner: EntityId,
     excluded: &[TimelineId],
+    from: Option<TimelineId>,
     maximum: usize,
 ) -> Vec<HostTimelineScopeRowV1> {
     // Indexed once: the excluded list can be as long as the store's Timelines.
@@ -84,7 +86,7 @@ pub fn select_subject_timeline_scope(
     let scope = lineage_closure(roots, &children_by_parent(&kept));
     let mut selected = kept
         .into_iter()
-        .filter(|row| scope.contains(&row.id))
+        .filter(|row| scope.contains(&row.id) && from.is_none_or(|from| row.id >= from))
         .collect::<Vec<_>>();
     selected.sort_by_key(|row| row.id);
     selected.truncate(maximum.saturating_add(1));
@@ -163,7 +165,7 @@ mod tests {
         maximum: usize,
     ) -> Vec<HostTimelineScopeRowV1> {
         let excluded = hts_timeline_ids(excluded);
-        select_subject_timeline_scope(rows, hts_entity_id(7), &excluded, maximum)
+        select_subject_timeline_scope(rows, hts_entity_id(7), &excluded, None, maximum)
     }
 
     #[test]
@@ -242,6 +244,31 @@ mod tests {
         let lengths = [0, 1, 2, 3, 4, usize::MAX]
             .map(|maximum| hts_selected(rows.clone(), &[], maximum).len());
         assert_eq!(lengths, [1, 2, 3, 4, 4, 4]);
+    }
+
+    fn hts_from(rows: Vec<HostTimelineScopeRowV1>, from: u128, maximum: usize) -> Vec<TimelineId> {
+        let from = Some(hts_timeline_id(from));
+        let scope = select_subject_timeline_scope(rows, hts_entity_id(7), &[], from, maximum);
+        hts_row_ids(&scope)
+    }
+
+    #[test]
+    fn rows_before_the_start_are_left_out_after_the_lineage_is_followed() {
+        // Timeline 4 is in the scope only through its parent 1.
+        let rows = vec![
+            hts_row(4, Some(8), Some(1), false),
+            hts_row(1, Some(7), None, false),
+            hts_row(3, Some(7), None, false),
+            hts_row(5, Some(7), None, false),
+            hts_row(2, Some(7), None, false),
+        ];
+        assert_eq!(hts_from(rows.clone(), 3, 10), hts_timeline_ids(&[3, 4, 5]));
+        assert_eq!(
+            hts_from(rows.clone(), 1, 10),
+            hts_timeline_ids(&[1, 2, 3, 4, 5])
+        );
+        assert_eq!(hts_from(rows.clone(), 3, 1), hts_timeline_ids(&[3, 4]));
+        assert!(hts_from(rows, 6, 10).is_empty());
     }
 
     #[test]

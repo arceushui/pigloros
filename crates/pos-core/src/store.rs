@@ -440,6 +440,10 @@ pub fn zeroize_event_plaintext_staging(events: &mut [Event]) -> bool {
     })
 }
 
+fn export_claim_reads_unsupported() -> CoreError {
+    CoreError::Storage("export claim reads are unsupported by this EventStore".to_owned())
+}
+
 /// The kernel's event-store abstraction. Implementations live in `pos-store`.
 ///
 /// All methods are synchronous — no async in the kernel.
@@ -1000,8 +1004,9 @@ pub trait EventStore: Send {
     /// from the Timeline metadata: the Timelines `owner` owns and their Fork
     /// descendants, whatever the owner, without the `excluded` host
     /// Timelines, in ascending Timeline order and at most `maximum + 1` of
-    /// them. Only the output is bounded: the cost of the metadata scan is
-    /// that of every Timeline of the store, so `maximum` is no bound on work;
+    /// them, those before `from` left out. Only the output is bounded: the cost
+    /// of the metadata scan is that of every Timeline of the store, so
+    /// `maximum` is no bound on work;
     /// the fence and the geographic rule run only on the selected rows.
     ///
     /// Each row says whether the erasure fence refuses a read of that
@@ -1025,11 +1030,53 @@ pub trait EventStore: Send {
         _permit: &crate::HostTimelineReadPermitV1,
         _owner: crate::EntityId,
         _excluded: &[TimelineId],
+        _from: Option<TimelineId>,
         _maximum: usize,
     ) -> Result<Vec<crate::HostTimelineScopeRowV1>, CoreError> {
         Err(CoreError::Storage(
             "host subject Timeline scope reads are unsupported by this EventStore".to_owned(),
         ))
+    }
+
+    /// The claim Event of a Subject Export whose entity is `entity` on the
+    /// `exports` Timeline `timeline`, by an index of the claim Event types.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the adapter cannot read it or does
+    /// not implement this read, and the refusals of
+    /// [`Self::read_event_by_id`].
+    fn read_export_claim_by_entity(
+        &self,
+        _timeline: TimelineId,
+        _entity: crate::EntityId,
+    ) -> Result<Option<Event>, CoreError> {
+        Err(export_claim_reads_unsupported())
+    }
+
+    /// The `export.volume.v1` claim Event whose correlation is `correlation`
+    /// on `timeline`, by an index of that Event type.
+    ///
+    /// # Errors
+    /// The same as [`Self::read_export_claim_by_entity`].
+    fn read_export_claim_by_correlation(
+        &self,
+        _timeline: TimelineId,
+        _correlation: crate::CorrelationId,
+    ) -> Result<Option<Event>, CoreError> {
+        Err(export_claim_reads_unsupported())
+    }
+
+    /// The number of `export.request.v1` Events on `timeline`, or
+    /// `maximum + 1` when there are more, by an index of that Event type.
+    ///
+    /// # Errors
+    /// The same as [`Self::read_export_claim_by_entity`].
+    fn count_export_requests(
+        &self,
+        _timeline: TimelineId,
+        _maximum: usize,
+    ) -> Result<usize, CoreError> {
+        Err(export_claim_reads_unsupported())
     }
 
     /// Find one Timeline by name for a trusted host topology transition.
@@ -4555,11 +4602,25 @@ mod tests {
         assert!(count_error.to_string().contains("bounded root Timeline"));
         let permit = crate::ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
         let scope_error = store
-            .list_subject_timeline_scope_for_host(&permit, crate::EntityId::new(), &[], 1)
+            .list_subject_timeline_scope_for_host(&permit, crate::EntityId::new(), &[], None, 1)
             .test_err()?;
         assert!(scope_error
             .to_string()
             .contains("host subject Timeline scope reads"));
+        let claim_errors = [
+            store
+                .read_export_claim_by_entity(TimelineId::new(), crate::EntityId::new())
+                .test_err()?,
+            store
+                .read_export_claim_by_correlation(TimelineId::new(), crate::CorrelationId::new())
+                .test_err()?,
+            store
+                .count_export_requests(TimelineId::new(), 1)
+                .test_err()?,
+        ];
+        for error in claim_errors {
+            assert!(error.to_string().contains("export claim reads"));
+        }
 
         Ok(())
     }

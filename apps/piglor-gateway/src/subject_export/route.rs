@@ -2,8 +2,9 @@
 //!
 //! - `POST /v1/me/exports` (`createExport`, grant `export.create`): the
 //!   acting subject admits an export of its own data. A malformed body, an
-//!   unacknowledged disclosure, an `include` outside the served classes and a
-//!   `schema_version` other than 1 are `400` before the authority decision,
+//!   unacknowledged disclosure, an `include` outside the served classes, a
+//!   `continue_from` that is no ULID and a `schema_version` other than 1 are
+//!   `400` before the authority decision,
 //!   like the missing or malformed `Idempotency-Key`. The admission runs on
 //!   its own task, which owns the permit and the build slot until it
 //!   settles; a dropped request ends its build before the next step. The
@@ -42,7 +43,7 @@ use serde_json::{json, Value};
 
 use super::{
     SubjectExportCursorV1, SubjectExportFailureV1, SubjectExportMemberItemV1, SubjectExportPageV1,
-    SubjectExportReceiptV1, SubjectExportSignatureV1,
+    SubjectExportReceiptV1, SubjectExportSeriesV1, SubjectExportSignatureV1,
 };
 use crate::{
     decision_preview::route::{
@@ -95,6 +96,27 @@ struct CreateExportBodyV1 {
     _schema_version: u64,
     include: Vec<WireClassV1>,
     external_copy_acknowledged: bool,
+    /// The export ID of the volume to continue.
+    continue_from: Option<String>,
+}
+
+/// What a `createExport` body asks for: the included classes and the volume
+/// it continues.
+type ExportRequestV1 = (ExportIncludeV1, Option<EventId>);
+
+/// The request of a body of this schema; `continue_from`, when present, is a
+/// canonical ULID.
+fn export_request(body: &Value) -> Option<ExportRequestV1> {
+    let request = CreateExportBodyV1::deserialize(body)
+        .ok()
+        .filter(|request| request.external_copy_acknowledged)?;
+    let include = export_include(&request.include)?;
+    if body.get("continue_from").is_some_and(Value::is_null) {
+        return None;
+    }
+    request.continue_from.map_or(Some((include, None)), |text| {
+        canonical_ulid(&text).map(|id| (include, Some(EventId::from_ulid(id))))
+    })
 }
 
 /// The included classes of `classes`: at least one, each once.
@@ -125,13 +147,13 @@ fn invalid_export_request(detail: &'static str) -> ProblemV1 {
     )
 }
 
-/// The included classes of a `createExport` body.
+/// The request of a `createExport` body.
 ///
 /// # Errors
 /// `400 unsupported-version` for a `schema_version` that is any number other
 /// than the integer 1, and `400 invalid-request` for any other body outside
 /// the `CreateExportRequest` schema.
-fn parse_export_request(body: &Value) -> Result<ExportIncludeV1, ProblemV1> {
+fn parse_export_request(body: &Value) -> Result<ExportRequestV1, ProblemV1> {
     if body
         .get("schema_version")
         .is_some_and(is_unsupported_export_version)
@@ -142,11 +164,7 @@ fn parse_export_request(body: &Value) -> Result<ExportIncludeV1, ProblemV1> {
             "unsupported schema_version",
         ));
     }
-    CreateExportBodyV1::deserialize(body)
-        .ok()
-        .filter(|request| request.external_copy_acknowledged)
-        .and_then(|request| export_include(&request.include))
-        .ok_or_else(|| invalid_export_request(MALFORMED_BODY))
+    export_request(body).ok_or_else(|| invalid_export_request(MALFORMED_BODY))
 }
 
 /// `digest` in lower-case hex.
@@ -358,12 +376,22 @@ fn export_body(
             "signature": export_signature_state(page.signature.is_some()),
             "replay_claim": crate::erasure::replay_claim_name(page.replay_claim),
         },
+        "series": series_json(page.series),
         "member_count": page.member_count,
         "members": members,
         "next_cursor": next_cursor,
         "replay_claim": crate::erasure::replay_claim_name(page.replay_claim),
         "external_copy_disclosure": "copies-outside-pigloros-cannot-be-recalled",
         "produced_under_mode_profiles": produced,
+    })
+}
+
+fn series_json(series: SubjectExportSeriesV1) -> Value {
+    json!({
+        "series_id": series.series_id.to_string(),
+        "volume": series.volume,
+        "next_export_id": series.next_export_id.map(|id| id.to_string()),
+        "more": series.more,
     })
 }
 
@@ -426,6 +454,7 @@ fn export_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
         SubjectExportFailureV1::IdempotencyConflict
         | SubjectExportFailureV1::StaleCursor
         | SubjectExportFailureV1::CursorOutOfRange
+        | SubjectExportFailureV1::InvalidContinuation
         | SubjectExportFailureV1::MemberDeleted => request_refusal(error),
         _ => ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -448,6 +477,16 @@ fn limit_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
     }
 }
 
+/// What the `400` of a continuation or of a cursor refuses.
+const fn invalid_request_detail(error: &SubjectExportFailureV1) -> &'static str {
+    match error {
+        SubjectExportFailureV1::InvalidContinuation => {
+            "the export cannot be continued with this request"
+        }
+        _ => "the cursor names a member past the export",
+    }
+}
+
 /// The non-retryable problem of a request or a cursor the export refuses.
 fn request_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
     use ProblemCodeV1 as Code;
@@ -462,10 +501,10 @@ fn request_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
             StatusCode::CONFLICT,
             "the cursor names an older redaction generation",
         ),
-        SubjectExportFailureV1::CursorOutOfRange => (
+        SubjectExportFailureV1::InvalidContinuation | SubjectExportFailureV1::CursorOutOfRange => (
             Code::InvalidRequest,
             StatusCode::BAD_REQUEST,
-            "the cursor names a member past the export",
+            invalid_request_detail(error),
         ),
         _ => (
             Code::Deleted,
@@ -531,8 +570,8 @@ pub(crate) async fn create_export_route(
     idempotency_key: String,
     body: &Value,
 ) -> Response {
-    let include = match parse_export_request(body) {
-        Ok(include) => include,
+    let request = match parse_export_request(body) {
+        Ok(request) => request,
         Err(problem) => return problem.into_response(),
     };
     match authority.authorize(gateway, None).await {
@@ -540,7 +579,7 @@ pub(crate) async fn create_export_route(
             let gateway = gateway.clone();
             run_detached(|abandoned| async move {
                 gateway
-                    .admit_subject_export_unless(permit, &idempotency_key, include, &abandoned)
+                    .admit_subject_export_unless(permit, &idempotency_key, request, &abandoned)
                     .await
             })
             .await
