@@ -11,6 +11,9 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
 
+use pos_conformance::counterfactual::dependency::{
+    validate_input_dependency_order_v1, InputDependencyV1,
+};
 use pos_conformance::counterfactual::plan::{
     CounterfactualPlanContractErrorV1, CounterfactualPlanV1, FrozenArtifactDescriptorV1,
     PlanExecutionProfileRefV1, PlanTrustPolicyRefV1,
@@ -35,8 +38,8 @@ use pos_core::{
     FactualOwnerIdV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, Plugin, PluginId,
     RecordedDependencyClassV1, RecordedNodeOriginV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
     ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1, Timeline, TimelineId,
-    TimelineMeta, FACTUAL_STEP_SCHEMA_ID_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
-    MAX_PIPELINE_DRAFTS_PER_BATCH,
+    TimelineMeta, FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
+    MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_PIPELINE_DRAFTS_PER_BATCH,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -77,6 +80,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SIGNAL_TYPE: &str = "agent.probe.signal";
 const ECHO_TYPE: &str = "agent.probe.echo";
+const REQUEST_TYPE: &str = "agent.request_issued.v1";
 /// A consent-sensitive type, which the public may not read.
 const HIDDEN_TYPE: &str = "persona.probe.echo";
 const TARGET_SCHEMA: u32 = 9001;
@@ -966,6 +970,50 @@ fn memory_reads_back_what_a_fork_recorded() -> TestResult {
 #[test]
 fn sqlite_reads_back_what_a_fork_recorded() -> TestResult {
     a_fork_reads_back_what_it_recorded::<SqliteStore>()
+}
+
+/// A Fork whose `echo` issues provider requests records them under their
+/// fixed schema ID, reads them back, and stores every edge as `IDP1`.
+fn a_fork_reads_back_its_provider_requests<B: Backend>() -> TestResult {
+    let extra = Arc::default();
+    let registry = world_registry(2, REQUEST_TYPE, &extra)?;
+    let plan = sealed_plan(3, many_interventions())?;
+    let world = recomputed_in::<B>(registry, &extra, plan, seeded_tick()?)?;
+
+    let evidence = world.evidence()?;
+    let issued = evidence
+        .reactions
+        .iter()
+        .filter(|reaction| reaction.event_type.as_str() == REQUEST_TYPE);
+    assert_eq!(issued.count(), 3);
+    let nodes = world.nodes()?;
+    let requests = nodes
+        .iter()
+        .filter(|node| node.coordinate().schema_id() == FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1);
+    assert_eq!(requests.count(), 3);
+
+    let scope = DependencyReadScopeV1::ForkGeneration(generation());
+    let page = DependencyPageRequestV1::try_new(scope, None, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+    let rows = world.store.read_dependency_edges(&page)?;
+    assert!(rows.next().is_none());
+    let edges = rows
+        .items()
+        .iter()
+        .map(|edge| InputDependencyV1::from_canonical_cbor(edge.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_input_dependency_order_v1(&edges)?;
+    assert!(!edges.is_empty());
+    Ok(())
+}
+
+#[test]
+fn memory_reads_back_the_provider_requests_of_a_fork() -> TestResult {
+    a_fork_reads_back_its_provider_requests::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_reads_back_the_provider_requests_of_a_fork() -> TestResult {
+    a_fork_reads_back_its_provider_requests::<SqliteStore>()
 }
 
 /// One Tick: the Interventions are effective at the last committed Tick, and

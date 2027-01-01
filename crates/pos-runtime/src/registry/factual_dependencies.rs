@@ -23,7 +23,7 @@ use std::{
 use indexmap::IndexMap;
 use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
-    assemble_factual_tick, factual_dependency::BoundFactualNodeV1, factual_event_schema_id,
+    assemble_factual_tick, factual_dependency::BoundFactualNodeV1, factual_node_schema_ids,
     factual_verified_prefix_content_digest, CoreError, CounterfactualDependencyErrorV1,
     DependencyNodeRecordV1, Event, EventDraft, FactualDependencyErrorV1, FactualDriverStepV1,
     FactualEventRefV1, FactualFoldSourceV1, FactualFoldWindowV1, FactualHostOwnerV1,
@@ -424,7 +424,7 @@ impl<'a> DriverScope<'a> {
         let schema_ids = subscriptions
             .iter()
             .filter(|kind| !pos_core::is_subject_controlled_event_type(kind))
-            .map(|kind| factual_event_schema_id(kind.as_str()))
+            .flat_map(|kind| factual_node_schema_ids(kind.as_str()))
             .collect();
         Self {
             entry,

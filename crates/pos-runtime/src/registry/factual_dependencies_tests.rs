@@ -16,8 +16,8 @@ use pos_core::{
     PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineEvidenceRefV1,
     PipelineOutcomeV1, PipelineReceiptLookupV1, PipelineSecurityRevisionsDraftV1,
     PipelineSecurityRevisionsV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
-    RecordedSetCountsV1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1, MAX_OUTPUT_DIRECT_INPUTS_V1,
-    MAX_STEP_INPUTS_PER_DRIVER_V1,
+    RecordedSetCountsV1, FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
+    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
 };
 
 use super::test_ext::{TestErrorExt, TestValueExt};
@@ -670,6 +670,32 @@ fn an_event_nobody_knows_is_unresolved_and_a_known_node_is_judged_by_its_schema(
         .map(|binding| binding.seq.as_u64())
         .collect();
     assert_eq!(seqs, [1]);
+}
+
+#[test]
+fn an_unseen_provider_request_is_declarable_by_its_fixed_schema() {
+    let events = plain_events(1);
+    let mut port = FakePrefix::at(4);
+    let schema = FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1;
+    port.events
+        .insert(2, node("plugin:old", 1, schema, hash(43)));
+
+    // A Driver that did not subscribe to requests may not declare one.
+    let refused = declared(vec![committed_event(2)], &port, &events, 2);
+    assert_eq!(
+        refused.test_err(),
+        FactualDependencyErrorV1::UndeclarableInput
+    );
+
+    let (mut driver, script) = scripted("declaring", 1, "probe.out.declaring");
+    driver.subscriptions = vec![Kind::new("agent.request_issued.v1")];
+    driver.step_inputs = vec![committed_event(2)];
+    set_script(&script, &[b"a"]);
+    let mut registry = registry_with(vec![driver]);
+    let mut pending = staged(&mut registry, TimelineId::new(), 2, &events);
+    let deps = build(&registry, &port, &mut pending, 2).test_ok();
+    let owner = owner_of(&registry, 0);
+    assert!(find(&deps, &owner, 0).input_digests().contains(&hash(43)));
 }
 
 /// The owner of the only Driver step node of a pass.

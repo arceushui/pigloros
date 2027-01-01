@@ -6,6 +6,10 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use pos_conformance::counterfactual::dependency::{
+    validate_input_dependency_order_v1, InputDependencyV1,
+};
 use pos_core::{
     factual_artifact_digest, factual_event_schema_id, factual_fold_checkpoint_content_digest,
     factual_fold_history_content_digest, factual_history_content_digest,
@@ -29,11 +33,17 @@ use pos_core::{
     RecordedNodeOriginV1, RecordedSetCountsV1, Reducer, Seq, SeqRange, State,
     TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1, EVENT_TYPE_CONSENT_GRANTED_V1,
     EVENT_TYPE_CONSENT_REVOKED_V1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1,
-    FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
-    FACTUAL_STEP_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
-    MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
-    MAX_FORWARDED_EVENTS_PER_DRIVER_V1, MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
-    PIPELINE_CONTRACT_VERSION_V1,
+    FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1,
+    FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1, FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1,
+    FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE,
+    HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1,
+    MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1, MAX_FORWARDED_EVENTS_PER_DRIVER_V1,
+    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1, PIPELINE_CONTRACT_VERSION_V1,
+};
+#[cfg(target_os = "linux")]
+use pos_core::{
+    CounterfactualDependencyReadPortV1, DependencyPageRequestV1, DependencyReadScopeV1,
+    MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_runtime::{
     DeclaredOutputV1, DirectInputRefV1, Driver, LocalScheduledAdmissionHostV1, ObservationView,
@@ -5535,4 +5545,119 @@ fn a_forks_first_tick_inputs_the_inherited_fold_chain_from_its_prefix_and_histor
             assert_eq!(edges_into(&first, owner), 1, "{name}");
         }
     }
+}
+
+// ── Deferred provider responses ────────────────────────────────────────────
+
+const REQUESTER: Named = ("first", "agent.request_issued.v1");
+const RECORDER: Named = ("second", "runtime.recorded_output");
+const ACTOR: Named = ("third", "agent.action");
+
+/// A request admitted at Tick 1 is answered at Tick 2 by a record and an
+/// action that each input their step node and the request node, and every
+/// edge of the two Ticks reads back as `IDP1` in canonical order.
+///
+/// The Ticks are seeded because the adapters write no factual rows yet.
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn a_deferred_response_is_recorded<B>(mut store: B)
+where
+    B: Harness + CounterfactualDependencyReadPortV1,
+{
+    let host = Host::prepare(&mut store, 1_000);
+    let log = Log::default();
+    let mut registry = host.registry();
+    let (requester, request_plan) = BasisDriver::new(REQUESTER, &log);
+    register_basis(&mut registry, requester);
+    let (recorder, record_plan) = BasisDriver::new(RECORDER, &log);
+    register_basis(&mut registry, recorder.subscribed(REQUESTER.1));
+    let (actor, action_plan) = BasisDriver::new(ACTOR, &log);
+    register_basis(&mut registry, actor.subscribed(REQUESTER.1));
+
+    emit(&request_plan, &[b"ask"]);
+    let first = pass_basis(&host, &mut registry, &mut store, &all_at(0, &[]), 1);
+    let request = node_of(&first, &owner_at(&registry, 0), 1);
+    assert_eq!(
+        request.coordinate().schema_id(),
+        FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1
+    );
+    let request = request.coordinate().artifact_digest();
+    let issued = first.dependencies().record().clone();
+    store.seed(
+        host.timeline,
+        &[SeededTick {
+            record: issued,
+            first_seq: Seq::from_u64(1),
+            last_seq: Seq::from_u64(1),
+            event_nodes: vec![(Seq::from_u64(1), request)],
+        }],
+    );
+
+    emit(&request_plan, &[]);
+    for plan in [&record_plan, &action_plan] {
+        declare(plan, Plan::declaring(Vec::new(), vec![committed(1)]));
+    }
+    let events = committed_events(&store, host.timeline);
+    let second = pass_basis(&host, &mut registry, &mut store, &all_at(1, &events), 2);
+    for index in [1, 2] {
+        let owner = owner_at(&registry, index);
+        let response = node_of(&second, &owner, 1);
+        assert_eq!(
+            response.coordinate().schema_id(),
+            FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1
+        );
+        let mut expected = vec![digest_of(&second, &owner, 0), request];
+        expected.sort_unstable();
+        assert_eq!(response.input_digests(), expected);
+    }
+
+    let answered = second.dependencies().record().clone();
+    store.seed(
+        host.timeline,
+        &[SeededTick {
+            record: answered,
+            first_seq: Seq::from_u64(2),
+            last_seq: Seq::from_u64(3),
+            event_nodes: Vec::new(),
+        }],
+    );
+    let scope = DependencyReadScopeV1::ParentPrefix {
+        timeline: host.timeline,
+        through_tick: 2,
+    };
+    let page = ok(DependencyPageRequestV1::try_new(
+        scope,
+        None,
+        MAX_DEPENDENCY_PAGE_ROWS_V1,
+    ));
+    let rows = ok(store.read_dependency_edges(&page));
+    assert!(rows.next().is_none());
+    let edges: Vec<InputDependencyV1> = rows
+        .items()
+        .iter()
+        .map(|edge| ok(InputDependencyV1::from_canonical_cbor(edge.as_bytes())))
+        .collect();
+    ok(validate_input_dependency_order_v1(&edges));
+    let recorded =
+        first.dependencies().record().edges().len() + second.dependencies().record().edges().len();
+    assert_eq!(edges.len(), recorded);
+    let into_request = edges
+        .iter()
+        .filter(|edge| edge.source.artifact_digest == *request.as_bytes())
+        .count();
+    assert_eq!(into_request, 2);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn memory_records_a_deferred_response() {
+    a_deferred_response_is_recorded(MemoryStore::new());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn sqlite_records_a_deferred_response() {
+    a_deferred_response_is_recorded(ok(SqliteStore::open(":memory:")));
 }

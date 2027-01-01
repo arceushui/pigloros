@@ -79,6 +79,10 @@ pub const FACTUAL_HISTORY_SCHEMA_ID_V1: u32 = 4;
 pub const FACTUAL_FOLD_SCHEMA_ID_V1: u32 = 5;
 /// Schema ID of a fold-history node.
 pub const FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1: u32 = 6;
+/// Schema ID of a provider-request node, in place of the Event-type ID.
+pub const FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1: u32 = 7;
+/// Schema ID of a deferred provider-response node, in place of the Event-type ID.
+pub const FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1: u32 = 8;
 /// Maximum Events one scheduled Tick scans for fold inputs.
 pub const MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1: usize = 65_536;
 /// Maximum fold-input Events one scheduled Tick inputs individually.
@@ -92,6 +96,11 @@ pub const MAX_FACTUAL_FOLD_CHECKPOINTS_PER_TICK_V1: usize = 5;
 pub const FACTUAL_FOLD_RESERVED_NODES_V1: usize = 2;
 /// Edges the rest of a scheduled record leaves free for the minimal fold part.
 pub const FACTUAL_FOLD_RESERVED_EDGES_V1: usize = 3;
+
+/// The Event type whose output node is a provider request.
+const PROVIDER_REQUEST_EVENT_TYPE: &str = "agent.request_issued.v1";
+/// The Event types of a deferred response: its record and its action.
+const PROVIDER_RESPONSE_EVENT_TYPES: [&str; 2] = ["runtime.recorded_output", "agent.action"];
 
 const OWNER_DOMAIN: &[u8] = b"PiglorOS.FactualOwner.v1";
 const ARTIFACT_DOMAIN: &[u8] = b"PiglorOS.FactualDependencyNode.v1";
@@ -286,6 +295,10 @@ pub enum FactualRuleV1 {
     FoldCheckpoint,
     /// A fold-history node.
     FoldHistory,
+    /// A provider-request output node, re-issues included.
+    ProviderRequest,
+    /// A deferred provider-response record or action node.
+    ProviderResponseDeferred,
 }
 
 impl FactualRuleV1 {
@@ -293,7 +306,7 @@ impl FactualRuleV1 {
     pub const VERSION: u32 = 1;
 
     /// Every rule the host knows.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::DriverOutput,
         Self::DriverOutputEphemeral,
         Self::DriverStep,
@@ -303,10 +316,12 @@ impl FactualRuleV1 {
         Self::ExternalIngress,
         Self::FoldCheckpoint,
         Self::FoldHistory,
+        Self::ProviderRequest,
+        Self::ProviderResponseDeferred,
     ];
 
     /// The lowercase rule identifiers, in declaration order.
-    const RULE_IDS: [&'static str; 9] = [
+    const RULE_IDS: [&'static str; 11] = [
         "pos.factual.driver-output",
         "pos.factual.driver-output.ephemeral",
         "pos.factual.driver-step",
@@ -316,6 +331,8 @@ impl FactualRuleV1 {
         "pos.factual.external-ingress",
         "pos.factual.fold-checkpoint",
         "pos.factual.fold-history",
+        "pos.factual.provider-request",
+        "pos.factual.provider-response-deferred",
     ];
 
     /// Return the lowercase rule identifier.
@@ -334,7 +351,9 @@ impl FactualRuleV1 {
             | Self::VerifiedPrefix
             | Self::ConsumedHistory
             | Self::FoldCheckpoint
-            | Self::FoldHistory => RecordedDependencyClassV1::EndogenousRecomputed,
+            | Self::FoldHistory
+            | Self::ProviderRequest
+            | Self::ProviderResponseDeferred => RecordedDependencyClassV1::EndogenousRecomputed,
             Self::DriverOutputEphemeral => RecordedDependencyClassV1::PresentationOnly,
             Self::ExternalIngress => RecordedDependencyClassV1::ExogenousFrozen,
         }
@@ -476,6 +495,21 @@ pub fn factual_event_schema_id(event_type: &str) -> u32 {
     let digest = hasher.finalize();
     let bytes = digest.as_bytes();
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(1)
+}
+
+/// The schema IDs a node of an Event of `event_type` can carry.
+///
+/// They are its Event-type ID and, for a type a provider rule can class, the
+/// fixed ID of that rule.
+pub fn factual_node_schema_ids(event_type: &str) -> impl Iterator<Item = u32> {
+    let request = (event_type == PROVIDER_REQUEST_EVENT_TYPE)
+        .then_some(FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1);
+    let response = PROVIDER_RESPONSE_EVENT_TYPES
+        .contains(&event_type)
+        .then_some(FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1);
+    std::iter::once(factual_event_schema_id(event_type))
+        .chain(request)
+        .chain(response)
 }
 
 /// Derive the artifact digest of a node.
@@ -1098,6 +1132,43 @@ impl HostNodes {
     }
 }
 
+/// The rule and schema ID of a Driver output node.
+///
+/// A provider request, and a deferred response that inputs one, take the
+/// provider rules and their fixed IDs. Any other output takes the rule of its
+/// authority and the ID of its Event type. A request is always at an earlier
+/// Tick than its response, so only a prior source can be one.
+fn output_classification(
+    event_type: &str,
+    authority: OutputAuthorityV1,
+    sources: &[FactualSource],
+) -> (FactualRuleV1, u32) {
+    if event_type == PROVIDER_REQUEST_EVENT_TYPE {
+        (
+            FactualRuleV1::ProviderRequest,
+            FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1,
+        )
+    } else if PROVIDER_RESPONSE_EVENT_TYPES.contains(&event_type) && inputs_request(sources) {
+        (
+            FactualRuleV1::ProviderResponseDeferred,
+            FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1,
+        )
+    } else {
+        (
+            FactualRuleV1::for_authority(authority),
+            factual_event_schema_id(event_type),
+        )
+    }
+}
+
+/// Whether one of `sources` is a provider-request node.
+fn inputs_request(sources: &[FactualSource]) -> bool {
+    sources.iter().any(|source| {
+        matches!(source, FactualSource::Prior(prior)
+            if prior.coordinate.schema_id() == FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1)
+    })
+}
+
 /// Resolve a node index of this Tick; `u32` to `usize` is lossless on every
 /// supported target.
 fn lookup(nodes: &[usize], index: u32) -> Result<FactualSource, FactualDependencyErrorV1> {
@@ -1695,13 +1766,15 @@ impl<'a> FactualAssembly<'a> {
         });
         for (ordinal, output) in (1_u32..).zip(&driver.outputs) {
             let sources = host.resolve_all(tick, step, &output.direct_inputs)?;
+            let (rule, schema_id) =
+                output_classification(output.draft.event_type.as_str(), output.authority, &sources);
             let index = self.push(FactualNodeSpec {
                 scheduler_position: position,
                 owner: driver.owner.as_str().to_owned(),
                 output_ordinal: ordinal,
-                schema_id: factual_event_schema_id(output.draft.event_type.as_str()),
+                schema_id,
                 content: factual_output_content_digest(&output.draft),
-                rule: FactualRuleV1::for_authority(output.authority),
+                rule,
                 policy_identity: driver.policy_identity,
                 sources,
             });
@@ -2293,13 +2366,15 @@ impl<'a> ProvisionalAssembly<'a> {
     ) -> Result<(), FactualDependencyErrorV1> {
         let mut sources = vec![FactualSource::Node(step)];
         sources.extend(self.resolve_all(&output.direct_inputs)?);
+        let (rule, schema_id) =
+            output_classification(output.draft.event_type.as_str(), output.authority, &sources);
         self.push(FactualNodeSpec {
             scheduler_position: driver.scheduler_position,
             owner: driver.owner.as_str().to_owned(),
             output_ordinal: ordinal,
-            schema_id: factual_event_schema_id(output.draft.event_type.as_str()),
+            schema_id,
             content: factual_output_content_digest(&output.draft),
-            rule: FactualRuleV1::for_authority(output.authority),
+            rule,
             policy_identity: driver.policy_identity,
             sources,
         });
