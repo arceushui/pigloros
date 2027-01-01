@@ -1,6 +1,8 @@
 //! The resident key file that a serving Gateway holds: the start check, the
 //! key file step of an erasure, person keys and the upkeep beside the erasure
-//! driver. [`inference`] has the provenance keys, which another service holds.
+//! driver.
+//!
+//! [`inference`] has the provenance keys, which another service holds.
 //!
 //! The lock of the key file is taken only around work on the file and is never
 //! held across a store command, because the erasure host calls

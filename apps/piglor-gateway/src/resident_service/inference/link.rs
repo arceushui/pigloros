@@ -388,10 +388,11 @@ impl LinkV1 {
     /// Have the key of a committed row marked as handed out, once on each
     /// connection, before anyone uses it.
     async fn hand_out(&mut self, key_id: [u8; 16]) -> Result<[u8; 16]> {
-        if !self.handed_out.contains(&key_id) {
-            self.done(Request::HandOut { key_id }).await?;
-            self.handed_out.insert(key_id);
+        if self.handed_out.contains(&key_id) {
+            return Ok(key_id);
         }
+        self.done(Request::HandOut { key_id }).await?;
+        self.handed_out.insert(key_id);
         Ok(key_id)
     }
 }
