@@ -327,7 +327,12 @@ static AGENT_SOURCE: OutputPolicySourceDescriptorV1 = OutputPolicySourceDescript
     plugins: &[InstalledPluginV1 {
         name: "agent",
         type_name: "pos_plugin_agent::AgentPlugin",
-        event_types: &["agent.action", "runtime.recorded_output"],
+        event_types: &[
+            "agent.action",
+            "runtime.recorded_output",
+            "agent.request_issued.v1",
+            "agent.resident_state.v1",
+        ],
         driver_type: None,
     }],
     approver_type: None,
@@ -2377,7 +2382,12 @@ mod tests {
                     &["world.action.v1", "world.observation.v1", "world.config.v1"]
                 }
                 OutputPolicySourceV1::RuleAgent => &["agent.decision"],
-                OutputPolicySourceV1::Agent => &["agent.action", "runtime.recorded_output"],
+                OutputPolicySourceV1::Agent => &[
+                    "agent.action",
+                    "runtime.recorded_output",
+                    "agent.request_issued.v1",
+                    "agent.resident_state.v1",
+                ],
                 OutputPolicySourceV1::SyntheticObservation => &["obs.synthetic"],
                 OutputPolicySourceV1::Society => &["society.signal"],
                 OutputPolicySourceV1::SocietyAreas => &["society.signal.area_a"],

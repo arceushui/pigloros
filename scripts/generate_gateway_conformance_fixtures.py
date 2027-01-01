@@ -1268,7 +1268,7 @@ def admitted_plugins() -> list[dict]:
 
 def authoring_body(mode_profile_id: str, mode: str) -> dict:
     """The `AuthoringContext` of the `authorized` Principal: no governance record and no world
-    body, so its generation is the session generation 1 plus the Plugin catalogue's 1."""
+    body, so its generation is the session generation 1 plus the Plugin catalogue's 2."""
     body = {
         "admitted_plugins": admitted_plugins(),
         "availability": {"state": "available", "withheld": []},
@@ -1277,7 +1277,7 @@ def authoring_body(mode_profile_id: str, mode: str) -> dict:
             "reason": "not-installed",
             "state": "unavailable",
         },
-        "generation": 2,
+        "generation": 3,
         "governance_record_id": None,
         "id": ulid_text(PRINCIPAL_BYTES),
         "mode_profile": {
@@ -1399,6 +1399,7 @@ def keyed_plugins() -> list[dict]:
     return [
         {"plugin_id": plugin["plugin_id"], "version": plugin["version"]}
         for plugin in admitted_plugins()
+        if plugin["plugin_id"] in KEYED_OWNED
     ]
 
 

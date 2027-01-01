@@ -6,6 +6,9 @@
 //! by the room ID; each revision is one `room.revision.v1` Event whose
 //! payload is the admitted ADR-041 descriptor, appended under its ADR-041
 //! append identity (ADR-041 section 7).
+//! A document a revision brings is one `room.document.v1` Event whose payload
+//! is its exact bytes, appended in one commit with the revision, so no
+//! document is stored without one.
 //!
 //! An `Idempotency-Key` is claimed on the host's request Timeline as one
 //! Event whose entity is derived from the key and whose payload is the
@@ -16,8 +19,8 @@
 //! room, or the room Timeline an interrupted attempt left, by name.
 //!
 //! Everything that can refuse a request is checked before the claim commits:
-//! the bound mode, the input, governance, a stale or duplicate derive and
-//! the Timeline and Event ceilings. Only a host failure after the claim can
+//! the bound mode, the input, governance, the model resident members, a stale
+//! or duplicate derive and the Timeline and Event ceilings. Only a host failure after the claim can
 //! leave a claim without its revision; the retry then finishes it.
 
 use std::{num::NonZeroU64, sync::Arc, time::Instant};
@@ -27,10 +30,10 @@ use pos_core::{
     CanonicalBytes, CoreError, EntityId, ErasureHostErrorV1, ErasureReferenceV1, Event, EventDraft,
     EventId, Kind, Seq, Timeline, TimelineId,
 };
+use pos_plugin_agent::resident::{documents::MAX_DOCUMENT_BYTES, rules::ResidentAdmissionError};
 use pos_runtime::{
-    ErasureExecutionHostV1, ErasureReadSenderV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1,
-    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomInputV1,
-    MAX_ROOM_DESCRIPTOR_BYTES_V1,
+    ErasureExecutionHostV1, ErasureReadSenderV1, RoomCorrelationIdV1, RoomDocumentKindV1,
+    ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomInputV1,
 };
 use tokio::sync::oneshot;
 
@@ -42,8 +45,17 @@ use super::{
     ExecutorStore, StoreExecutor, StoreExecutorError, WorkerCommandV1,
 };
 
+mod residents;
+
+use residents::{admit_residents, held_document};
+
 /// The event type of one Scenario Room revision (ADR-041 section 1).
 pub(crate) const ROOM_REVISION_EVENT_TYPE: &str = "room.revision.v1";
+/// The event type of one document of a room.
+pub(crate) const ROOM_DOCUMENT_EVENT_TYPE: &str = "room.document.v1";
+/// The largest payload a room or request Timeline holds: a document, which a
+/// descriptor and a claim are smaller than.
+const MAX_ROOM_EVENT_BYTES: usize = MAX_DOCUMENT_BYTES;
 /// The event type of one claimed `Idempotency-Key`.
 pub(crate) const ROOM_REQUEST_EVENT_TYPE: &str = "room.request.v1";
 /// The name prefix of a room's Timeline.
@@ -59,18 +71,36 @@ pub(crate) struct RoomClaimV1 {
     pub(crate) request_digest: [u8; 32],
 }
 
+/// The document strings a write request carries, which are not part of its
+/// descriptor.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RoomDocumentTextsV1([Option<String>; 4]);
+
+impl RoomDocumentTextsV1 {
+    /// The strings in the order of [`RoomDocumentKindV1::ALL`].
+    pub(crate) const fn new(texts: [Option<String>; 4]) -> Self {
+        Self(texts)
+    }
+
+    fn get(&self, kind: RoomDocumentKindV1) -> Option<&[u8]> {
+        self.0[kind as usize].as_deref().map(str::as_bytes)
+    }
+}
+
 /// One Scenario Room operation.
 #[derive(Debug)]
 pub(crate) enum RoomOperationV1 {
     Create {
         claim: RoomClaimV1,
         input: Box<ScenarioRoomInputV1>,
+        documents: RoomDocumentTextsV1,
     },
     Derive {
         claim: RoomClaimV1,
         room_id: EntityId,
         parent_revision: u64,
         input: Box<ScenarioRoomInputV1>,
+        documents: RoomDocumentTextsV1,
     },
     Read {
         room_id: EntityId,
@@ -144,6 +174,11 @@ pub(crate) enum RoomStoreErrorV1 {
     EventCeiling,
     /// The commit's binding epoch or profile cannot be read.
     ModeUnavailable,
+    /// The room's model resident members are refused.
+    Resident(ResidentAdmissionError),
+    /// A room with model residents needs the inference service, which cannot
+    /// be reached.
+    InferenceUnavailable,
     /// The store refused or failed the operation.
     Store(CoreError),
 }
@@ -163,6 +198,12 @@ impl From<ErasureHostErrorV1> for RoomStoreErrorV1 {
 impl From<ScenarioRoomErrorV1> for RoomStoreErrorV1 {
     fn from(error: ScenarioRoomErrorV1) -> Self {
         Self::Room(error)
+    }
+}
+
+impl From<ResidentAdmissionError> for RoomStoreErrorV1 {
+    fn from(error: ResidentAdmissionError) -> Self {
+        Self::Resident(error)
     }
 }
 
@@ -193,7 +234,55 @@ impl WorkerCommandV1 for ScenarioRoomCommandV1 {
     }
 }
 
+/// The read of one document of one room revision.
+struct RoomDocumentCommandV1 {
+    room_id: EntityId,
+    revision: u64,
+    kind: RoomDocumentKindV1,
+    actor: Option<EntityId>,
+    reply: oneshot::Sender<Result<RoomResult<Vec<u8>>, StoreExecutorError>>,
+}
+
+impl WorkerCommandV1 for RoomDocumentCommandV1 {
+    fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
+        let result = match &mut state.store {
+            ExecutorStore::Host(host, _) => {
+                room_document(host, self.room_id, self.revision, self.kind)
+                    .map_err(|error| erased_answer(host, self.room_id, self.actor, error))
+            }
+            #[cfg(test)]
+            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => Err(RoomStoreErrorV1::Store(
+                CoreError::ErasureContainmentUnavailable,
+            )),
+        };
+        drop(self.reply.send(Ok(result)));
+    }
+
+    fn expire_unrun(self: Box<Self>) {
+        drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
+    }
+}
+
 impl StoreExecutor {
+    /// Read one document of one room revision on the store worker, for `actor`.
+    pub(crate) async fn scenario_room_document(
+        &self,
+        room_id: EntityId,
+        revision: u64,
+        kind: RoomDocumentKindV1,
+        actor: Option<EntityId>,
+    ) -> Result<RoomResult<Vec<u8>>, StoreExecutorError> {
+        submit!(self, |reply| super::Command::Action(Box::new(
+            RoomDocumentCommandV1 {
+                room_id,
+                revision,
+                kind,
+                actor,
+                reply
+            }
+        )))
+    }
+
     /// Run one Scenario Room operation on the store worker.
     pub(crate) async fn scenario_room(
         &self,
@@ -216,16 +305,22 @@ pub(super) fn run_room_operation(
     admission: &RoomAdmissionV1,
 ) -> RoomResult<RoomOutcomeV1> {
     match operation {
-        RoomOperationV1::Create { claim, input } => {
-            require_mode(host).and_then(|()| create_room(host, &claim, *input, admission))
-        }
+        RoomOperationV1::Create {
+            claim,
+            input,
+            documents,
+        } => require_mode(host)
+            .and_then(|()| create_room(host, &claim, *input, &documents, admission)),
         RoomOperationV1::Derive {
             claim,
             room_id,
             parent_revision,
             input,
-        } => require_mode(host)
-            .and_then(|()| derive_room(host, &claim, room_id, parent_revision, *input, admission)),
+            documents,
+        } => require_mode(host).and_then(|()| {
+            let proposal = (*input, &documents);
+            derive_room(host, &claim, room_id, parent_revision, proposal, admission)
+        }),
         RoomOperationV1::Read { room_id, revision } => room_revisions(host, room_id)
             .and_then(|(timeline, revisions)| existing_at(host, timeline, &revisions, revision))
             .map_err(|error| erased_answer(host, room_id, admission.actor, error)),
@@ -304,12 +399,20 @@ fn existing_at(
         .map(|stored| RoomOutcomeV1::Existing(Box::new(stored)))
 }
 
-/// The descriptor of a new room, admitted under `room_id`.
+/// An admitted revision and the documents to store with it.
+struct AdmittedRoomV1 {
+    descriptor: ScenarioRoomDescriptorV1,
+    documents: Vec<Vec<u8>>,
+}
+
+/// A new room admitted under `room_id`.
 fn admit_room(
     room_id: EntityId,
     input: ScenarioRoomInputV1,
+    documents: &RoomDocumentTextsV1,
     admission: &RoomAdmissionV1,
-) -> RoomResult<ScenarioRoomDescriptorV1> {
+) -> RoomResult<AdmittedRoomV1> {
+    let listed = input.model_residents.listed.is_some();
     RoomCorrelationIdV1::generate()
         .and_then(|correlation_id| {
             ScenarioRoomDescriptorV1::admit_first(
@@ -321,24 +424,33 @@ fn admit_room(
         })
         .map_err(RoomStoreErrorV1::from)
         .and_then(|descriptor| require_governance(descriptor, admission))
+        .and_then(|descriptor| {
+            admit_residents(&descriptor, listed, documents, &[]).map(|documents| AdmittedRoomV1 {
+                descriptor,
+                documents,
+            })
+        })
 }
 
 fn create_room(
     host: &mut ErasureExecutionHostV1,
     claim: &RoomClaimV1,
     input: ScenarioRoomInputV1,
+    documents: &RoomDocumentTextsV1,
     admission: &RoomAdmissionV1,
 ) -> RoomResult<RoomOutcomeV1> {
     // Every refusal of the input is answered before the claim.
-    admit_room(EntityId::new(), input.clone(), admission)
-        .and_then(|_| {
+    admit_room(EntityId::new(), input.clone(), documents, admission)
+        .and_then(|admitted| {
             claim_request(host, claim, admission, ClaimPlace::Requests, |host| {
-                require_root_headroom(host, admission)
+                // The room's Timeline takes its documents and revision 1.
+                require_event_headroom(admitted.documents.len(), admission)
+                    .and_then(|()| require_root_headroom(host, admission))
             })
         })
         .and_then(|causation| {
             let room_id = EntityId::from_ulid(causation.inner());
-            claimed_room(host, room_id, input, causation, admission)
+            claimed_room(host, room_id, (input, documents), causation, admission)
                 .map_err(|error| erased_answer(host, room_id, admission.actor, error))
         })
 }
@@ -348,7 +460,7 @@ fn create_room(
 fn claimed_room(
     host: &mut ErasureExecutionHostV1,
     room_id: EntityId,
-    input: ScenarioRoomInputV1,
+    (input, documents): (ScenarioRoomInputV1, &RoomDocumentTextsV1),
     causation: EventId,
     admission: &RoomAdmissionV1,
 ) -> RoomResult<RoomOutcomeV1> {
@@ -357,21 +469,22 @@ fn claimed_room(
         // The claim's room exists: an exact retry, or a retry of an attempt
         // the host interrupted after creating its Timeline.
         Some(timeline) => {
-            read_room_events::<RoomStoreErrorV1>(host, timeline.id()).and_then(|events| {
-                if events.is_empty() {
-                    admit_room(room_id, input, admission).and_then(|descriptor| {
-                        append_revision(host, timeline.id(), &descriptor, causation, admission)
-                    })
-                } else {
-                    existing_at(host, timeline.id(), &events, 1)
-                }
-            })
+            read_room_events::<RoomStoreErrorV1>(host, timeline.id(), ROOM_REVISION_EVENT_TYPE)
+                .and_then(|events| {
+                    if events.is_empty() {
+                        admit_room(room_id, input, documents, admission).and_then(|admitted| {
+                            append_admitted(host, timeline.id(), &admitted, causation, admission)
+                        })
+                    } else {
+                        existing_at(host, timeline.id(), &events, 1)
+                    }
+                })
         }
         None => absent_room::<RoomStoreErrorV1>(host, room_id)
-            .and_then(|()| admit_room(room_id, input, admission))
-            .and_then(|descriptor| {
+            .and_then(|()| admit_room(room_id, input, documents, admission))
+            .and_then(|admitted| {
                 create_root(host, &name, admission.actor, admission).and_then(|timeline| {
-                    append_revision(host, timeline.id(), &descriptor, causation, admission)
+                    append_admitted(host, timeline.id(), &admitted, causation, admission)
                 })
             }),
     })
@@ -388,21 +501,17 @@ where
         .and_then(|timeline| timeline.map_or(Ok(()), |_| Err(E::from(RoomStoreErrorV1::Deleted))))
 }
 
-/// The revision Events of a room's Timeline; a room whose content no key
-/// opens any more is deleted.
+/// The Events of `event_type` on a room's Timeline; a room whose content no
+/// key opens any more is deleted.
 fn read_room_events<E>(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
+    event_type: &str,
 ) -> Result<Vec<Event>, E>
 where
     E: From<FencedReadErrorV1> + From<RoomStoreErrorV1>,
 {
-    let read = read_events::<FencedReadErrorV1>(
-        host,
-        timeline,
-        ROOM_REVISION_EVENT_TYPE,
-        MAX_ROOM_DESCRIPTOR_BYTES_V1,
-    );
+    let read = read_events::<FencedReadErrorV1>(host, timeline, event_type, MAX_ROOM_EVENT_BYTES);
     if is_frozen(&read) {
         return Err(E::from(RoomStoreErrorV1::Deleted));
     }
@@ -426,9 +535,10 @@ fn derive_room(
     claim: &RoomClaimV1,
     room_id: EntityId,
     parent_revision: u64,
-    input: ScenarioRoomInputV1,
+    (input, documents): (ScenarioRoomInputV1, &RoomDocumentTextsV1),
     admission: &RoomAdmissionV1,
 ) -> RoomResult<RoomOutcomeV1> {
+    let listed = input.model_residents.listed.is_some();
     let (timeline, revisions) = room_revisions::<RoomStoreErrorV1>(host, room_id)
         .map_err(|error| erased_answer(host, room_id, admission.actor, error))?;
     let candidate = revision_at(&revisions, parent_revision)
@@ -440,22 +550,29 @@ fn derive_room(
                 .map_err(RoomStoreErrorV1::from)
         })
         .and_then(|candidate| require_governance(candidate, admission))?;
+    let held = read_room_events::<RoomStoreErrorV1>(host, timeline, ROOM_DOCUMENT_EVENT_TYPE)?;
+    let admitted = AdmittedRoomV1 {
+        documents: admit_residents(&candidate, listed, documents, &held)?,
+        descriptor: candidate,
+    };
     let next = parent_revision.saturating_add(1);
     match revision_at(&revisions, next) {
         // `parent_revision` is not the head: the ADR-041 section 7 duplicate
         // of the revision already derived from it (which an exact retry also
         // is), or a stale proposal. Neither claims the key.
         Some(derived) => descriptor_of(derived).and_then(|derived| {
-            if derived.descriptor_hash() == candidate.descriptor_hash() {
+            if derived.descriptor_hash() == admitted.descriptor.descriptor_hash() {
                 existing_at(host, timeline, &revisions, next)
             } else {
                 Err(RoomStoreErrorV1::StaleParent)
             }
         }),
-        None => claim_request(host, claim, admission, ClaimPlace::Room(timeline), |_| {
-            Ok(())
-        })
-        .and_then(|causation| append_revision(host, timeline, &candidate, causation, admission)),
+        None => {
+            let place = ClaimPlace::Room(timeline, admitted.documents.len());
+            claim_request(host, claim, admission, place, |_| Ok(())).and_then(|causation| {
+                append_admitted(host, timeline, &admitted, causation, admission)
+            })
+        }
     }
 }
 
@@ -502,20 +619,22 @@ fn require_event_headroom(owned: usize, admission: &RoomAdmissionV1) -> RoomResu
 /// Where a claim is recorded: a room's creation claims on the host's
 /// request Timeline, a derive on the room's own Timeline. Creations are
 /// bounded by the root-Timeline ceiling, so the request Timeline never fills;
-/// a room holds its derive claims next to its revisions.
+/// a room holds its derive claims next to its revisions and documents.
 #[derive(Clone, Copy)]
 enum ClaimPlace {
     Requests,
-    Room(TimelineId),
+    /// A room's Timeline and the documents the derive adds to it.
+    Room(TimelineId, usize),
 }
 
 impl ClaimPlace {
     /// The Events a new claim adds with what it is for: a creation's claim
-    /// alone (its room has its own Timeline), a derive's claim and revision.
+    /// alone (its room has its own Timeline), a derive's claim, revision and
+    /// documents.
     const fn events(self) -> usize {
         match self {
             Self::Requests => 1,
-            Self::Room(_) => 2,
+            Self::Room(_, documents) => documents + 2,
         }
     }
 }
@@ -541,7 +660,7 @@ fn claim_request(
     let located = match place {
         ClaimPlace::Requests => find_root(host, ROOM_REQUESTS_TIMELINE)
             .map(|requests| requests.map(|timeline| timeline.id())),
-        ClaimPlace::Room(timeline) => Ok(Some(timeline)),
+        ClaimPlace::Room(timeline, _) => Ok(Some(timeline)),
     };
     located
         .and_then(|timeline| {
@@ -700,7 +819,71 @@ fn append_identified(
         .and_then(|outcome| outcome.ok_or(RoomStoreErrorV1::EventCeiling))
 }
 
-/// Append a revision under its ADR-041 append identity.
+/// Append an admitted revision, with its documents in one commit where it
+/// brings any.
+fn append_admitted(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    admitted: &AdmittedRoomV1,
+    causation: EventId,
+    admission: &RoomAdmissionV1,
+) -> RoomResult<RoomOutcomeV1> {
+    let AdmittedRoomV1 {
+        descriptor,
+        documents,
+    } = admitted;
+    if documents.is_empty() {
+        return append_revision(host, timeline, descriptor, causation, admission);
+    }
+    let drafts: Vec<EventDraft> = documents
+        .iter()
+        .map(|bytes| {
+            let room_id = descriptor.room_id();
+            room_draft(room_id, ROOM_DOCUMENT_EVENT_TYPE, bytes, causation)
+        })
+        .chain(std::iter::once(revision_draft(descriptor, causation)))
+        .collect();
+    host.command_sender()
+        .and_then(|mut sender| sender.append_bounded(timeline, &drafts, admission.max_events))
+        .map_err(RoomStoreErrorV1::from)
+        .and_then(|appended| {
+            appended
+                .and_then(|events| events.into_iter().last())
+                .ok_or(RoomStoreErrorV1::EventCeiling)
+        })
+        .and_then(|event| committed(host, timeline, &event))
+}
+
+/// A draft of one Event of the room `room_id`, caused by its request's claim.
+fn room_draft(room_id: EntityId, kind: &str, payload: &[u8], causation: EventId) -> EventDraft {
+    let mut draft = EventDraft::new(
+        room_id,
+        Kind::new(kind),
+        CanonicalBytes::from_vec(payload.to_vec()),
+    );
+    draft.causation_id = Some(causation);
+    draft
+}
+
+fn revision_draft(descriptor: &ScenarioRoomDescriptorV1, causation: EventId) -> EventDraft {
+    room_draft(
+        descriptor.room_id(),
+        ROOM_REVISION_EVENT_TYPE,
+        descriptor.payload(),
+        causation,
+    )
+}
+
+/// The outcome of the revision Event a request just committed.
+fn committed(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    event: &Event,
+) -> RoomResult<RoomOutcomeV1> {
+    stored(host, timeline, event).map(|stored| RoomOutcomeV1::Committed(Box::new(stored)))
+}
+
+/// Append a revision under its append identity.
 fn append_revision(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
@@ -708,12 +891,7 @@ fn append_revision(
     causation: EventId,
     admission: &RoomAdmissionV1,
 ) -> RoomResult<RoomOutcomeV1> {
-    let mut draft = EventDraft::new(
-        descriptor.room_id(),
-        Kind::new(ROOM_REVISION_EVENT_TYPE),
-        CanonicalBytes::from_vec(descriptor.payload().to_vec()),
-    );
-    draft.causation_id = Some(causation);
+    let draft = revision_draft(descriptor, causation);
     append_identified(
         host,
         timeline,
@@ -722,9 +900,7 @@ fn append_revision(
         admission,
     )
     .and_then(|outcome| match outcome {
-        AppendOrDuplicateOutcome::Appended(event) => {
-            stored(host, timeline, &event).map(|stored| RoomOutcomeV1::Committed(Box::new(stored)))
-        }
+        AppendOrDuplicateOutcome::Appended(event) => committed(host, timeline, &event),
         _ => Err(identity_reused()),
     })
 }
@@ -747,7 +923,34 @@ where
                 |timeline| Ok(timeline.id()),
             )
         })
-        .and_then(|timeline| read_room_events(host, timeline).map(|events| (timeline, events)))
+        .and_then(|timeline| {
+            read_room_events(host, timeline, ROOM_REVISION_EVENT_TYPE)
+                .map(|events| (timeline, events))
+        })
+}
+
+/// The document of `kind` of revision `revision`, as its writer sent it.
+fn room_document(
+    host: &mut ErasureExecutionHostV1,
+    room_id: EntityId,
+    revision: u64,
+    kind: RoomDocumentKindV1,
+) -> RoomResult<Vec<u8>> {
+    let (timeline, revisions) = room_revisions::<RoomStoreErrorV1>(host, room_id)?;
+    let digest = revision_at(&revisions, revision)
+        .ok_or(RoomStoreErrorV1::NotFound)
+        .and_then(descriptor_of)
+        .and_then(|descriptor| {
+            let documents = descriptor.input().model_residents.documents;
+            documents.get(kind).ok_or(RoomStoreErrorV1::NotFound)
+        })?;
+    read_room_events::<RoomStoreErrorV1>(host, timeline, ROOM_DOCUMENT_EVENT_TYPE).and_then(
+        |held| {
+            held_document(&held, digest)
+                .map(<[u8]>::to_vec)
+                .ok_or(RoomStoreErrorV1::NotFound)
+        },
+    )
 }
 
 /// Every Event of `event_type` on `timeline`, in Timeline Order.
@@ -768,10 +971,11 @@ fn read_events<E: From<FencedReadErrorV1>>(
         .map_err(E::from)
 }
 
-/// Every Event of a room or the request Timeline: revisions and claims.
+/// Every Event of a room or the request Timeline: revisions, documents and
+/// claims.
 fn read_all(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> RoomResult<Vec<Event>> {
     let bounds = EventReadBounds::new(
-        MAX_ROOM_DESCRIPTOR_BYTES_V1,
+        MAX_ROOM_EVENT_BYTES,
         ROOM_REVISION_EVENT_TYPE.len(),
         0,
         usize::MAX,
@@ -824,12 +1028,7 @@ fn event_generation(
         from: seq,
         to: Some(seq),
     };
-    let bounds = EventReadBounds::new(
-        MAX_ROOM_DESCRIPTOR_BYTES_V1,
-        ROOM_REVISION_EVENT_TYPE.len(),
-        0,
-        1,
-    );
+    let bounds = EventReadBounds::new(MAX_ROOM_EVENT_BYTES, ROOM_REVISION_EVENT_TYPE.len(), 0, 1);
     host.read_fenced(|sender| sender.read_bounded_at_generation(timeline, range, bounds, None))
         .map(|(_, generation)| generation)
         .map_err(RoomStoreErrorV1::from)

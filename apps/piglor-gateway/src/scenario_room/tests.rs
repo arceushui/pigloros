@@ -48,6 +48,7 @@ mod served {
         AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1, AuthorizationOutcomeV1,
         EntityId, PrincipalRefV1, TimelineId,
     };
+    use pos_plugin_agent::resident::rules::ResidentAdmissionError;
     use pos_runtime::{
         ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ScenarioRoomLimitV1,
     };
@@ -1081,14 +1082,18 @@ mod served {
             )
         );
         let read = format!("/v1/scenario-rooms/{}/revisions/1", EntityId::new());
-        let (status, problem) = send(&app, "GET", &read, None, None).await?;
-        assert_eq!(
-            (status, &problem["code"]),
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                &json!("temporarily-unavailable")
-            )
-        );
+        let document = format!("{read}/documents/speech_topics");
+        for uri in [read, document] {
+            let (status, problem) = send(&app, "GET", &uri, None, None).await?;
+            assert_eq!(
+                (status, &problem["code"]),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!("temporarily-unavailable")
+                ),
+                "{uri}"
+            );
+        }
         gateway.shutdown().await?;
         drop(gateway);
         Ok(())
@@ -1148,6 +1153,273 @@ mod served {
         Ok(())
     }
 
+    const DOCUMENT_NAMES: [&str; 4] = [
+        "resident_goals",
+        "resident_memory_codes",
+        "speech_topics",
+        "speech_templates",
+    ];
+
+    /// The minimal documents of the independent generator and their digests.
+    fn document_vectors() -> TestResult<Value> {
+        Ok(serde_json::from_str(include_str!(
+            "../../../../plugins/agent/tests/vectors/room_documents/vectors.json"
+        ))?)
+    }
+
+    /// `descriptor` naming and bringing the golden documents.
+    fn documented(mut descriptor: Value, vectors: &Value) -> Value {
+        for name in DOCUMENT_NAMES {
+            descriptor[name] = vectors[name]["blake3"].clone();
+            descriptor["documents"][name] = vectors[name]["document"].clone();
+        }
+        descriptor
+    }
+
+    /// The status, content type and exact body of a document read.
+    async fn read_document(
+        app: &Router,
+        room: &str,
+        revision: u64,
+        name: &str,
+    ) -> TestResult<(StatusCode, String, String)> {
+        let request = Request::builder()
+            .header("host", "localhost")
+            .uri(format!(
+                "/v1/scenario-rooms/{room}/revisions/{revision}/documents/{name}"
+            ))
+            .header(ACTOR_ENTITY_HEADER, ACTOR)
+            .body(Body::empty())?;
+        let response = app.clone().oneshot(request).await?;
+        let status = response.status();
+        let content_type = response.headers()["content-type"].to_str()?.to_owned();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+        Ok((status, content_type, String::from_utf8(bytes.to_vec())?))
+    }
+
+    async fn assert_documents_served(
+        app: &Router,
+        room: &str,
+        revision: u64,
+        vectors: &Value,
+    ) -> TestResult {
+        for name in DOCUMENT_NAMES {
+            let (status, content_type, body) = read_document(app, room, revision, name).await?;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            assert_eq!(content_type, "application/json");
+            assert_eq!(Some(body.as_str()), vectors[name]["document"].as_str());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rooms_documents_are_served_as_sent() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let served = served(&directory, &provision(&ROOMS, Some(id(GOVERNANCE)?))?).await?;
+        let app = &served.app;
+        let vectors = document_vectors()?;
+        let descriptor = documented(served.descriptor(1), &vectors);
+        let create = json!({"descriptor": descriptor});
+        let (status, created) = post(app, "/v1/scenario-rooms", Some("k"), &create).await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        for name in DOCUMENT_NAMES {
+            assert_eq!(created["descriptor"][name], vectors[name]["blake3"]);
+        }
+        assert!(created["descriptor"].get("documents").is_none());
+        let room = created["id"].as_str().ok_or("room id")?;
+        assert_documents_served(app, room, 1, &vectors).await?;
+
+        // A derive that keeps the digests needs no document, and one that
+        // drops a digest no longer serves it.
+        let mut kept = documented(served.descriptor(2), &vectors);
+        kept.as_object_mut()
+            .ok_or("descriptor")?
+            .remove("documents");
+        let revisions = format!("/v1/scenario-rooms/{room}/revisions");
+        let derive = json!({"parent_revision": 1, "descriptor": kept});
+        let (status, derived) = post(app, &revisions, Some("d-1"), &derive).await?;
+        assert_eq!(status, StatusCode::CREATED, "{derived}");
+        assert_documents_served(app, room, 2, &vectors).await?;
+        kept.as_object_mut()
+            .ok_or("descriptor")?
+            .remove("resident_goals");
+        let derive = json!({"parent_revision": 2, "descriptor": kept});
+        let (status, derived) = post(app, &revisions, Some("d-2"), &derive).await?;
+        assert_eq!(status, StatusCode::CREATED, "{derived}");
+
+        for (revision, name) in [(3, "resident_goals"), (4, "speech_topics"), (1, "goals")] {
+            let (status, _, body) = read_document(app, room, revision, name).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{revision} {name}: {body}");
+        }
+        let (status, _, body) = read_document(app, "lower", 1, "speech_topics").await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // With its maker's key gone the documents are deleted for the maker.
+        let actor = id(ACTOR)?;
+        on_room_host(&served, move |host| {
+            host.assign_test_person_key(actor)
+                .and_then(|()| host.destroy_test_person_key(actor))
+                .map_err(|error| format!("{error:?}"))
+        })
+        .await?;
+        let (status, _, body) = read_document(app, room, 1, "speech_topics").await?;
+        assert_eq!(status, StatusCode::GONE, "{body}");
+        let answer = served
+            .gateway
+            .read_scenario_room_document(
+                id(room)?,
+                1,
+                RoomDocumentKindV1::SpeechTopics,
+                Some(EntityId::new()),
+            )
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Err(RoomFailureV1::Store(RoomStoreErrorV1::NotFound))
+            ),
+            "{answer:?}"
+        );
+        served.gateway.shutdown().await?;
+        drop(served);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resident_members_are_refused_with_their_reason() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let served = served(&directory, &provision(&ROOMS, Some(id(GOVERNANCE)?))?).await?;
+        let app = &served.app;
+        let vectors = document_vectors()?;
+        let with = |member: &str, value: Value| {
+            let mut descriptor = served.descriptor(1);
+            descriptor[member] = value;
+            descriptor
+        };
+        let text = vectors["speech_topics"]["document"].clone();
+        for (descriptor, status, detail) in [
+            (
+                with("speech_topics", vectors["speech_topics"]["blake3"].clone()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("room-document-missing"),
+            ),
+            (
+                with("documents", json!({"speech_topics": text})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("room-document-invalid"),
+            ),
+            (
+                with("residents", json!(["01JC0GATEWAYW90AGENT000001"])),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("resident-list"),
+            ),
+            (
+                with("documents", json!({"other": ""})),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                with("documents", Value::Null),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                with("documents", json!({"speech_topics": null})),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                with("speech_topics", Value::Null),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                with("speech_topics", json!("AB")),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                with("residents", Value::Null),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                with("residents", json!(["lower"])),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+        ] {
+            let create = json!({"descriptor": descriptor});
+            let (answered, problem) = post(app, "/v1/scenario-rooms", Some("k"), &create).await?;
+            assert_eq!(answered, status, "{descriptor}: {problem}");
+            if let Some(detail) = detail {
+                assert_eq!(problem["code"], "admission-rejected", "{problem}");
+                assert_eq!(problem["detail"], detail);
+            }
+        }
+
+        served.gateway.shutdown().await?;
+        drop(served);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_room_with_a_model_resident_needs_the_inference_service() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let served = served(&directory, &provision(&ROOMS, Some(id(GOVERNANCE)?))?).await?;
+        let vectors = document_vectors()?;
+        let mut resident = documented(served.descriptor(1), &vectors);
+        resident["plugins"] = json!([{"plugin_id": "agent", "version": "0.1.0"}]);
+        resident["rules"] = json!([
+            {"rule_id": "agent.resident_commit_distance", "value_micro": 2_000_000},
+            {"rule_id": "agent.resident_forwarded_inputs_max", "value_micro": 1_000_000},
+            {"rule_id": "agent.resident_tier_max", "value_micro": 1_000_000},
+        ]);
+        resident["participants"] = json!([
+            {"entity_id": "01JC0GATEWAYW90S0C1ETY0001", "kind": "society"},
+            {"entity_id": ACTOR, "kind": "persona"},
+            {"entity_id": "01JC0GATEWAYW90AGENT000001", "kind": "agent"},
+        ]);
+        let create = json!({"descriptor": resident});
+        let (status, problem) = post(&served.app, "/v1/scenario-rooms", Some("k"), &create).await?;
+        assert_eq!(
+            (status, &problem["code"], &problem["retryable"]),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!("temporarily-unavailable"),
+                &json!(true)
+            ),
+            "{problem}"
+        );
+
+        served.gateway.shutdown().await?;
+        drop(served);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_room_writes_take_bodies_of_600_kib() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let served = served(&directory, &provision(&ROOMS, Some(id(GOVERNANCE)?))?).await?;
+        for (size, status) in [
+            (614_400, StatusCode::BAD_REQUEST),
+            (614_401, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            for path in [
+                "/v1/scenario-rooms".to_owned(),
+                format!("/v1/scenario-rooms/{}/revisions", EntityId::new()),
+            ] {
+                let body = " ".repeat(size);
+                let (answered, problem) =
+                    send(&served.app, "POST", &path, Some("big"), Some(&body)).await?;
+                assert_eq!(answered, status, "{size} {path}: {problem}");
+            }
+        }
+        served.gateway.shutdown().await?;
+        drop(served);
+        Ok(())
+    }
+
     #[test]
     fn every_store_refusal_has_its_problem() {
         for (error, status, retryable) in [
@@ -1183,6 +1455,16 @@ mod served {
                 RoomStoreErrorV1::Room(ScenarioRoomErrorV1::RuleWithoutPlugin),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 false,
+            ),
+            (
+                RoomStoreErrorV1::Resident(ResidentAdmissionError::TierExceeded),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                false,
+            ),
+            (
+                RoomStoreErrorV1::InferenceUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                true,
             ),
         ] {
             let problem = ProblemV1::from(RoomFailureV1::Store(error));

@@ -209,6 +209,9 @@ fn closed_while_repeating(routes: Router<AppState>, state: &AppState) -> Router<
     }
 }
 
+/// The body limit of the two room writes, which allows four escaped room documents.
+const MAX_ROOM_BODY_BYTES: usize = 600 * 1024;
+
 fn loopback_routes(state: &AppState) -> Router<AppState> {
     spectator_routes().merge(protected_loopback_routes(state))
 }
@@ -226,14 +229,21 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
         .route("/v1/timelines/{timeline_id}/signals", post(post_signal))
         .route("/v1/session", get(get_session))
         .route("/v1/authoring-context", get(get_authoring_context))
-        .route("/v1/scenario-rooms", post(create_scenario_room))
+        .route(
+            "/v1/scenario-rooms",
+            post(create_scenario_room).layer(DefaultBodyLimit::max(MAX_ROOM_BODY_BYTES)),
+        )
         .route(
             "/v1/scenario-rooms/{room_id}/revisions",
-            post(derive_scenario_room),
+            post(derive_scenario_room).layer(DefaultBodyLimit::max(MAX_ROOM_BODY_BYTES)),
         )
         .route(
             "/v1/scenario-rooms/{room_id}/revisions/{revision}",
             get(get_scenario_room_revision),
+        )
+        .route(
+            "/v1/scenario-rooms/{room_id}/revisions/{revision}/documents/{name}",
+            get(get_scenario_room_document),
         )
         .route("/v1/me/consent-revocations", post(post_consent_revocation))
         .route("/v1/me/erasures", post(post_erasure))
@@ -334,6 +344,10 @@ pub const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/scenario-rooms"),
     ("POST", "/v1/scenario-rooms/{room_id}/revisions"),
     ("GET", "/v1/scenario-rooms/{room_id}/revisions/{revision}"),
+    (
+        "GET",
+        "/v1/scenario-rooms/{room_id}/revisions/{revision}/documents/{name}",
+    ),
     ("POST", "/v1/me/consent-revocations"),
     ("POST", "/v1/me/erasures"),
     ("GET", "/v1/me/erasures/{erasure_id}"),
@@ -874,6 +888,25 @@ async fn get_scenario_room_revision(
         })
         .await?;
     room_response(outcome)
+}
+
+async fn get_scenario_room_document(
+    State(state): State<AppState>,
+    ContractPath((room_id, revision, name)): ContractPath<(String, u64, String)>,
+    authority: OperationAuthority<ReadScenarioRoomOperation>,
+) -> Result<Response, ProblemV1> {
+    let room_id = crate::scenario_room::parse_room_id(&room_id)?;
+    let kind = crate::scenario_room::parse_document_name(&name)?;
+    let outcome = authority
+        .run_as_actor(&state.gateway, None, move |gateway, actor| async move {
+            let actor = actor.map(crate::operation::AdmittedActorV1::entity_id);
+            Ok(gateway
+                .read_scenario_room_document(room_id, revision, kind, actor)
+                .await)
+        })
+        .await?;
+    let document = outcome.map_err(ProblemV1::from)?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], document).into_response())
 }
 
 fn room_response(
@@ -1618,6 +1651,7 @@ mod tests {
                                 .replace("{ensemble_id}", &timeline)
                                 .replace("{member_index}", "1")
                                 .replace("{revision}", "1")
+                                .replace("{name}", "speech_topics")
                         ))
                         .header("content-type", "application/json")
                         .header(

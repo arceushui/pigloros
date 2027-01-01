@@ -535,6 +535,8 @@ pub(super) fn ask_the_command_line_for_a_preview(
         .as_array()
         .into_iter()
         .flatten()
+        // As the web client does: a Fork cannot run the agent Plugin.
+        .filter(|plugin| plugin["plugin_id"] != "agent")
         .map(|plugin| json!({"plugin_id": plugin["plugin_id"], "version": plugin["version"]}))
         .collect();
     let descriptor = json!({

@@ -65,6 +65,7 @@ fn input(value_micro: i64) -> Result<ScenarioRoomInputV1, ulid::DecodeError> {
         governance_ref: entity(GOVERNANCE)?,
         privacy_export_ref: entity(GOVERNANCE)?,
         resident_key_backup: None,
+        model_residents: pos_runtime::RoomResidentsV1::default(),
     })
 }
 
@@ -87,6 +88,7 @@ fn create(
         RoomOperationV1::Create {
             claim: claim(key, digest),
             input: Box::new(input(value_micro)?),
+            documents: RoomDocumentTextsV1::default(),
         },
         admission,
     ))
@@ -107,6 +109,7 @@ fn derive_with(
             room_id,
             parent_revision,
             input: Box::new(input),
+            documents: RoomDocumentTextsV1::default(),
         },
         admission,
     )
@@ -592,6 +595,20 @@ fn an_expired_room_command_replies() -> TestResult {
         receiver.blocking_recv()?,
         Err(StoreExecutorError::DeadlineExceeded)
     ));
+    let (reply, receiver) = oneshot::channel();
+    crate::executor::expire_command(crate::executor::Command::Action(Box::new(
+        RoomDocumentCommandV1 {
+            room_id: EntityId::new(),
+            revision: 1,
+            kind: RoomDocumentKindV1::SpeechTopics,
+            actor: None,
+            reply,
+        },
+    )));
+    assert!(matches!(
+        receiver.blocking_recv()?,
+        Err(StoreExecutorError::DeadlineExceeded)
+    ));
     Ok(())
 }
 
@@ -603,4 +620,431 @@ fn a_refused_consent_authority_is_unavailable_to_a_room_client() {
         problem.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
+}
+
+/// The index of each document kind in [`RoomDocumentKindV1::ALL`].
+const GOALS: usize = 0;
+const MEMORY: usize = 1;
+const TOPICS: usize = 2;
+const TEMPLATES: usize = 3;
+
+/// A document and its BLAKE3 in hex.
+type Document = (String, String);
+
+/// The minimal documents of the independent generator, by kind.
+fn golden() -> Result<[Document; 4], Box<dyn std::error::Error>> {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../plugins/agent/tests/vectors/room_documents/vectors.json"
+    ))?;
+    let mut golden: [Document; 4] = Default::default();
+    for (entry, kind) in golden.iter_mut().zip(RoomDocumentKindV1::ALL) {
+        let member = |name: &'static str| {
+            let text = vectors[kind.name()][name].as_str();
+            text.ok_or("a vector member")
+        };
+        *entry = (member("document")?.to_owned(), member("blake3")?.to_owned());
+    }
+    Ok(golden)
+}
+
+/// `document` with the digest a descriptor names it by.
+fn named_by_its_bytes(document: String) -> Document {
+    let digest = blake3::hash(document.as_bytes()).to_hex().to_string();
+    (document, digest)
+}
+
+/// `input` naming the documents of `named`.
+fn naming(
+    mut input: ScenarioRoomInputV1,
+    documents: &[Document; 4],
+    named: &[usize],
+) -> Result<ScenarioRoomInputV1, &'static str> {
+    let members =
+        std::array::from_fn(|kind| named.contains(&kind).then(|| documents[kind].1.as_str()));
+    input.model_residents.documents =
+        pos_runtime::RoomDocumentDigestsV1::from_members(members).ok_or("a digest")?;
+    Ok(input)
+}
+
+/// The texts of the documents of `sent`.
+fn sending(documents: &[Document; 4], sent: &[usize]) -> RoomDocumentTextsV1 {
+    RoomDocumentTextsV1::new(std::array::from_fn(|kind| {
+        sent.contains(&kind).then(|| documents[kind].0.clone())
+    }))
+}
+
+/// A room of the `agent` Plugin with `personas`, `agents` and one society,
+/// under the `agent.resident_*` counts of `rules`.
+fn agent_room(
+    personas: usize,
+    agents: usize,
+    rules: &[(&str, i64)],
+) -> Result<ScenarioRoomInputV1, ulid::DecodeError> {
+    let participant = |kind| RoomParticipantV1 {
+        entity_id: EntityId::new(),
+        kind,
+    };
+    let mut room = input(1)?;
+    room.plugins = vec![RoomPluginRefV1 {
+        plugin_id: "agent".to_owned(),
+        version: "0.1.0".to_owned(),
+    }];
+    room.rules = rules
+        .iter()
+        .map(|&(name, count)| RoomRuleV1 {
+            rule_id: format!("agent.resident_{name}"),
+            value_micro: count * 1_000_000,
+        })
+        .collect();
+    room.participants = std::iter::repeat_with(|| participant(RoomParticipantKindV1::Persona))
+        .take(personas)
+        .chain(std::iter::repeat_with(|| participant(RoomParticipantKindV1::Agent)).take(agents))
+        .chain([participant(RoomParticipantKindV1::Society)])
+        .collect();
+    Ok(room)
+}
+
+/// `room` listing its first agent as its one resident.
+fn listing_one_agent(mut room: ScenarioRoomInputV1) -> ScenarioRoomInputV1 {
+    let first = room
+        .participants
+        .iter()
+        .find(|participant| participant.kind == RoomParticipantKindV1::Agent)
+        .map(|participant| participant.entity_id);
+    room.model_residents.listed = first.map(|agent| vec![agent]);
+    room
+}
+
+const fn create_of(
+    key: u8,
+    input: Box<ScenarioRoomInputV1>,
+    documents: RoomDocumentTextsV1,
+) -> RoomOperationV1 {
+    RoomOperationV1::Create {
+        claim: claim(key, key),
+        input,
+        documents,
+    }
+}
+
+const fn derive_of(
+    key: u8,
+    room_id: EntityId,
+    parent_revision: u64,
+    input: Box<ScenarioRoomInputV1>,
+    documents: RoomDocumentTextsV1,
+) -> RoomOperationV1 {
+    RoomOperationV1::Derive {
+        claim: claim(key, key),
+        room_id,
+        parent_revision,
+        input,
+        documents,
+    }
+}
+
+/// The committed revision of `operation`: its room, Timeline and sequence.
+fn committed_by(
+    host: &mut ErasureExecutionHostV1,
+    operation: RoomOperationV1,
+    admission: &RoomAdmissionV1,
+) -> Result<(EntityId, TimelineId, u64), String> {
+    let outcome = ok(run_room_operation(host, operation, admission))?;
+    let (committed, stored) = stored_of(&outcome);
+    assert!(committed);
+    Ok((
+        stored.descriptor.room_id(),
+        stored.timeline,
+        stored.seq.as_u64(),
+    ))
+}
+
+/// The text of a document of a revision, or the refusal of its read.
+fn document_of(
+    host: &mut ErasureExecutionHostV1,
+    room_id: EntityId,
+    revision: u64,
+    kind: usize,
+) -> String {
+    match room_document(host, room_id, revision, RoomDocumentKindV1::ALL[kind]) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+#[test]
+fn a_revision_stores_the_documents_it_brings() -> TestResult {
+    let mut host = host(true)?;
+    let admission = admission()?;
+    let golden = golden()?;
+    let spoken = [TOPICS, TEMPLATES];
+    let all = [GOALS, MEMORY, TOPICS, TEMPLATES];
+    let first = naming(input(1)?, &golden, &spoken)?;
+    let create = create_of(1, Box::new(first.clone()), sending(&golden, &spoken));
+    let (room, timeline, seq) = committed_by(&mut host, create, &admission)?;
+    // The two documents, then the revision.
+    assert_eq!(seq, 3);
+    assert_eq!(document_of(&mut host, room, 1, TOPICS), golden[TOPICS].0);
+    assert_eq!(
+        document_of(&mut host, room, 1, TEMPLATES),
+        golden[TEMPLATES].0
+    );
+    assert_eq!(document_of(&mut host, room, 1, GOALS), "NotFound");
+    assert_eq!(document_of(&mut host, room, 2, TOPICS), "NotFound");
+    // An exact retry appends nothing.
+    let retry = create_of(1, Box::new(first.clone()), sending(&golden, &spoken));
+    let again = ok(run_room_operation(&mut host, retry, &admission))?;
+    assert_eq!(shape(&again), (false, room, 1));
+    // A digest the room already holds needs no document: a claim and the
+    // revision.
+    let keep = derive_of(2, room, 1, Box::new(first), RoomDocumentTextsV1::default());
+    assert_eq!(committed_by(&mut host, keep, &admission)?.2, 5);
+    // A new digest brings its document: a claim, the document, the revision.
+    let grown = naming(input(1)?, &golden, &[GOALS, TOPICS, TEMPLATES])?;
+    let add = derive_of(3, room, 2, Box::new(grown), sending(&golden, &[GOALS]));
+    assert_eq!(committed_by(&mut host, add, &admission)?.2, 8);
+    assert_eq!(document_of(&mut host, room, 3, GOALS), golden[GOALS].0);
+    assert_eq!(document_of(&mut host, room, 3, TOPICS), golden[TOPICS].0);
+    assert_eq!(document_of(&mut host, room, 2, GOALS), "NotFound");
+    // A document the room holds is not stored again.
+    let full = naming(input(1)?, &golden, &all)?;
+    let resent = sending(&golden, &[GOALS, MEMORY]);
+    let add = derive_of(4, room, 3, Box::new(full), resent);
+    assert_eq!(committed_by(&mut host, add, &admission)?.2, 11);
+    assert_eq!(document_of(&mut host, room, 4, MEMORY), golden[MEMORY].0);
+    assert_eq!(ok(read_all(&mut host, timeline))?.len(), 11);
+    assert_eq!(
+        document_of(&mut host, EntityId::new(), 1, TOPICS),
+        "NotFound"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_document_that_is_missing_or_wrong_commits_nothing() -> TestResult {
+    let mut host = host(true)?;
+    let admission = admission()?;
+    let golden = golden()?;
+    let refused = |host: &mut ErasureExecutionHostV1,
+                   input: ScenarioRoomInputV1,
+                   documents: RoomDocumentTextsV1| {
+        let create = create_of(1, Box::new(input), documents);
+        refusal(run_room_operation(host, create, &admission))
+    };
+    let topics = naming(input(1)?, &golden, &[TOPICS])?;
+    assert_eq!(
+        refused(&mut host, topics.clone(), RoomDocumentTextsV1::default()),
+        "Resident(DocumentMissing)"
+    );
+    // A document the descriptor does not name.
+    assert_eq!(
+        refused(&mut host, input(1)?, sending(&golden, &[TOPICS])),
+        "Resident(DocumentInvalid)"
+    );
+    // A document whose bytes have another digest.
+    let mut other = golden.clone();
+    other[TOPICS].1 = golden[GOALS].1.clone();
+    assert_eq!(
+        refused(
+            &mut host,
+            naming(input(1)?, &other, &[TOPICS])?,
+            sending(&golden, &[TOPICS]),
+        ),
+        "Resident(DocumentInvalid)"
+    );
+    // Bytes that match their digest but are not the canonical document.
+    let mut spaced = golden.clone();
+    spaced[TOPICS] = named_by_its_bytes(golden[TOPICS].0.replacen(':', ": ", 1));
+    assert_eq!(
+        refused(
+            &mut host,
+            naming(input(1)?, &spaced, &[TOPICS])?,
+            sending(&spaced, &[TOPICS]),
+        ),
+        "Resident(DocumentInvalid)"
+    );
+    // A document of another kind.
+    let mut swapped = golden;
+    swapped[TEMPLATES] = swapped[TOPICS].clone();
+    assert_eq!(
+        refused(
+            &mut host,
+            naming(input(1)?, &swapped, &[TEMPLATES])?,
+            sending(&swapped, &[TEMPLATES]),
+        ),
+        "Resident(DocumentInvalid)"
+    );
+    assert!(ok(host_timelines(&mut host))?.is_empty());
+    // A derive is refused the same way, before its claim.
+    let create = create_of(1, Box::new(input(1)?), RoomDocumentTextsV1::default());
+    let (room, timeline, _) = committed_by(&mut host, create, &admission)?;
+    let derive = derive_of(2, room, 1, Box::new(topics), RoomDocumentTextsV1::default());
+    assert_eq!(
+        refusal(run_room_operation(&mut host, derive, &admission)),
+        "Resident(DocumentMissing)"
+    );
+    assert_eq!(ok(read_all(&mut host, timeline))?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_resident_list_needs_rules_that_give_residents() -> TestResult {
+    let mut host = host(true)?;
+    let admission = admission()?;
+    let one = listing_one_agent(agent_room(1, 2, &[])?);
+    // Listing its only agent lists every agent.
+    let every = listing_one_agent(agent_room(1, 1, &[("tier_max", 0)])?);
+    for room in [one.clone(), every] {
+        let create = create_of(1, Box::new(room), RoomDocumentTextsV1::default());
+        assert_eq!(
+            refusal(run_room_operation(&mut host, create, &admission)),
+            "Room(ResidentList)"
+        );
+    }
+    let create = create_of(1, Box::new(input(1)?), RoomDocumentTextsV1::default());
+    let (room, _, _) = committed_by(&mut host, create, &admission)?;
+    let derive = derive_of(2, room, 1, Box::new(one), RoomDocumentTextsV1::default());
+    assert_eq!(
+        refusal(run_room_operation(&mut host, derive, &admission)),
+        "Room(ResidentList)"
+    );
+    Ok(())
+}
+
+/// Two residents at most, a commit distance and room for their inputs.
+const RESIDENT_RULES: [(&str, i64); 3] = [
+    ("commit_distance", 2),
+    ("forwarded_inputs_max", 20),
+    ("tier_max", 2),
+];
+
+#[test]
+fn a_room_with_residents_is_not_saved_without_an_inference_service() -> TestResult {
+    let mut host = host(true)?;
+    let admission = admission()?;
+    let golden = golden()?;
+    let spoken = [TOPICS, TEMPLATES];
+    let refused =
+        |host: &mut ErasureExecutionHostV1, room: ScenarioRoomInputV1, kinds: &[usize]| {
+            naming(room, &golden, kinds).map(|room| {
+                let create = create_of(1, Box::new(room), sending(&golden, kinds));
+                refusal(run_room_operation(host, create, &admission))
+            })
+        };
+    let residents = agent_room(1, 2, &RESIDENT_RULES)?;
+    for kinds in [&[] as &[usize], &[TOPICS], &[TEMPLATES]] {
+        assert_eq!(
+            refused(&mut host, residents.clone(), kinds)?,
+            "Resident(DocumentMissing)",
+            "{kinds:?}"
+        );
+    }
+    assert_eq!(
+        refused(&mut host, residents, &spoken)?,
+        "InferenceUnavailable"
+    );
+    let three = agent_room(1, 3, &RESIDENT_RULES)?;
+    assert_eq!(
+        refused(&mut host, three.clone(), &spoken)?,
+        "Resident(TierExceeded)"
+    );
+    // One listed agent of three fits the tier.
+    assert_eq!(
+        refused(&mut host, listing_one_agent(three), &spoken)?,
+        "InferenceUnavailable"
+    );
+    let unbounded = agent_room(1, 1, &[("tier_max", 1)])?;
+    assert_eq!(
+        refused(&mut host, unbounded, &spoken)?,
+        "Resident(RuleMissing)"
+    );
+    assert!(ok(host_timelines(&mut host))?.is_empty());
+    // A room whose rules give residents but which lists no agent has none.
+    let empty = naming(agent_room(1, 0, &RESIDENT_RULES)?, &golden, &spoken)?;
+    let create = create_of(1, Box::new(empty), sending(&golden, &spoken));
+    let (room, timeline, _) = committed_by(&mut host, create, &admission)?;
+    // Adding residents is refused before the claim.
+    let grown = naming(agent_room(1, 1, &RESIDENT_RULES)?, &golden, &spoken)?;
+    let derive = derive_of(2, room, 1, Box::new(grown), RoomDocumentTextsV1::default());
+    assert_eq!(
+        refusal(run_room_operation(&mut host, derive, &admission)),
+        "InferenceUnavailable"
+    );
+    assert_eq!(ok(read_all(&mut host, timeline))?.len(), 3);
+    Ok(())
+}
+
+/// A topic list of `count` topics.
+fn topic_list(count: u16) -> String {
+    let topics = (1..=count)
+        .map(|code| format!(r#"{{"code":{code},"label":"t"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(r#"{{"schema":"pigloros.speech-topics.v1","topics":[{topics}]}}"#)
+}
+
+/// With 2 personas, 18 agents and one society each resident has 19 targets;
+/// under the default rules its never dropped content takes 16,740 bytes plus
+/// 1,425 per topic, so 34 topics fit 65,536 bytes and 35 do not.
+#[test]
+fn the_catalogue_bound_counts_people_agents_and_topics() -> TestResult {
+    let mut host = host(true)?;
+    let admission = admission()?;
+    let rules = [
+        ("commit_distance", 2),
+        ("forwarded_inputs_max", 20),
+        ("tier_max", 18),
+    ];
+    for (count, expected) in [
+        (34, "InferenceUnavailable"),
+        (35, "Resident(CatalogueTooLarge)"),
+    ] {
+        let mut documents = golden()?;
+        documents[TOPICS] = named_by_its_bytes(topic_list(count));
+        let spoken = [TOPICS, TEMPLATES];
+        let room = naming(agent_room(2, 18, &rules)?, &documents, &spoken)?;
+        let create = create_of(1, Box::new(room), sending(&documents, &spoken));
+        assert_eq!(
+            refusal(run_room_operation(&mut host, create, &admission)),
+            expected,
+            "{count}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn documents_count_under_the_event_ceiling() -> TestResult {
+    let mut host = host(true)?;
+    let golden = golden()?;
+    let spoken = [TOPICS, TEMPLATES];
+    let limited = |max_events| {
+        admission().map(|admission| RoomAdmissionV1 {
+            max_events,
+            ..admission
+        })
+    };
+    let first = naming(input(1)?, &golden, &spoken)?;
+    let create = || create_of(1, Box::new(first.clone()), sending(&golden, &spoken));
+    // Two documents and the revision need three Events.
+    assert_eq!(
+        refusal(run_room_operation(&mut host, create(), &limited(2)?)),
+        "EventCeiling"
+    );
+    assert!(ok(host_timelines(&mut host))?.is_empty());
+    let (room, timeline, _) = committed_by(&mut host, create(), &limited(3)?)?;
+    // A derive with one new document adds three Events: its claim, the
+    // document and the revision.
+    let grown = naming(input(1)?, &golden, &[GOALS, TOPICS, TEMPLATES])?;
+    let add = || {
+        let grown = Box::new(grown.clone());
+        derive_of(2, room, 1, grown, sending(&golden, &[GOALS]))
+    };
+    assert_eq!(
+        refusal(run_room_operation(&mut host, add(), &limited(5)?)),
+        "EventCeiling"
+    );
+    assert_eq!(ok(read_all(&mut host, timeline))?.len(), 3);
+    assert_eq!(committed_by(&mut host, add(), &limited(6)?)?.2, 6);
+    Ok(())
 }

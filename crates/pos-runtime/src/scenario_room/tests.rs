@@ -104,6 +104,7 @@ fn input() -> Result<ScenarioRoomInputV1, ulid::DecodeError> {
         governance_ref: entity_id("01JC0GATEWAYW90G0VERN00001")?,
         privacy_export_ref: entity_id("01JC0GATEWAYW90PR1VACY0001")?,
         resident_key_backup: None,
+        model_residents: RoomResidentsV1::default(),
     })
 }
 
@@ -976,4 +977,218 @@ fn only_none_names_a_key_backup_choice() {
         );
     }
     assert_eq!(RoomKeyBackupV1::Declined.as_str(), "none");
+}
+
+/// The golden room with five agents of which the second and fifth are model
+/// residents, and one document of each kind.
+const GOLDEN_RESIDENTS: &str = concat!(
+    r#"{"correlation_id":"5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f","#,
+    r#""descriptor_hash":"b573426ca68a5eeb69b67c768252414d3f8cfefc4e978ca1ef8f6d5cf6974312","#,
+    r#""governance_ref":"01JC0GATEWAYW90G0VERN00001","#,
+    r#""initial_conditions":[{"dimension":"trust","entity_id":"01JC0GATEWAYW90S0C1ETY0001","value_micro":600000}],"#,
+    r#""intervention_policy":1,"max_ticks":600,"#,
+    r#""participants":[{"entity_id":"01JC0GATEWAYF1XTVREACT0R00","kind":"persona"},"#,
+    r#"{"entity_id":"01JC0GATEWAYW90AGENT000001","kind":"agent"},"#,
+    r#"{"entity_id":"01JC0GATEWAYW90AGENT000002","kind":"agent"},"#,
+    r#"{"entity_id":"01JC0GATEWAYW90AGENT000003","kind":"agent"},"#,
+    r#"{"entity_id":"01JC0GATEWAYW90AGENT000004","kind":"agent"},"#,
+    r#"{"entity_id":"01JC0GATEWAYW90AGENT000005","kind":"agent"},"#,
+    r#"{"entity_id":"01JC0GATEWAYW90S0C1ETY0001","kind":"society"}],"#,
+    r#""plugin_composition_hash":"8cf19a4bf9e50cd198bf1f101ebc90fb59af3cffc44410f82c1411c73cf96a9f","#,
+    r#""plugins":[{"plugin_id":"society","version":"0.1.0"},{"plugin_id":"world","version":"0.1.0"}],"#,
+    r#""privacy_export_ref":"01JC0GATEWAYW90PR1VACY0001","#,
+    r#""resident_goals":"6cadacbffd6086c2344425481a35a1eca3e921451c26e457b665619b5de368bf","#,
+    r#""resident_memory_codes":"1e846ed2860f1b6edd869f5334ae902e4a48d00b4636d2902eecef6dc4b6db98","#,
+    r#""residents":"48","revision":1,"#,
+    r#""room_id":"01JC0GATEWAYW9R00M00000001","#,
+    r#""rule_set_hash":"d0f89c295323c9e77534f5a4f64777ede809074d55ac90fa03d74e59b2cfc5bf","#,
+    r#""rules":[{"rule_id":"society.nudge.scale","value_micro":250000},{"rule_id":"world.gravity","value_micro":-9800000}],"#,
+    r#""scheduler_policy":0,"#,
+    r#""scheduler_seed":"0404040404040404040404040404040404040404040404040404040404040404","#,
+    r#""schema_version":1,"#,
+    r#""speech_templates":"d62a50d0cb61da5fcc0933a4233e90ae6f2d757a42bf7e0ec22c30a7e7421df6","#,
+    r#""speech_topics":"39f5148d7b58c15b7d5032e0b1d5d880266ae42cb798ba6f6e8fd62a4775144c","#,
+    r#""tick_duration_ms":100}"#,
+);
+
+const DOCUMENT_DIGESTS: [&str; 4] = [
+    "6cadacbffd6086c2344425481a35a1eca3e921451c26e457b665619b5de368bf",
+    "1e846ed2860f1b6edd869f5334ae902e4a48d00b4636d2902eecef6dc4b6db98",
+    "39f5148d7b58c15b7d5032e0b1d5d880266ae42cb798ba6f6e8fd62a4775144c",
+    "d62a50d0cb61da5fcc0933a4233e90ae6f2d757a42bf7e0ec22c30a7e7421df6",
+];
+
+/// Agent `number`, from 1.
+fn agent(number: u32) -> Result<EntityId, ulid::DecodeError> {
+    entity_id(&format!("01JC0GATEWAYW90AGENT{number:06}"))
+}
+
+/// The golden input with `count` agents, the last listed first, of which
+/// `residents` are listed as model residents.
+fn with_agents(
+    count: u32,
+    residents: Option<&[u32]>,
+) -> Result<ScenarioRoomInputV1, ulid::DecodeError> {
+    let mut changed = input()?;
+    for number in (1..=count).rev() {
+        changed.participants.push(RoomParticipantV1 {
+            entity_id: agent(number)?,
+            kind: RoomParticipantKindV1::Agent,
+        });
+    }
+    changed.model_residents.listed = residents
+        .map(|numbers| numbers.iter().map(|&number| agent(number)).collect())
+        .transpose()?;
+    Ok(changed)
+}
+
+#[test]
+fn a_room_with_listed_residents_matches_the_independent_golden_encoding() -> TestResult {
+    let mut changed = with_agents(5, Some(&[5, 2]))?;
+    changed.model_residents.documents =
+        RoomDocumentDigestsV1::from_members(DOCUMENT_DIGESTS.map(Some))
+            .ok_or("the golden digests")?;
+    let descriptor =
+        ScenarioRoomDescriptorV1::admit_first(room_id()?, correlation()?, changed, &catalogue())?;
+    assert_eq!(std::str::from_utf8(descriptor.payload())?, GOLDEN_RESIDENTS);
+    assert_eq!(
+        descriptor.input().model_residents.listed,
+        Some(vec![agent(2)?, agent(5)?])
+    );
+    assert_eq!(
+        descriptor.input().resident_agents().collect::<Vec<_>>(),
+        [agent(2)?, agent(5)?]
+    );
+    assert_eq!(
+        ScenarioRoomDescriptorV1::from_payload(GOLDEN_RESIDENTS.as_bytes())?,
+        descriptor
+    );
+    Ok(())
+}
+
+#[test]
+fn a_list_naming_every_agent_gives_the_bytes_of_no_list() -> TestResult {
+    let all = admit(with_agents(5, Some(&[1, 2, 3, 4, 5]))?)?;
+    let none = admit(with_agents(5, None)?)?;
+    assert_eq!(all.payload(), none.payload());
+    assert_eq!(all.input().model_residents.listed, None);
+    let agents = [agent(1)?, agent(2)?, agent(3)?, agent(4)?, agent(5)?];
+    assert_eq!(
+        none.input().resident_agents().collect::<Vec<_>>(),
+        agents.to_vec()
+    );
+    Ok(())
+}
+
+#[test]
+fn the_residents_mask_has_one_bit_per_agent() -> TestResult {
+    for (count, residents, mask) in [
+        (3, &[3_u32][..], "2"),
+        (4, &[1], "8"),
+        (4, &[4], "1"),
+        (5, &[1, 5], "88"),
+        (8, &[1, 2, 3, 4, 6, 8], "f5"),
+    ] {
+        let descriptor = admit(with_agents(count, Some(residents))?)?;
+        let member = format!(r#""residents":"{mask}","#);
+        assert!(
+            std::str::from_utf8(descriptor.payload())?.contains(&member),
+            "{count} {mask}"
+        );
+        assert_eq!(
+            ScenarioRoomDescriptorV1::from_payload(descriptor.payload())?,
+            descriptor
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_resident_list_names_listed_agents_once() -> TestResult {
+    let persona = entity_id("01JC0GATEWAYF1XTVREACT0R00")?;
+    for listed in [
+        vec![],
+        vec![agent(1)?, agent(1)?],
+        vec![agent(3)?],
+        vec![persona],
+        vec![agent(1)?, agent(2)?, persona],
+    ] {
+        let mut changed = with_agents(2, None)?;
+        changed.model_residents.listed = Some(listed);
+        assert_eq!(
+            admit(changed).err(),
+            Some(ScenarioRoomErrorV1::ResidentList)
+        );
+    }
+    Ok(())
+}
+
+/// [`GOLDEN_RESIDENTS`] with `residents` set to `mask` and its own
+/// `descriptor_hash`, so that only the mask can refuse it.
+fn resealed(mask: &str) -> Result<String, &'static str> {
+    let changed =
+        GOLDEN_RESIDENTS.replace(r#""residents":"48""#, &format!(r#""residents":"{mask}""#));
+    let (head, tail) = changed
+        .split_once(r#""descriptor_hash":""#)
+        .ok_or("the payload has a descriptor hash")?;
+    let (_, tail) = tail.split_once(r#"","#).ok_or("a member follows it")?;
+    let hash = hex(blake3::hash(format!("{head}{tail}").as_bytes()).as_bytes());
+    Ok(format!(r#"{head}"descriptor_hash":"{hash}",{tail}"#))
+}
+
+#[test]
+fn a_stored_residents_mask_that_admission_never_writes_is_refused() -> TestResult {
+    assert_eq!(resealed("48")?, GOLDEN_RESIDENTS);
+    for mask in ["88", "a8"] {
+        assert!(ScenarioRoomDescriptorV1::from_payload(resealed(mask)?.as_bytes()).is_ok());
+    }
+    // Too short, too long, a fill bit, every agent, none, not hex.
+    for mask in ["4", "480", "49", "f8", "00", "4g", "4A"] {
+        assert_eq!(
+            ScenarioRoomDescriptorV1::from_payload(resealed(mask)?.as_bytes()),
+            Err(ScenarioRoomErrorV1::CorruptPayload),
+            "{mask}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_document_digest_is_64_lower_case_hex_digits() -> TestResult {
+    let mut expected = RoomDocumentDigestsV1::default();
+    expected.set(
+        RoomDocumentKindV1::SpeechTopics,
+        digest(DOCUMENT_DIGESTS[2])?,
+    );
+    let members = [None, None, Some(DOCUMENT_DIGESTS[2]), None];
+    assert_eq!(RoomDocumentDigestsV1::from_members(members), Some(expected));
+    assert_eq!(
+        RoomDocumentKindV1::ALL.map(|kind| expected.get(kind).is_some()),
+        [false, false, true, false]
+    );
+    let upper = DOCUMENT_DIGESTS[0].to_uppercase();
+    for bad in ["", "6cadacbf", upper.as_str()] {
+        assert_eq!(
+            RoomDocumentDigestsV1::from_members([Some(bad), None, None, None]),
+            None,
+            "{bad}"
+        );
+    }
+    for kind in DOCUMENT_DIGESTS {
+        let tampered = GOLDEN_RESIDENTS.replace(kind, &kind[1..]);
+        assert_eq!(
+            ScenarioRoomDescriptorV1::from_payload(tampered.as_bytes()),
+            Err(ScenarioRoomErrorV1::CorruptPayload)
+        );
+    }
+    assert_eq!(
+        RoomDocumentKindV1::ALL.map(RoomDocumentKindV1::name),
+        [
+            "resident_goals",
+            "resident_memory_codes",
+            "speech_topics",
+            "speech_templates"
+        ]
+    );
+    Ok(())
 }

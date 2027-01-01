@@ -1418,7 +1418,7 @@
             }
           },
           "422": {
-            "description": "`admission-rejected`: a plugin the deployment does not bundle at exactly that version, a rule whose first segment names no requested plugin, or a `governance_ref` that names no governance record of the host.",
+            "description": "`admission-rejected`: a plugin the deployment does not bundle at exactly that version, a rule whose first segment names no requested plugin, or a `governance_ref` that names no governance record of the host. Also a room document that is refused (`room-document-invalid`) or not brought (`room-document-missing`), a resident list that is refused (`resident-list`), and a resident rule or bound of the `agent` Plugin (`resident-rule-missing`, `resident-rule-range`, `resident-tier-exceeded`, `catalogue-too-large`).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1433,7 +1433,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable`; retryable.",
+            "description": "`temporarily-unavailable`; retryable. A room with at least one model resident is always this: the host has no inference service to count the decision content with.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1727,6 +1727,176 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ScenarioRoomRevision"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` or `unsupported-version`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: identical for a missing and a protected resource; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized` or `revoked`: the authority decision precedes any lookup. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`; retryable.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`: the denial-record bound; retryable, with `Retry-After`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the room's maker erased it, or its key is lost; answered only to its maker.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/scenario-rooms/{room_id}/revisions/{revision}/documents/{name}": {
+      "get": {
+        "operationId": "getScenarioRoomDocument",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "description": "Read the exact bytes of one room document that a Scenario Room revision names, under the read rules of the revision. Requires `scenario-room.read` for the acting entity; the decision precedes the lookup. An unknown `name`, a revision that names no such document, an unknown room or revision and a protected one answer alike.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RoomId"
+          },
+          {
+            "$ref": "#/components/parameters/Revision"
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 32
+            },
+            "description": "`resident_goals`, `resident_memory_codes`, `speech_topics` or `speech_templates`."
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and every `persona` participant. Without it the operation is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The document's exact bytes; their BLAKE3 is the digest the descriptor names.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "schema"
+                  ],
+                  "properties": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
                 }
               }
             }
@@ -7441,7 +7611,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:scenario-room-input",
         "type": "object",
         "additionalProperties": false,
-        "description": "The participant-authored members of one ScenarioRoomDescriptor. Unknown members are rejected; the room ID, revision, correlation ID and hashes are server-owned and cannot be supplied. The server admits the lists sorted (plugins by `plugin_id`, rules by `rule_id`, participants by `entity_id`, initial conditions by `entity_id` then `dimension`) and refuses a duplicate key, a `plugin_id` containing `.`, a `rule_id` whose first `.`-separated segment names no requested plugin, and an initial condition whose `entity_id` is not a participant. Every plugin must be bundled by the deployment at exactly its `version`. The canonical descriptor is at most 4,096 bytes (`x-pigloros-limits.room_descriptor_bytes`), measured on the admitted `room.revision.v1` payload.",
+        "description": "The participant-authored members of one ScenarioRoomDescriptor. Unknown members are rejected; the room ID, revision, correlation ID and hashes are server-owned and cannot be supplied. The server admits the lists sorted (plugins by `plugin_id`, rules by `rule_id`, participants by `entity_id`, initial conditions by `entity_id` then `dimension`) and refuses a duplicate key, a `plugin_id` containing `.`, a `rule_id` whose first `.`-separated segment names no requested plugin, and an initial condition whose `entity_id` is not a participant. A room with model residents (`agent.resident_tier_max` 1 or more) also carries the resident rules of the `agent` Plugin and the `speech_topics` and `speech_templates` documents. The host runs no inference service yet, so such a room with at least one resident passes every other check and is then `503 temporarily-unavailable`. Every plugin must be bundled by the deployment at exactly its `version`. The canonical descriptor is at most 4,096 bytes (`x-pigloros-limits.room_descriptor_bytes`), measured on the admitted `room.revision.v1` payload.",
         "required": [
           "schema_version",
           "tick_duration_ms",
@@ -7506,7 +7676,7 @@
                 }
               }
             },
-            "description": "Plugins already admitted and bundled by the deployment trust policy; a room cannot discover, install or retrieve a Plugin. The Gateway bundles `gateway-world-actions`, `society-area-a`, `society-area-b` and `society-area-c`, each `0.1.0`; `getAuthoringContext` lists them. A room that a Fork runs names all four."
+            "description": "Plugins already admitted and bundled by the deployment trust policy; a room cannot discover, install or retrieve a Plugin. The Gateway bundles `agent`, `gateway-world-actions`, `society-area-a`, `society-area-b` and `society-area-c`, each `0.1.0`; `getAuthoringContext` lists them. A room that a Fork runs names the last four and not `agent`."
           },
           "rules": {
             "type": "array",
@@ -7593,6 +7763,55 @@
           "resident_key_backup": {
             "const": "none",
             "description": "`none` asks for no backup of the room's resident keys, and the room's record shows it. The Gateway assigns no room keys yet. Left out when the room is created, the room asks for nothing. The choice is fixed then: a derived revision may repeat it, or leave it out and keep the room's own value, and one that names `none` for a room that did not set it is `400 invalid-request`."
+          },
+          "resident_goals": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `resident_goals` document."
+          },
+          "resident_memory_codes": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `resident_memory_codes` document."
+          },
+          "speech_topics": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `speech_topics` document."
+          },
+          "speech_templates": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `speech_templates` document."
+          },
+          "documents": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The documents the revision brings, each as a string. Not part of the descriptor. Each is UTF-8 JSON in RFC 8785 canonical form, at most 65,536 bytes (`x-pigloros-limits.room_document_bytes`), and the BLAKE3 of its bytes equals the descriptor member of the same name. A derived revision needs no document for a digest of an earlier revision of the room.",
+            "properties": {
+              "resident_goals": {
+                "type": "string",
+                "maxLength": 65536
+              },
+              "resident_memory_codes": {
+                "type": "string",
+                "maxLength": 65536
+              },
+              "speech_topics": {
+                "type": "string",
+                "maxLength": 65536
+              },
+              "speech_templates": {
+                "type": "string",
+                "maxLength": 65536
+              }
+            }
+          },
+          "residents": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+            },
+            "description": "The model residents, each a listed `agent` participant. Only with `agent.resident_tier_max` 1 or more, and at most that many. Naming every agent is the same as leaving the member out."
           }
         }
       },
@@ -7799,6 +8018,28 @@
           "resident_key_backup": {
             "const": "none",
             "description": "Present only for a room that asked for no backup of its resident keys, and then in every revision."
+          },
+          "residents": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{1,64}$",
+            "description": "The model residents as lowercase hex, one bit per `agent` participant in the order of `participants`, most significant bit first, zero-filled to a whole digit. Absent when every agent is a resident or the room has none."
+          },
+          "resident_goals": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `resident_goals` document."
+          },
+          "resident_memory_codes": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `resident_memory_codes` document."
+          },
+          "speech_topics": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `speech_topics` document."
+          },
+          "speech_templates": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `speech_templates` document."
           },
           "correlation_id": {
             "type": "string",
@@ -8722,7 +8963,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
         "type": "object",
         "additionalProperties": false,
-        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`. The room must name `society-area-a`, `society-area-b` and `society-area-c` `0.1.0` and have exactly one `society` participant, and an Intervention on `signal_a`, `signal_b` or `signal_c` must target it (`422 admission-rejected`); a room whose Plugins are not the four the Gateway ships is `409 incompatible-profile`. The factual Timeline must hold an Event. Each World action admitted on it is one Tick of it and nothing else is, so every `parent_cut.seq` from 1 to its Logical Head is a Tick boundary. With c the number of `world.action.v1` Events up to `parent_cut.seq` (1 after the first simulated action), the Fork's Ticks are c + 1 to c + `horizon_ticks`, and c + `horizon_ticks` may not exceed the room's `max_ticks`.",
+        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`. The room must name `society-area-a`, `society-area-b` and `society-area-c` `0.1.0` and have exactly one `society` participant, and an Intervention on `signal_a`, `signal_b` or `signal_c` must target it (`422 admission-rejected`); a room whose Plugins are not `gateway-world-actions` and the three Society areas is `409 incompatible-profile`. The factual Timeline must hold an Event. Each World action admitted on it is one Tick of it and nothing else is, so every `parent_cut.seq` from 1 to its Logical Head is a Tick boundary. With c the number of `world.action.v1` Events up to `parent_cut.seq` (1 after the first simulated action), the Fork's Ticks are c + 1 to c + `horizon_ticks`, and c + `horizon_ticks` may not exceed the room's `max_ticks`.",
         "required": [
           "parent_cut",
           "horizon_ticks",
@@ -12389,6 +12630,36 @@
         "runtime": {
           "code": "resource-limit-exceeded",
           "status": 413
+        }
+      }
+    },
+    "room_request_body_bytes": {
+      "value": 614400,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "adr",
+      "source": "apps/piglor-gateway MAX_ROOM_BODY_BYTES: the two room writes",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 413
+        }
+      }
+    },
+    "room_document_bytes": {
+      "value": 65536,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "adr",
+      "source": "plugins/agent MAX_DOCUMENT_BYTES: one room document",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "admission-rejected",
+          "status": 422
         }
       }
     },

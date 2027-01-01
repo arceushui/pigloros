@@ -42,6 +42,12 @@ pub const ENTITY_KIND: &str = "ai-agent";
 /// The event type for agent actions.
 pub const EVENT_TYPE_ACTION: &str = "agent.action";
 
+/// The event type of a model resident's issued request.
+pub const EVENT_TYPE_REQUEST_ISSUED: &str = "agent.request_issued.v1";
+
+/// The event type of a model resident's state after a step.
+pub const EVENT_TYPE_RESIDENT_STATE: &str = "agent.resident_state.v1";
+
 /// Context passed to the policy on each decision.
 #[derive(Debug, Clone)]
 pub struct AgentContext {
@@ -167,7 +173,14 @@ impl Plugin for AgentPlugin {
 
     fn capability(&self) -> Capability {
         Capability {
-            owned_event_types: vec![Kind::new(EVENT_TYPE_ACTION), Kind::new(RECORDER_EVENT_TYPE)],
+            owned_event_types: [
+                EVENT_TYPE_ACTION,
+                RECORDER_EVENT_TYPE,
+                EVENT_TYPE_REQUEST_ISSUED,
+                EVENT_TYPE_RESIDENT_STATE,
+            ]
+            .map(Kind::new)
+            .into(),
             owned_entity_kinds: vec![ENTITY_KIND.to_owned()],
             has_driver: true,
             has_reducer: true,
@@ -405,15 +418,18 @@ mod tests {
         let plugin = AgentPlugin::new();
         let cap = plugin.capability();
 
-        assert_eq!(cap.owned_event_types.len(), 2);
-        assert!(cap
-            .owned_event_types
-            .iter()
-            .any(|kind| kind.as_str() == EVENT_TYPE_ACTION));
-        assert!(cap
-            .owned_event_types
-            .iter()
-            .any(|kind| kind.as_str() == RECORDER_EVENT_TYPE));
+        assert_eq!(
+            cap.owned_event_types
+                .iter()
+                .map(Kind::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "agent.action",
+                "runtime.recorded_output",
+                "agent.request_issued.v1",
+                "agent.resident_state.v1",
+            ]
+        );
         assert_eq!(cap.owned_entity_kinds.len(), 1);
         assert_eq!(cap.owned_entity_kinds[0], ENTITY_KIND);
         assert!(cap.has_driver);

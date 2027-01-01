@@ -12,10 +12,10 @@
     "body": {
       "schema_id": "urn:pigloros:gateway:v1:schema:authoring-context",
       "id": "01JC0GATEWAYW90PR1NC1PA1A1",
-      "generation": 2,
+      "generation": 3,
       "redaction_generation": 0,
       "provenance": {
-        "digest": "66347065c11b2b9874f274665a9d2c4b99026ff1173137cec0f24c9826d83f68",
+        "digest": "d212500485050084befec0d976d61e53d768037a433f47c9aef000897afcec8d",
         "origin": "host-derived"
       },
       "mode_profile": {
@@ -36,6 +36,11 @@
       },
       "governance_record_id": null,
       "admitted_plugins": [
+        {
+          "plugin_id": "agent",
+          "version": "0.1.0",
+          "release_digest": "9529bf5e0dad3b2cc2631138f057896065e5cd887e1db5ac9575371bccaf2070"
+        },
         {
           "plugin_id": "gateway-world-actions",
           "version": "0.1.0",

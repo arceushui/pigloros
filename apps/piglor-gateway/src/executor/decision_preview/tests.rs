@@ -141,6 +141,7 @@ fn room(
         governance_ref: governance,
         privacy_export_ref: consent,
         resident_key_backup: None,
+        model_residents: pos_runtime::RoomResidentsV1::default(),
     };
     room_made_by(host, input, crate::scenario_room::room_catalogue(), maker)
 }
@@ -189,6 +190,7 @@ fn room_made_by(
                 request_digest: [0; 32],
             },
             input: Box::new(input),
+            documents: crate::executor::scenario_room::RoomDocumentTextsV1::default(),
         },
         &admission,
     )

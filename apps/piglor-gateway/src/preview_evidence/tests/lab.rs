@@ -415,6 +415,7 @@ pub(super) fn room_input(
         governance_ref: EntityId::new(),
         privacy_export_ref: consent,
         resident_key_backup: None,
+        model_residents: pos_runtime::RoomResidentsV1::default(),
     })
 }
 
