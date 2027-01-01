@@ -102,7 +102,7 @@ jobs:
           PY
           sha256sum scripts/asan/intentional-leak.rs scripts/asan/Cargo.toml
           test -z "$(git diff --name-only HEAD)"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
