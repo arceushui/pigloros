@@ -267,13 +267,18 @@ pub(crate) async fn keep_inference_keys(
     every: Duration,
 ) {
     let mut pause = keys.places.first_pause;
-    while let Some(store) = open(&executor) {
+    let mut wait = Duration::ZERO;
+    loop {
+        tokio::time::sleep(wait).await;
+        let Some(store) = open(&executor) else {
+            break;
+        };
         let started = keys.start(&store).await;
         drop(store);
         if started && keys.follow(&executor, every).await {
             pause = keys.places.first_pause;
         }
-        tokio::time::sleep(pause).await;
+        wait = pause;
         pause = keys.places.next_pause(pause);
     }
 }
