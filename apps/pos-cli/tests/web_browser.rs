@@ -26,13 +26,15 @@ pub mod failures;
 #[path = "web_client/journey.rs"]
 pub mod journey;
 #[path = "web_client/keyed_client.rs"]
-mod keyed_client;
+pub mod keyed_client;
 #[path = "web_client/late.rs"]
 mod late;
 #[path = "web_client/launch_path.rs"]
 pub mod launch_path;
 #[path = "web_client/replay.rs"]
 pub mod replay;
+#[path = "web_client/resend.rs"]
+mod resend;
 #[path = "web_client/rules.rs"]
 pub mod rules;
 #[path = "web_client/saved_export.rs"]

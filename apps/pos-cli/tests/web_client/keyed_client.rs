@@ -222,12 +222,13 @@ fn compare(cli: &Cli, mode: GatewayModeProfileIdV1, preview: &str, forked: &Fork
 }
 
 /// What the test needs of an export to replay it and read it again.
-struct Exported {
+pub(super) struct Exported {
     id: String,
     manifest_digest: String,
 }
 
-fn export(cli: &Cli) -> TestResult<Exported> {
+/// Export the person's data from a host that signs its exports.
+pub(super) fn export(cli: &Cli) -> TestResult<Exported> {
     let receipt = cli.data(&["export", "create", "--acknowledge-external-copies"])?;
     let id = text(&receipt["request_id"])?.to_owned();
     let export = cli.data(&["export", "get", &id])?;
@@ -241,8 +242,9 @@ fn export(cli: &Cli) -> TestResult<Exported> {
     })
 }
 
-/// Replay the factual Timeline of the export; answers the Replay's id.
-fn replay(cli: &Cli, export: &Exported, timeline: &str) -> TestResult<String> {
+/// Replay the factual Timeline of the export to an exact verification; answers the Replay's
+/// id.
+pub(super) fn replay(cli: &Cli, export: &Exported, timeline: &str) -> TestResult<String> {
     let receipt = cli.data(&[
         "replay",
         "create",

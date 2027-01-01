@@ -223,7 +223,7 @@ class Commands(StubCase):
                       "made_at": "a", "resolve_by": "b", "osf_link": "x"}
         commands = [
             "host health", "ledger show", ["ledger", "predict", "--file", self.file("p.json", prediction)],
-            "timeline create", "timeline events " + TIMELINE, "timeline projection " + TIMELINE,
+            "timeline create --name t", "timeline events " + TIMELINE, "timeline projection " + TIMELINE,
             "timeline signal %s --dimension trust --value 1" % TIMELINE,
             ["action", "timeline", TIMELINE, "--file", action],
             "owntracks send --credential-file %s --lat 1 --lon 1 --tst 1" % self.file("c", "ab:cdefghij"),

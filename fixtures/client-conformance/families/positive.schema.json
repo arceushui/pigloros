@@ -1,0 +1,132 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "urn:pigloros:client-family:positive:1",
+ "$defs": {
+  "payload": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-payload.v1"
+    },
+    "family": {
+     "const": "positive"
+    },
+    "contract_digest": {
+     "description": "32 bytes"
+    },
+    "cases": {
+     "type": "array",
+     "prefixItems": [
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "main-path"
+        },
+        "peer": {
+         "enum": [
+          "real-gateway",
+          "stand-in"
+         ]
+        },
+        "rules": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "peer",
+        "rules"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "lost-answer"
+        },
+        "peer": {
+         "enum": [
+          "real-gateway",
+          "stand-in"
+         ]
+        },
+        "rules": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "peer",
+        "rules"
+       ]
+      }
+     ],
+     "items": false,
+     "minItems": 2
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "contract_digest",
+    "cases"
+   ],
+   "additionalProperties": false
+  },
+  "record": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-outcome.v1"
+    },
+    "family": {
+     "const": "positive"
+    },
+    "cases": {
+     "type": "array",
+     "prefixItems": [
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "main-path"
+        },
+        "outcome": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "outcome"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "lost-answer"
+        },
+        "outcome": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "outcome"
+       ]
+      }
+     ],
+     "items": false,
+     "minItems": 2
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "cases"
+   ],
+   "additionalProperties": false
+  }
+ }
+}

@@ -87,6 +87,8 @@ export function createRequests({ store, send, settled, changed, now = Date.now }
       remove(record.key);
     } else {
       record.unanswered ||= found === "unknown";
+      // A try that did not reach the Gateway leaves an earlier refusal for now as it was.
+      record.refusedForNow = found === "later" || (found === "not-sent" && record.refusedForNow === true);
       record.code = answer.problem?.code ?? null;
       record.status = answer.status;
       record.retryable = answer.problem?.retryable ?? true;
@@ -106,10 +108,11 @@ export function createRequests({ store, send, settled, changed, now = Date.now }
       if (open) {
         return attempt(open);
       }
-      // Only a request that is known not to have been done may be replaced. One that is on its
-      // way, from this tab or another, or whose answer was lost, keeps its key.
+      // Only a settled request, or one that never reached the Gateway, may be replaced. One that
+      // is on its way, from this tab or another, whose answer was lost or that was refused for
+      // now keeps its key.
       const other = all().find((record) => same(record, spec));
-      if (other && (other.unanswered || other.status === undefined)) {
+      if (other && (other.unanswered || other.refusedForNow || other.status === undefined)) {
         changed();
         return { state: "blocked", record: other };
       }

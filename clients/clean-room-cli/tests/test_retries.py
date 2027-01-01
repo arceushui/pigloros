@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from unittest import mock
 
 from pigloros_client import api
 from pigloros_client.pending import checksum
@@ -129,7 +130,7 @@ class Retries(StubCase):
         self.assertEqual(len(self.keys_and_bodies("createPreference")), 1)
 
     def test_operations_without_a_key_are_never_repeated(self):
-        for operation, argv in (("createTimeline", ["timeline", "create"]),
+        for operation, argv in (("createTimeline", ["timeline", "create", "--name", "t"]),
                                 ("appendSignal", ["timeline", "signal", TIMELINE, "--dimension", "trust",
                                                   "--value", "1"])):
             with self.subTest(operation):
@@ -163,9 +164,103 @@ class Retries(StubCase):
             self.assertEqual(self.run_cli(*attempt).code, 5)
         self.assertEqual(len(self.stub.sent("submitAction")), count)
 
-    def test_a_4xx_to_the_first_send_committed_nothing(self):
-        self.stub.always["submitSimulatedAction"] = "simulated-action-quota-exceeded"
-        self.assertEqual(self.run_cli(*SIMULATE).code, 4)
+    def test_a_retryable_refusal_is_kept_and_a_later_run_uses_the_same_key(self):
+        for status, code, retryable in ((429, "resource-limit-exceeded", True),
+                                        (503, "erasure-admissions-closed", False),
+                                        (409, "brand-new-thing", True)):
+            with self.subTest(status=status):
+                operation = "requestErasure" if status == 503 else "createPreference"
+                argv = (["erasure", "request", "--scope", "private-subject-data", "--impact-acknowledged"]
+                        if status == 503 else CREATE)
+                self.stub.requests.clear()
+                self.stub.always[operation] = problem(code, status, retryable)[:2]
+                result = self.run_cli(*argv, retries=0)
+                self.assertEqual(result.code, 3 if status == 503 else 4, result.err)
+                self.assertIn("kept as unsettled", result.err)
+                self.assertEqual(self.run_cli(*argv, retries=0).code, result.code)
+                self.stub.always[operation] = None
+                self.assertEqual(self.run_cli(*argv).code, 0)
+                self.assertEqual(len(self.keys_and_bodies(operation)), 1)
+                self.assertEqual(len(self.stub.sent(operation)), 3)
+                self.assertEqual(self.pending(), [])
+
+    def test_a_lasting_refusal_settles_what_was_only_ever_refused(self):
+        self.stub.script["createPreference"] = [problem("resource-limit-exceeded", 429, True)[:2],
+                                                problem("revoked", 403, False)[:2]]
+        self.assertEqual(self.run_cli(*CREATE, retries=0).code, 4)
+        self.assertEqual(self.run_cli(*CREATE, retries=0).code, 3)
+        self.assertEqual(self.pending(), [])
+
+    def test_an_interrupt_while_waiting_after_a_refusal_leaves_it_refused(self):
+        self.stub.always["createPreference"] = problem("resource-limit-exceeded", 429, True)[:2]
+        # Client takes its sleep as a default argument.
+        with mock.patch.object(api.Client.__init__, "__defaults__",
+                               (10.0, 3, 60.0, mock.Mock(side_effect=KeyboardInterrupt))):
+            self.assertEqual(self.run_cli(*CREATE).code, 130)
+        self.assertEqual([e["outcome"] for e in self.pending()], ["refused for now"])
+
+    def test_not_connecting_does_not_forget_an_earlier_refusal(self):
+        self.stub.always["createPreference"] = problem("resource-limit-exceeded", 429, True)[:2]
+        self.run_cli(*CREATE, retries=0)
+        self.stub.close()
+        self.assertEqual(self.run_cli(*CREATE, retries=0).code, 8)
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_a_request_without_a_key_is_not_sent_again_while_unsettled(self):
+        argv = ["timeline", "create", "--name", "a"]
+        for reply, first, again in (("cut", 5, 5), (problem("temporarily-unavailable", 503, True)[:2], 5, 5),
+                                    (problem("temporarily-unavailable", 504, False)[:2], 5, 5),
+                                    (problem("internal-safe-failure", 500, False)[:2], 5, 5),
+                                    (problem("resource-limit-exceeded", 429, True)[:2], 4, 4)):
+            with self.subTest(reply=reply):
+                self.stub.requests.clear()
+                self.stub.always["createTimeline"] = reply
+                self.assertEqual(self.run_cli(*argv).code, first)
+                self.stub.always["createTimeline"] = None
+                result = self.run_cli(*argv)
+                self.assertEqual(result.code, again, result.err)
+                self.assertIn("pending drop", result.err)
+                self.assertEqual(len(self.stub.sent("createTimeline")), 1)
+                key = self.pending()[0]["key"]
+                self.assertNotEqual(self.run_cli("pending", "retry", key).code, 0)
+                self.assertEqual(len(self.stub.sent("createTimeline")), 1)
+                self.assertEqual(self.run_cli("pending", "drop", key).code, 0)
+                self.assertEqual(self.run_cli(*argv).code, 0)
+                self.assertNotIn("idempotency-key", self.stub.sent("createTimeline")[-1].headers)
+                self.assertEqual(self.pending(), [])
+
+    def test_a_different_request_does_not_make_an_earlier_one_forgotten(self):
+        for operation, one, two in (
+                ("createPreference", CREATE, ["preference", "create", "--weight", "cost=1"]),
+                ("createTimeline", ["timeline", "create", "--name", "a"], ["timeline", "create", "--name", "b"])):
+            with self.subTest(operation):
+                self.stub.script[operation] = ["cut"]
+                self.run_cli(*one, retries=0)
+                self.assertEqual(self.run_cli(*two).code, 0)
+                self.assertEqual([e["operation"] for e in self.pending()].count(operation), 1)
+                self.stub.script[operation] = ["cut"]
+                self.run_cli(*two, retries=0)
+                self.assertEqual([e["operation"] for e in self.pending()].count(operation), 2)
+
+    def test_no_other_key_address_or_member_order_gets_round_it(self):
+        self.stub.always["createPreference"] = "cut"
+        body = example("preference-create")["request"]["body"]
+        self.run_cli("preference", "create", "--file", self.file("a.json", body), "--key", "mine", retries=0)
+        turned = self.file("b.json", dict(reversed(list(body.items()))))
+        result = self.run_cli("preference", "create", "--file", turned, "--key", "other")
+        self.assertEqual(result.code, 2, result.err)
+        self.assertIn("'pending drop mine'", result.err)
+        self.assertEqual(len(self.stub.sent("createPreference")), 1)
+        self.stub.always["createPreference"] = None
+        url = self.stub.url.replace("127.0.0.1", "localhost")
+        result = self.run_cli("--url", url, "preference", "create", "--file", turned)
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(len(self.keys_and_bodies("createPreference")), 1)
+        self.assertEqual(self.pending(), [])
+
+    def test_a_4xx_that_is_not_retryable_committed_nothing(self):
+        self.stub.always["submitSimulatedAction"] = "simulated-action-revoked"
+        self.assertEqual(self.run_cli(*SIMULATE).code, 3)
         self.assertEqual(self.pending(), [])
 
     def test_pending_retry_of_a_request_with_an_id_in_its_path(self):

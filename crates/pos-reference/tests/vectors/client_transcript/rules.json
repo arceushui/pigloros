@@ -27,5 +27,8 @@
    "status": 403,
    "code": "revoked"
   }
+ ],
+ "lost_answers": [
+  "createExport"
  ]
 }

@@ -333,7 +333,8 @@ pub(super) fn bind_mode(
 /// itself, governs Timeline and export creation and permits no export. `authorized-rooms` may
 /// create Timelines, read its Session, revoke a consent, create, derive and read Scenario Rooms,
 /// create and read Decision Previews and their evidence, create and read Preferences and
-/// `OptionSpec`s, read Projections, submit simulated actions and request and read exports; it records the fixture governance record, and its one consent governs Timeline
+/// `OptionSpec`s, read Projections, submit simulated actions, request and read exports and create
+/// and read Replays; it records the fixture governance record, and its one consent governs Timeline
 /// and export creation and permits export, so a room may name it as its `privacy_export_ref`. The `authorized-erasure`
 /// compositions (#1449) may request and read their own erasures and nothing else.
 fn document(composition: CompositionV2, actor: EntityId) -> FixtureDocument {
@@ -409,6 +410,8 @@ fn consented_document(
                 GatewayOperationV1::CREATE_OPTION_SPEC,
                 GatewayOperationV1::READ_OPTION_SPEC,
                 GatewayOperationV1::READ_PREVIEW_EVIDENCE,
+                GatewayOperationV1::CREATE_REPLAY,
+                GatewayOperationV1::READ_REPLAY,
             ],
             Some(consent(true)),
             entity(GOVERNANCE_RECORD_ID),
@@ -717,6 +720,27 @@ async fn stop_workers(workers: Option<Workers>) {
     }
 }
 
+/// `observation` with, when the expected body names the members it compares under
+/// `selected`, only those members of its JSON body, each under its JSON pointer. An expected
+/// body that names no member keeps the whole body, which therefore never equals it.
+fn compared(mut observation: Value, expect: &Value) -> Value {
+    let selected = expect
+        .pointer("/body/selected")
+        .and_then(Value::as_object)
+        .filter(|selected| !selected.is_empty());
+    if let (Some(selected), Some(body)) = (selected, observation.pointer("/body/json")) {
+        let members: Map<String, Value> = selected
+            .keys()
+            .filter_map(|member| {
+                body.pointer(member)
+                    .map(|value| (member.clone(), value.clone()))
+            })
+            .collect();
+        observation["body"] = json!({ "selected": members });
+    }
+    observation
+}
+
 /// Send every exchange of a sub-case in order and record its observations.
 async fn exchange_all(
     (gateway, workers): (Gateway, Option<Workers>),
@@ -761,11 +785,12 @@ async fn exchange_all(
             }
             let parsed = serde_json::from_slice::<Value>(&bytes).ok();
             slots.capture(exchange.capture(), parsed.as_ref());
-            observation_v1(
+            let observed = observation_v1(
                 status,
                 cache_control.as_deref(),
                 parsed.map(|value| substitute_captured_v1(value, &slots.captured())),
-            )
+            );
+            compared(observed, &exchange.expect)
         } else {
             json!({"refused": "capability-denied"})
         };
@@ -793,8 +818,9 @@ async fn exchange_all(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        answer, bind_mode, compose, entity, fixture_principal, keyed_gateway, provision_phase,
-        settled, stop_workers, store_host, AnswerV2, ScratchStore, Slots, WAIT_LIMIT,
+        answer, bind_mode, compared, compose, entity, fixture_principal, keyed_gateway,
+        provision_phase, settled, stop_workers, store_host, AnswerV2, ScratchStore, Slots,
+        WAIT_LIMIT,
     };
     use crate::subject::keyed_fixture::KeyedGatewayV1;
     use crate::subject::payload::{CaptureV2, CompositionV2, ExchangeV2};
@@ -995,6 +1021,31 @@ mod tests {
         });
         slots.capture(Some(CaptureV2::Preview), Some(&malformed));
         assert_eq!(slots.captured(), Vec::new());
+    }
+
+    #[test]
+    fn a_selected_body_compares_only_the_members_it_names() {
+        let observed = serde_json::json!({
+            "status": 200,
+            "body": {"json": {"state": "complete", "result": {"digest": "aa"}, "id": "x"}},
+        });
+        let expect = serde_json::json!({
+            "status": 200,
+            "body": {"selected": {"/state": "admitted", "/result/digest": "bb", "/absent": null}},
+        });
+        assert_eq!(
+            compared(observed.clone(), &expect),
+            serde_json::json!({
+                "status": 200,
+                "body": {"selected": {"/state": "complete", "/result/digest": "aa"}},
+            })
+        );
+        let none = serde_json::json!({"status": 200, "body": {"selected": {}}});
+        assert_eq!(compared(observed.clone(), &none), observed);
+        let whole = serde_json::json!({"status": 200, "body": {"json": {}}});
+        assert_eq!(compared(observed.clone(), &whole), observed);
+        let text = serde_json::json!({"status": 200, "body": "non-json"});
+        assert_eq!(compared(text.clone(), &expect), text);
     }
 
     #[test]

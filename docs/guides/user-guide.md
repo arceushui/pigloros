@@ -261,7 +261,7 @@ from bringing the data back is not yet safe; ask your operator.
 | Refused for now | It was not done. The same request may work later. |
 | Not sent | The Gateway was not reached. Nothing was sent. |
 | Outcome unknown | We don't know if it went through. |
-| Waiting for an earlier request | Retry or discard the unsettled request first. |
+| Waiting for an earlier request | Retry or discard the unsettled request first. This one was not sent. |
 | Authorized, Access frozen, Destruction dispatched, Awaiting acknowledgements | Steps of an erasure. From "Access frozen" the data can no longer be used but is not yet erased. |
 
 ## When something goes wrong
@@ -269,6 +269,11 @@ from bringing the data back is not yet safe; ask your operator.
 **Unsettled requests** appear on the side. **Retry** sends exactly the same request again, so
 nothing is done twice. **Discard** forgets it; if it had gone through and you make it again, you
 may get it twice. They are dropped after 24 hours.
+
+A request that was refused for now is kept there too, and holds back a different one of the same
+kind until you retry or discard it. A request refused because the Gateway does not support its
+version is never sent again from this browser, also when you press the button again, so it has no
+**Retry**.
 
 | You see | What to do |
 | --- | --- |

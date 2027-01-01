@@ -7,10 +7,10 @@ import re
 import sys
 
 from . import compare as comparing
-from . import export, golden, shapes, transport
+from . import export, golden, rules, shapes, transport
 from .api import Client, OPERATIONS, ProblemError, replay_id
 from .errors import (ClientError, UsageError, safe_text, EXIT_OK, EXIT_INTERNAL, EXIT_UNFINISHED)
-from .pending import Pending
+from .pending import Pending, gateway
 from .report import Output, exit_for, ADVERSARIAL_LABEL
 
 DEFAULT_URL = "http://127.0.0.1:8080"
@@ -49,6 +49,22 @@ def positive(text):
     if value < 1:
         raise ValueError
     return value
+
+
+def within(low, high):
+    def number(text):
+        if not re.fullmatch(r"[0-9]{1,16}", text) or not low <= int(text) <= high:
+            raise argparse.ArgumentTypeError("the contract takes a whole number from %d to %d" % (low, high))
+        return int(text)
+    return number
+
+
+def cursor(schema):
+    def text_of(text):
+        if not shapes.matches(shapes.SCHEMAS[schema], text):
+            raise argparse.ArgumentTypeError("not a cursor: pass the one from an earlier answer, unchanged")
+        return text
+    return text_of
 
 
 def digest(text):
@@ -146,6 +162,7 @@ def check_request(schema, body):
         raise ClientError(safe_text(e), 7) from None
     except shapes.ShapeError as e:
         raise UsageError(safe_text(e)) from None
+    rules.check(schema, body)
     unknown = shapes.unknown_members(schema, body)
     if unknown:
         print("warning: this client does not know these request members; sent as written: %s"
@@ -192,8 +209,7 @@ def cmd_predict(c, a):
 
 
 def cmd_timeline_create(c, a):
-    body = {"name": a.name} if a.name is not None else {}
-    return post(c, a, "createTimeline", body)
+    return post(c, a, "createTimeline", check_request("CreateTimelineRequest", {"name": a.name}))
 
 
 def cmd_action(c, a):
@@ -204,6 +220,9 @@ def cmd_action(c, a):
 
 
 def cmd_signal(c, a):
+    if a.entity and c.client.actor and a.entity != c.client.actor:
+        raise UsageError("not sent: a Society Signal's entity_id must be the acting entity; leave --entity out "
+                         "or make it the same as --actor")
     body = {"entity_id": a.entity or need_actor(c), "dimension": a.dimension, "value": a.value}
     return post(c, a, "appendSignal", check_request("SignalRequest", body),
                 {"timeline_id": a.timeline}, simulated=True)
@@ -505,8 +524,11 @@ def cmd_pending_list(c, a):
     good, bad = c.client.pending.scan()
 
     def row(e):
+        op = OPERATIONS.get(e["op"])
         return {"key": e["key"], "operation": e["op"], "path": e["path"], "actor": e["actor"],
-                "gateway": e["base"], "first_sent": e["created"]}
+                "gateway": e["base"], "first_sent": e["created"],
+                "idempotency_key": bool(op and op.keyed),
+                "outcome": "refused for now" if e.get("answered") else "unknown"}
 
     rows = [row(e) for e in good]
     rows += [dict(row(e) if e else {}, file=name, damaged=wrong) for name, e, wrong in bad]
@@ -516,7 +538,7 @@ def cmd_pending_list(c, a):
 
 def find_pending(c, key):
     for entry in c.client.pending.entries():
-        if entry["key"] == key and entry["base"] == c.client.target.url and (
+        if entry["key"] == key and gateway(entry["base"]) == gateway(c.client.target.url) and (
                 not c.client.actor or entry["actor"] == c.client.actor):
             return entry
     raise UsageError("no unsettled request with that key for this Gateway and actor")
@@ -615,15 +637,15 @@ def build_parser():
     add = command(s, "create", cmd_preview_create, "ask for a preview", keyed=True)
     for flag in ("--room", "--preference", "--option-spec"):
         add(flag, type=revision_ref, required=True, metavar="ID:REV:DIGEST")
-    add("--profile", required=True, help="for example deterministic-local-v1")
+    add("--profile", required=True, help="for example deterministic-local-v1 (not replay-v1)")
     add = command(s, "get", cmd_preview_get, "read a preview")
     add("id", type=ulid)
     waiting(add)
     add = command(s, "evidence", cmd_evidence, "why a preview, and with --ensemble its Forks")
     add("id", type=ulid)
     add("--ensemble", type=ulid)
-    add("--cursor")
-    add("--knowledge-cursor")
+    add("--cursor", type=cursor("PageCursor"))
+    add("--knowledge-cursor", type=cursor("PageCursor"))
     add("--all", action="store_true", help="follow both lists to the end")
 
     s = group("action", "simulated actions")
@@ -640,18 +662,18 @@ def build_parser():
     add("--file", required=True)
 
     s = group("timeline", "Timelines, Events and Projections")
-    command(s, "create", cmd_timeline_create, "create a Timeline")("--name")
+    command(s, "create", cmd_timeline_create, "create a Timeline")("--name", required=True, help="the contract requires it")
     add = command(s, "events", cmd_events, "list Events")
     add("timeline", type=ulid)
     add("--from-seq", type=seq)
-    add("--limit", type=positive)
-    add("--cursor")
+    add("--limit", type=within(1, 100), help="1 to 100 a page")
+    add("--cursor", type=cursor("EventCursor"))
     add("--all", action="store_true", help="follow every page")
     add = command(s, "projection", cmd_projection, "World Projection at a cut")
     add("timeline", type=ulid)
     add("--at-seq", type=seq)
-    add("--limit", type=positive)
-    add("--cursor")
+    add("--limit", type=within(1, 100), help="1 to 100 a page")
+    add("--cursor", type=cursor("PageCursor"))
     add("--all", action="store_true")
     add = command(s, "signal", cmd_signal, "append a Society Signal")
     add("timeline", type=ulid)
@@ -673,8 +695,8 @@ def build_parser():
     add("--timeline", type=ulid)
     add("--seq", type=positive)
     add("--horizon", type=positive)
-    add("--profile")
-    add("--label")
+    add("--profile", help="a deterministic profile")
+    add("--label", help="at most 128 bytes")
     add("--target", type=ulid)
     add("--set", action="append", type=intervention, metavar="FIELD=VALUE_MICRO@TICK")
     add = command(s, "get", cmd_fork_get, "read a Fork")
@@ -704,8 +726,9 @@ def build_parser():
     accepted = shapes.SCHEMAS["CreateReplayRequest"]["properties"]["minimum_replay_claim"]["enum"]
     add("--minimum-claim", default="exact", choices=accepted, help="the weakest claim you accept (default exact)")
     add("--class", dest="reproducibility_class", default="recorded-replay",
-        choices=["recorded-replay", "profile-recomputation", "cross-profile-conformance"])
-    add("--profile", default="replay-v1")
+        choices=["recorded-replay", "profile-recomputation", "cross-profile-conformance"],
+        help="only recorded-replay is served")
+    add("--profile", default="replay-v1", help="only replay-v1 is served")
     add = command(s, "get", cmd_replay_get, "read a Replay")
     add("id", type=ulid)
     waiting(add)
@@ -719,11 +742,11 @@ def build_parser():
     add("--continue-from", type=ulid, metavar="EXPORT", help="make the next volume after this one")
     add = command(s, "get", cmd_export_get, "status and member list")
     add("id", type=ulid)
-    add("--cursor")
+    add("--cursor", type=cursor("PageCursor"))
     add("--all", action="store_true")
     add = command(s, "member", cmd_export_member, "one member's bytes, as base64 in the JSON")
     add("id", type=ulid)
-    add("index", type=seq)
+    add("index", type=within(0, 1023))
 
     add = command(s, "save", cmd_export_save, "write every member to files")
     add("id", type=ulid)
@@ -737,7 +760,8 @@ def build_parser():
     s = group("erasure", "erasure of your data")
     add = command(s, "request", cmd_erase, ERASURE_WARNING, keyed=True)
     add("--scope", required=True, choices=["private-subject-data", "consented-shared-data", "public-record",
-                                           "aggregate", "structural-audit-metadata"])
+                                           "aggregate", "structural-audit-metadata"],
+        help="only private-subject-data and consented-shared-data can be erased")
     add("--impact-acknowledged", action="store_true")
     command(s, "status", cmd_erasure_status, "how far an erasure is")("id", type=ulid)
 

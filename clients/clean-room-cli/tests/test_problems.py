@@ -1,6 +1,8 @@
 """Every problem type: its plain words, its exit code, and the examples."""
 import glob
 import json
+import os
+import shutil
 
 from pigloros_client import problems
 
@@ -17,10 +19,15 @@ def problem(code, status, retryable, **extra):
 
 
 class Problems(StubCase):
+    def forget(self):
+        """A fresh state folder: after unsupported-version the same request is not sent again."""
+        shutil.rmtree(os.path.join(self.tmp, "state"), ignore_errors=True)
+
     def test_every_registered_problem_and_status(self):
         for entry in REGISTRY:
             for status in entry["statuses"]:
                 with self.subTest(code=entry["code"], status=status):
+                    self.forget()
                     self.stub.always["getFork"] = problem(entry["code"], status, False)
                     result = self.run_cli("fork", "get", FORK)
                     self.assertEqual(result.code, 7 if entry["code"] == "unsupported-version" else 3, result.err)
@@ -60,6 +67,7 @@ class Problems(StubCase):
             if data["response"]["status"] < 400:
                 continue
             with self.subTest(path=data["name"]):
+                self.forget()
                 self.stub.always["getFork"] = data["name"]
                 result = self.run_cli("fork", "get", FORK, retries=0)
                 body = data["response"]["body"]

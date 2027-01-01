@@ -29,6 +29,11 @@
   ],
   "createExport": [
    "/include"
+  ],
+  "createReplay": [
+   "/reproducibility_class",
+   "/profile_id",
+   "/minimum_replay_claim"
   ]
  },
  "drop": [],
@@ -38,5 +43,6 @@
   "privacy_export_ref",
   "target_entity_id"
  ],
- "refused_reads": []
+ "refused_reads": [],
+ "lost_answers": []
 }

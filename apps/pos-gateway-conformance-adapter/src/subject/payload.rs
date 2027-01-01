@@ -53,8 +53,13 @@ const PREFERENCE_SEGMENT: &str = "{preference}";
 const OPTION_SPEC_SEGMENT: &str = "{option_spec}";
 /// The literal a path names the captured subject export by.
 pub(super) const EXPORT_SLOT: &str = "{export}";
+/// The literal a request names the manifest digest of the captured export by.
+const MANIFEST_DIGEST_SLOT: &str = "{manifest_digest}";
 /// The route-table segment a path names an export member by: any non-empty segment.
 const MEMBER_SEGMENT: &str = "{member}";
+/// The route-table segment a path names a Replay by: any non-empty segment. A `replay`
+/// capture fills the same literal.
+const REPLAY_SEGMENT: &str = "{replay}";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,6 +189,10 @@ pub(super) enum CaptureV2 {
     Erasure,
     /// The `request_id` of the response fills [`EXPORT_SLOT`].
     Export,
+    /// The manifest digest of the response's export fills [`MANIFEST_DIGEST_SLOT`].
+    ExportManifest,
+    /// The `request_id` of the response fills [`REPLAY_SEGMENT`].
+    Replay,
     /// The `id` and `digest` of the response fill the Preference slots.
     Preference,
     /// The `id` and `digest` of the response fill the `OptionSpec` slots.
@@ -208,7 +217,7 @@ pub(super) enum CaptureV2 {
 pub(super) type FillV2 = (&'static str, &'static str);
 
 /// Every slot literal a capture can fill.
-pub(super) const SLOTS: [&str; 18] = [
+pub(super) const SLOTS: [&str; 20] = [
     TIMELINE_SLOT,
     CONSENT_SLOT,
     ROOM_SLOT,
@@ -227,6 +236,8 @@ pub(super) const SLOTS: [&str; 18] = [
     FORK_TIMELINE_SLOT,
     ORDINARY_TIMELINE_SLOT,
     ADVERSARIAL_TIMELINE_SLOT,
+    MANIFEST_DIGEST_SLOT,
+    REPLAY_SEGMENT,
 ];
 
 impl CaptureV2 {
@@ -238,7 +249,7 @@ impl CaptureV2 {
             Self::Room => &[(ROOM_SLOT, "/id")],
             Self::RoomRef => &[(ROOM_SLOT, "/id"), (ROOM_DIGEST_SLOT, "/provenance/digest")],
             Self::Erasure => &[(ERASURE_SLOT, "/request_id")],
-            Self::Export => &[(EXPORT_SLOT, "/request_id")],
+            Self::Export | Self::ExportManifest | Self::Replay => self.export_fills(),
             Self::Preference => &[
                 (PREFERENCE_SEGMENT, "/id"),
                 (PREFERENCE_DIGEST_SLOT, "/digest"),
@@ -259,6 +270,15 @@ impl CaptureV2 {
                 (ORDINARY_TIMELINE_SLOT, "/forks/0/timeline_id"),
                 (ADVERSARIAL_TIMELINE_SLOT, "/forks/1/timeline_id"),
             ],
+        }
+    }
+
+    /// The slots that an export capture or a Replay capture fills.
+    const fn export_fills(self) -> &'static [FillV2] {
+        match self {
+            Self::ExportManifest => &[(MANIFEST_DIGEST_SLOT, "/repro_manifest/digest")],
+            Self::Replay => &[(REPLAY_SEGMENT, "/request_id")],
+            _ => &[(EXPORT_SLOT, "/request_id")],
         }
     }
 }
@@ -342,7 +362,7 @@ pub(super) struct RouteV2 {
 }
 
 /// The route table of the requirements text, section 2, in its order.
-const ROUTES: [RouteV2; 32] = [
+const ROUTES: [RouteV2; 34] = [
     RouteV2 {
         path: "/health",
         capability: "gateway.health.read",
@@ -499,6 +519,16 @@ const ROUTES: [RouteV2; 32] = [
         events: 0,
     },
     RouteV2 {
+        path: "/v1/replays",
+        capability: "replay.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/replays/{replay}",
+        capability: "replay.read",
+        events: 0,
+    },
+    RouteV2 {
         path: "/v2/session",
         capability: "session.read",
         events: 0,
@@ -534,8 +564,8 @@ fn terminated_segments(path: &str) -> impl Iterator<Item = Option<&str>> {
 
 /// Whether a path segment names the route-table segment it pairs with.
 ///
-/// A Timeline, room, erasure, preview, Fork, Ensemble, Preference or `OptionSpec` segment takes
-/// any non-empty segment and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
+/// A Timeline, room, erasure, preview, Fork, Ensemble, Preference, `OptionSpec` or Replay segment
+/// takes any non-empty segment and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
 /// path only pairs with the end of the other.
 fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
     match pair {
@@ -543,7 +573,7 @@ fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
             Some(
                 TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | EXPORT_SLOT | PREVIEW_SEGMENT
                 | MEMBER_SEGMENT | FORK_SEGMENT | ENSEMBLE_SEGMENT | PREFERENCE_SEGMENT
-                | OPTION_SPEC_SEGMENT,
+                | OPTION_SPEC_SEGMENT | REPLAY_SEGMENT,
             ),
             Some(segment),
         ) => !segment.is_empty(),
@@ -669,6 +699,7 @@ mod tests {
                         .replace(":preference", PREFERENCE_SEGMENT)
                         .replace(":option-spec", OPTION_SPEC_SEGMENT)
                         .replace(":export", EXPORT_SLOT)
+                        .replace(":replay", REPLAY_SEGMENT)
                         .replace(":member", MEMBER_SEGMENT)
                         .replace(":revision", REVISION_SEGMENT),
                     capability.to_owned(),
@@ -719,7 +750,7 @@ mod tests {
             ROUTES.map(RouteV2::events),
             [
                 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0,
             ]
         );
     }

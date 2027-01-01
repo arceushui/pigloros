@@ -12,6 +12,11 @@
   ],
   "createExport": [
    "/include"
+  ],
+  "createReplay": [
+   "/reproducibility_class",
+   "/profile_id",
+   "/minimum_replay_claim"
   ]
  },
  "drop": [],
@@ -22,5 +27,6 @@
    "status": 410,
    "code": "deleted"
   }
- ]
+ ],
+ "lost_answers": []
 }

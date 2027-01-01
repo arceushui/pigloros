@@ -1,0 +1,52 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "urn:pigloros:client-family:independent-evaluation:1",
+ "$defs": {
+  "payload": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-payload.v1"
+    },
+    "family": {
+     "const": "independent-evaluation"
+    },
+    "contract_digest": {
+     "description": "32 bytes"
+    },
+    "cases": {
+     "type": "array",
+     "maxItems": 0
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "contract_digest",
+    "cases"
+   ],
+   "additionalProperties": false
+  },
+  "record": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-outcome.v1"
+    },
+    "family": {
+     "const": "independent-evaluation"
+    },
+    "cases": {
+     "type": "array",
+     "maxItems": 0
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "cases"
+   ],
+   "additionalProperties": false
+  }
+ }
+}

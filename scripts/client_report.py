@@ -21,11 +21,11 @@ import client_identity  # noqa: E402
 import generate_pmf1_golden_vectors as golden  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = "fixtures/client-conformance"
+CASES = client_identity.CASES
 NOT_A_CNR1 = (
-    "A CNR1 comes from the evaluator, over a signed fixture bundle and a CPF1 profile. The "
-    "profile catalog holds no profile for the client cases, and each of its providers "
-    "declares exactly seven fixtures, one for each family."
+    "This file gives the result of each case. The CNR1 of the client and mode groups the cases "
+    "into the seven fixture families; it is made only while a recorded review covers the "
+    "client, case and recording files, and then stands beside this file."
 )
 AIR_GAPPED = "An Air-Gapped result is engineering evidence only."
 # What the exit codes of the offline checker say.
@@ -78,10 +78,11 @@ def report(
     limitations = json.loads((root / CASES / "cases.json").read_bytes())["limitations"]
     if mode == "air-gapped":
         limitations = [*limitations, AIR_GAPPED]
+    implementation = client_identity.identity(client, pos, root)
     return {
-        **client_identity.declaration(client),
+        **client_identity.declaration(client, implementation["source_digest"], root),
         "format": "pigloros.client-report.v1",
-        "implementation": client_identity.identity(client, pos, root),
+        "implementation": implementation,
         "mode": mode,
         "not_a_cnr1": NOT_A_CNR1,
         "cases": results(client, mode, transcripts, judge, root),

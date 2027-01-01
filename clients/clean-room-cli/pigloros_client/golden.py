@@ -88,8 +88,8 @@ class Run:
     def post(self, step, name, body, params=None, simulated=False, notes=()):
         self.at(step, name, simulated)
         data = exporting.patient(self.client, lambda: self.client.call(
-            name, params, body=body, key=self.key(step))).data if name == "createExport" else \
-            self.client.call(name, params, body=body, key=self.key(step)).data
+            name, params, body=body, default_key=self.key(step))).data if name == "createExport" else \
+            self.client.call(name, params, body=body, default_key=self.key(step)).data
         self.done(step, name, data, simulated=simulated, notes=notes,
                   made=data.get("request_id") or data.get("id") or data.get("event_id"))
         return data
@@ -197,7 +197,7 @@ class Run:
         """A deliberately unknown catalogue: the approver must refuse it."""
         self.at("refused-action", "submitSimulatedAction", True)
         try:
-            self.client.call("submitSimulatedAction", params, body=body, key=self.key("refused-action"))
+            self.client.call("submitSimulatedAction", params, body=body, default_key=self.key("refused-action"))
         except ProblemError as e:
             if e.code != "approval-rejected":
                 raise

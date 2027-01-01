@@ -25,9 +25,10 @@
 //!
 //! One JSON object with `format` `pigloros.client-fixture-rules.v1`, `peer`,
 //! `request_fields` (operation id to the JSON pointers of the request body that the outcome
-//! keeps), `drop` and `label` (member names that the outcome leaves out or renames) and
+//! keeps), `drop` and `label` (member names that the outcome leaves out or renames),
 //! `refused_reads` (`operation`, `status` and optional `code` of each refused read the case
-//! expects).
+//! expects) and `lost_answers` (the operation ids of the exchanges whose answers the
+//! recorder must have dropped; a transcript whose dropped exchanges differ fails).
 //!
 //! # How exchanges are read
 //!
@@ -181,6 +182,27 @@ pub enum TranscriptRuleV1 {
     InvalidAnswer,
     /// Two reads of one Event differ.
     ConflictingEvent,
+    /// The dropped exchanges differ from those the case drops.
+    LostAnswerMismatch,
+}
+
+impl TranscriptRuleV1 {
+    /// The stable error code of a transcript that broke the rule.
+    const fn code(self) -> &'static str {
+        match self {
+            Self::PeerMismatch => "peer-mismatch",
+            Self::OperationNotServed => "operation-not-served",
+            Self::InvalidRequest => "invalid-request",
+            Self::KeyReused => "idempotency-key-reused",
+            Self::UnsettledResent => "unsettled-request-resent",
+            Self::UnsupportedVersionResent => "unsupported-version-resent",
+            Self::UnknownCursor => "unknown-cursor",
+            Self::FailedRead => "failed-read",
+            Self::InvalidAnswer => "invalid-answer",
+            Self::ConflictingEvent => "conflicting-event",
+            Self::LostAnswerMismatch => "lost-answer-mismatch",
+        }
+    }
 }
 
 /// Why a transcript has no canonical outcome.
@@ -205,18 +227,7 @@ impl TranscriptRejectionV1 {
             Self::Unavailable(TranscriptUnavailableV1::Unreadable) => "transcript-unreadable",
             Self::Unavailable(TranscriptUnavailableV1::Truncated) => "transcript-truncated",
             Self::Unavailable(TranscriptUnavailableV1::OverLimit) => "transcript-over-limit",
-            Self::Fail { rule, .. } => match rule {
-                TranscriptRuleV1::PeerMismatch => "peer-mismatch",
-                TranscriptRuleV1::OperationNotServed => "operation-not-served",
-                TranscriptRuleV1::InvalidRequest => "invalid-request",
-                TranscriptRuleV1::KeyReused => "idempotency-key-reused",
-                TranscriptRuleV1::UnsettledResent => "unsettled-request-resent",
-                TranscriptRuleV1::UnsupportedVersionResent => "unsupported-version-resent",
-                TranscriptRuleV1::UnknownCursor => "unknown-cursor",
-                TranscriptRuleV1::FailedRead => "failed-read",
-                TranscriptRuleV1::InvalidAnswer => "invalid-answer",
-                TranscriptRuleV1::ConflictingEvent => "conflicting-event",
-            },
+            Self::Fail { rule, .. } => rule.code(),
         }
     }
 }
@@ -251,6 +262,7 @@ pub struct ClientFixtureRulesV1 {
     drop: BTreeSet<String>,
     label: BTreeSet<String>,
     refused_reads: Vec<RefusedRead>,
+    lost_answers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1316,6 +1328,7 @@ struct Recorded {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     answer: Option<RecordedAnswer>,
+    dropped: bool,
 }
 
 struct RecordedAnswer {
@@ -1384,6 +1397,7 @@ fn decode_exchange(exchange: Exchange) -> Result<Recorded, TranscriptRejectionV1
         headers: exchange.headers,
         body: body_bytes(&exchange.body)?,
         answer,
+        dropped: exchange.dropped,
     })
 }
 
@@ -1971,12 +1985,14 @@ pub fn check_client_transcript_v1(
         });
     }
     let mut run = Run::default();
+    let mut lost = Vec::new();
     for request in &exchanges {
         contract
             .judge(request)
             .and_then(|judged| {
                 let answer = request.answer.as_ref();
                 contract.check_answer(peer, judged.operation, answer)?;
+                lost.extend(request.dropped.then(|| judged.operation.id.clone()));
                 run.apply(rules, request, &judged)
             })
             .map_err(|rule| TranscriptRejectionV1::Fail {
@@ -1984,6 +2000,21 @@ pub fn check_client_transcript_v1(
                 exchange: request.n,
             })?;
     }
-    run.finish(rules)?;
+    run.finish(rules)
+        .and_then(|()| check_lost_answers(rules, &lost))?;
     Ok(run.outcome(rules))
+}
+
+/// The dropped exchanges must be those the case drops.
+fn check_lost_answers(
+    rules: &ClientFixtureRulesV1,
+    lost: &[String],
+) -> Result<(), TranscriptRejectionV1> {
+    if lost == rules.lost_answers {
+        return Ok(());
+    }
+    Err(TranscriptRejectionV1::Fail {
+        rule: TranscriptRuleV1::LostAnswerMismatch,
+        exchange: 0,
+    })
 }

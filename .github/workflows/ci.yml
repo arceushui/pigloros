@@ -1492,7 +1492,7 @@ jobs:
       - name: Install b3sum for the client reports
         run: bash scripts/prepare-ubuntu-package-mirror.sh b3sum
       # From the transcripts that the client tests of this run kept, one report for each
-      # client and mode, with the results and limitations. No report is issued.
+      # client and mode, with the results and limitations. None of them is issued.
       - name: Assemble the client conformance reports
         run: |
           set -euo pipefail
@@ -1508,6 +1508,15 @@ jobs:
                 >"${RUNNER_TEMP}/client-reports/${client}.${mode}.json"
             done
           done
+      # Needs the expected main-path record of both modes from this run. A CNR1 is made only
+      # for a client whose files a recorded review covers, beside the report files.
+      - name: Make the client CNR1 reports
+        run: >-
+          python3 scripts/client_cnr1.py
+          --program target/llvm-cov-target/debug/pos-reference-client-cnr1
+          --transcripts target/llvm-cov-target/tmp/client-transcripts
+          --pos target/llvm-cov-target/debug/pos
+          --output "${RUNNER_TEMP}/client-reports"
       - name: Upload the client conformance reports
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

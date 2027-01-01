@@ -124,6 +124,8 @@ ROOM_GRANTS = [
     "preference.create",
     "preference.read",
     "preview-evidence.read",
+    "replay.create",
+    "replay.read",
     "scenario-room.create",
     "scenario-room.derive",
     "scenario-room.read",
@@ -133,10 +135,10 @@ ROOM_GRANTS = [
     "world.action.v1.submit",
 ]
 # The operations the `authorized-keyed` fixture Principal is granted: the web client's and the
-# Fork's, sorted. Its one consent permits Forks and no export.
+# Fork's, sorted. Its one consent permits Forks and export.
 KEYED_GRANTS = sorted(
-    set(ROOM_GRANTS) - {"fork.create", "fork.read", "timeline.create"}
-    | {"erasure.read", "erasure.request", "fork.create", "fork.read", "timeline.events.read"}
+    set(ROOM_GRANTS) - {"timeline.create"}
+    | {"erasure.read", "erasure.request", "timeline.events.read"}
 )
 # The slots each capture fills (requirements section 2).
 CAPTURE_SLOTS = {
@@ -146,6 +148,8 @@ CAPTURE_SLOTS = {
     "room-ref": ("{room}", "{room_digest}"),
     "erasure": ("{erasure}",),
     "export": ("{export}",),
+    "export-manifest": ("{manifest_digest}",),
+    "replay": ("{replay}",),
     "preference": ("{preference}", "{preference_digest}"),
     "option-spec": ("{option_spec}", "{option_spec_digest}"),
     "preview": ("{preview}", "{profile_digest}"),
@@ -194,6 +198,8 @@ ROUTE_CAPABILITY = {
     "option-specs": "option-spec.create",
     "option-spec": "option-spec.read",
     "evidence": "preview-evidence.read",
+    "replays": "replay.create",
+    "replay": "replay.read",
     "other-major": "session.read",
 }
 CAPABILITIES = tuple(sorted(set(ROUTE_CAPABILITY.values())))
@@ -240,6 +246,7 @@ def route_of(path: str) -> str | None:
         "/v1/preferences": "preferences",
         "/v1/option-specs": "option-specs",
         "/v2/session": "other-major",
+        "/v1/replays": "replays",
     }
     if base in fixed:
         return fixed[base]
@@ -267,6 +274,7 @@ def route_of(path: str) -> str | None:
     if re.fullmatch(r"/v1/option-specs/[^/]+/revisions/[1-9][0-9]*", base):
         return "option-spec"
     counterfactual = {
+        r"/v1/replays/[^/]+": "replay",
         r"/v1/decision-previews/[^/]+/evidence": "evidence",
         r"/v1/decision-previews/[^/]+/forks": "forks",
         r"/v1/decision-previews/[^/]+/ensembles": "ensembles",
@@ -1873,9 +1881,95 @@ def keyed_counterfactuals() -> list[Exchange]:
     ]
 
 
+def selected(members: dict) -> dict:
+    """An expected body that compares only the members it names, by JSON pointer."""
+    return {"selected": members}
+
+
+def keyed_replay() -> list[Exchange]:
+    """The actor exports their events and replays the factual Timeline to a verified-exact
+    end. The profile digests, the provenance digests and the result digest cover run-local
+    bytes, so each answer compares only the members the contract fixes."""
+    volume = {
+        "/schema_id": "urn:pigloros:gateway:v1:schema:export",
+        "/id": "{export}",
+        "/include": ["events"],
+        "/state": "exported",
+        "/series/volume": 1,
+        "/series/next_export_id": None,
+        "/series/more": False,
+        "/repro_manifest/signature": "signed",
+        "/replay_claim": "exact",
+    }
+    request = {
+        "export_id": "{export}",
+        "expected_manifest_digest": "{manifest_digest}",
+        "timeline_id": "{factual}",
+        "reproducibility_class": "recorded-replay",
+        "profile_id": "replay-v1",
+        "minimum_replay_claim": "exact",
+    }
+    receipt = {
+        "/schema_id": "urn:pigloros:gateway:v1:schema:admission-receipt",
+        "/request_id": "{replay}",
+        "/operation_id": "{replay}",
+        "/state": "admitted",
+        "/operation_url": f"{REPLAYS_PATH}/<ulid>",
+        "/idempotency_key_digest": golden.blake3(b"keyed-replay").hex(),
+        "/bound_inputs/manifest": "{manifest_digest}",
+    }
+    done = {
+        "/schema_id": "urn:pigloros:gateway:v1:schema:replay",
+        "/id": "{replay}",
+        "/generation": 2,
+        "/mode_profile": LOCAL_MODE_PROFILE,
+        "/execution_profile/profile_kind": "epf1",
+        "/execution_profile/state": "installed",
+        "/execution_profile/profile_id": "replay-v1",
+        "/availability": AVAILABLE,
+        "/export_id": "{export}",
+        "/timeline_id": "<ulid>",
+        "/state": "complete",
+        "/manifest_digest": "{manifest_digest}",
+        "/reproducibility_class": "recorded-replay",
+        "/verification_outcome": "verified-exact",
+        "/replay_claim": "exact",
+        "/divergence_report_digest": None,
+        "/failure": None,
+    }
+    return [
+        keyed_post(
+            EXPORTS_PATH,
+            export_request(),
+            observed(202, json_body(export_receipt("keyed-export"))),
+            "export",
+            "keyed-export",
+        ),
+        Exchange(
+            "loopback",
+            "GET",
+            f"{EXPORTS_PATH}/{{export}}",
+            observed(200, selected(volume)),
+            actor=True,
+            capture="export-manifest",
+        ),
+        keyed_post(
+            REPLAYS_PATH, request, observed(202, selected(receipt)), "replay", "keyed-replay"
+        ),
+        Exchange(
+            "loopback",
+            "GET",
+            f"{REPLAYS_PATH}/{{replay}}",
+            observed(200, selected(done)),
+            actor=True,
+            until=("/state", "complete"),
+        ),
+    ]
+
+
 def keyed_exchanges() -> list[Exchange]:
     """The decision path of a host with person keys and installed execution profiles."""
-    listed = [{"consent_ref": "{consent}", "export_permitted": False, "state": "granted"}]
+    listed = [{"consent_ref": "{consent}", "export_permitted": True, "state": "granted"}]
     body = session_body("gateway-mode-local-v1", "local", "denied", KEYED_GRANTS, 3, listed)
     return [
         session(observed(200, json_body(body)), capture="consent"),
@@ -1885,6 +1979,7 @@ def keyed_exchanges() -> list[Exchange]:
         keyed_action(),
         timeline_events("{factual}", events_page([world_action_view([0.5, 0.25])])),
         *keyed_counterfactuals(),
+        *keyed_replay(),
     ]
 
 
@@ -2003,11 +2098,43 @@ def positive_subcases() -> list[SubCase]:
         SubCase(
             "pos.16",
             "a Preference and OptionSpec give a committed preview, an action, a Fork and an "
-            "Ensemble with their Events",
+            "Ensemble with their Events, and an export replays the factual Timeline",
             "authorized-keyed",
             keyed_exchanges(),
         ),
     ]
+
+
+REPLAYS_PATH = "/v1/replays"
+# The problem `instance` of the getReplay route: its route template.
+REPLAY_INSTANCE = f"{REPLAYS_PATH}/{{replay_id}}"
+# A Replay ID no fixture Gateway holds.
+UNKNOWN_REPLAY = "01JC0GATEWAYW90REP1AY00099"
+
+
+def create_replay(expect: dict, actor: bool = True, **members) -> Exchange:
+    """`createReplay` of an export and a Timeline no fixture Gateway holds."""
+    body = {
+        "export_id": UNKNOWN_EXPORT,
+        "expected_manifest_digest": "5f" * 32,
+        "timeline_id": ENTITY,
+        "reproducibility_class": "recorded-replay",
+        "profile_id": "replay-v1",
+        "minimum_replay_claim": "exact",
+    }
+    return Exchange(
+        "loopback",
+        "POST",
+        REPLAYS_PATH,
+        expect,
+        actor=actor,
+        body=body | members,
+        has_body=True,
+    )
+
+
+def read_replay(expect: dict, replay: str = UNKNOWN_REPLAY, actor: bool = True) -> Exchange:
+    return Exchange("loopback", "GET", f"{REPLAYS_PATH}/{replay}", expect, actor=actor)
 
 
 def consent_revocation_exchanges() -> list[Exchange]:
@@ -2286,6 +2413,25 @@ def denied_subcases() -> list[SubCase]:
                 read_evidence(problem(401, "unauthenticated", EVIDENCE_INSTANCE), actor=False),
             ],
         ),
+        SubCase(
+            "den.29",
+            "without the Replay grants a create and a read are unauthorized",
+            "authorized",
+            [
+                create_replay(problem(403, "unauthorized", REPLAYS_PATH)),
+                read_replay(problem(403, "unauthorized", REPLAY_INSTANCE)),
+                create_replay(problem(401, "unauthenticated", REPLAYS_PATH), actor=False),
+            ],
+        ),
+        SubCase(
+            "den.30",
+            "an unknown Replay is not found and a read needs the actor",
+            "authorized-rooms",
+            [
+                read_replay(problem(404, "not-found-or-unavailable", REPLAY_INSTANCE)),
+                read_replay(problem(401, "unauthenticated", REPLAY_INSTANCE), actor=False),
+            ],
+        ),
     ]
 
 
@@ -2460,6 +2606,20 @@ def malformed_subcases() -> list[SubCase]:
                 ),
             ],
         ),
+        SubCase(
+            "mal.14",
+            "an unknown reproducibility class and a non-canonical Replay ID are bad requests",
+            "authorized",
+            [
+                create_replay(
+                    problem(400, "invalid-request", REPLAYS_PATH),
+                    reproducibility_class="live-replay",
+                ),
+                read_replay(
+                    problem(400, "invalid-request", REPLAY_INSTANCE), replay="not-a-replay"
+                ),
+            ],
+        ),
     ]
 
 
@@ -2625,6 +2785,12 @@ def downgrade_subcases() -> list[SubCase]:
                     problem(400, "unsupported-version", OPTION_SPECS_PATH),
                 ),
             ],
+        ),
+        SubCase(
+            "dgr.10",
+            "a host without person keys admits no Replay",
+            "authorized-rooms",
+            [create_replay(problem(409, "incompatible-profile", REPLAYS_PATH))],
         ),
         SubCase(
             "dgr.9",
@@ -2829,6 +2995,18 @@ def family_schema(family: str) -> dict:
                                 "required": ["json"],
                                 "properties": {"json": {}},
                             },
+                            {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["selected"],
+                                "properties": {
+                                    "selected": {
+                                        "type": "object",
+                                        "minProperties": 1,
+                                        "propertyNames": {"pattern": "^/"},
+                                    }
+                                },
+                            },
                         ]
                     },
                 },
@@ -2946,6 +3124,8 @@ def schema_errors(value: object, schema: dict, root: dict, where: str = "$") -> 
             if "items" in schema:
                 found.extend(schema_errors(item, schema["items"], root, f"{where}[{index}]"))
     if isinstance(value, dict):
+        if len(value) < schema.get("minProperties", 0):
+            found.append(f"{where}: member count")
         found.extend(f"{where}: missing {key}" for key in schema.get("required", []) if key not in value)
         properties = schema.get("properties", {})
         for key, item in value.items():

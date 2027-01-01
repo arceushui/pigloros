@@ -4,6 +4,11 @@
     client_identity.py command-line
     client_identity.py web --pos target/release/pos
 
+A declaration says that a client was reviewed only when `reviews.json` of the client cases records
+a review of the client's source digest over the case files and the recording files that are there
+now: what shapes the expected records and the transcripts, such as the test program that keeps
+them. Any change to one of them makes it unreviewed again.
+
 The digests are computed when asked, so they name the files that are there now. Each is BLAKE3
 over a domain tag, a zero byte and then either the framed files (the source and binary
 digests) or compact JSON with sorted keys (the build digest). A framed file is its path
@@ -28,6 +33,26 @@ ROOT = HERE.parent
 CONTRACT = "contracts/gateway/v1/openapi.json"
 COMMAND_LINE = "clients/clean-room-cli"
 WEB = "deploy/web/client"
+CASES = "fixtures/client-conformance"
+REVIEWS = f"{CASES}/reviews.json"
+# The recording files, reviewed beside the case files and the client under review: the test
+# program that drives both clients and writes the main path's expected records, the host it sets
+# up, the shape it confines them in, the contract it answers from, the manifest that says what
+# both are granted, and a test vector. The Gateway and other product code are not among them.
+RECORDING = [
+    "apps/piglor-gateway/src/test_composition.rs",
+    "apps/piglor-gateway/src/test_composition",
+    "apps/piglor-gateway/tests/data/air_gapped_closure",
+    "apps/pos-cli/tests/web_browser.rs",
+    "apps/pos-cli/tests/web_client",
+    "apps/pos-gateway-conformance-adapter/src/subject/grant_fixture.rs",
+    "contracts/gateway/v1",
+    "crates/pos-local-erasure-loader/tests/support/signing.rs",
+    "crates/pos-reference/tests/vectors/client_transcript/recorded.json",
+    "deploy/web/client/manifest.json",
+    "scripts/air-gapped-namespace.sh",
+    "scripts/air_gapped_seccomp_exec.py",
+]
 # The files of the command-line client's program: no tests and no provenance.
 PROGRAM = ["pigloros.py", "pigloros_client"]
 PYTHON = {"python": "3.12", "start": ["python3", "-I", "pigloros.py"]}
@@ -37,9 +62,36 @@ BUILD_DOMAIN = b"PiglorOS.ClientBuild.v1\x00"
 BINARY_DOMAIN = b"PiglorOS.ClientBinary.v1\x00"
 
 
-def declaration(client: str) -> dict:
-    """What is true of `client` whatever its files hold."""
+def case_files_digest(root: Path) -> str:
+    """The BLAKE3 of the framed case files and recording files, without the record of the
+    reviews."""
+    files = program_files(root, ".", [CASES, *RECORDING])
+    return golden.blake3(
+        files_framing(root, [each for each in files if each != root / REVIEWS])
+    ).hex()
+
+
+def review_of(client: str, source_digest: str, root: Path) -> dict | None:
+    """The recorded review of `client` at `source_digest` over the present case and recording
+    files."""
+    recorded = json.loads((root / REVIEWS).read_bytes())["reviews"]
+    cases = case_files_digest(root)
+    for review in recorded:
+        if review["cases_digest"] == cases and review["clients"].get(client) == source_digest:
+            return review
+    return None
+
+
+def declaration(client: str, source_digest: str, root: Path) -> dict:
+    """What is true of `client` whatever its files hold, and who reviewed these files."""
     other = {"command-line": "web", "web": "command-line"}[client]
+    review = review_of(client, source_digest, root)
+    if review is None:
+        state = {"state": "not yet reviewed", "reviewer": None}
+        report = "not issued: no reviewer who wrote neither client has reviewed it"
+    else:
+        state = {"state": "reviewed", "reviewer": review["reviewer"], "date": review["date"]}
+        report = "not issued: a CNR1 over the test corpus is engineering evidence"
     return {
         "format": "pigloros.client-declaration.v1",
         "client": client,
@@ -48,16 +100,19 @@ def declaration(client: str) -> dict:
         "shares_authorship_with": other,
         "technically_independent": True,
         "organisationally_independent": False,
-        "review": {"state": "not yet reviewed", "reviewer": None},
-        "report": "not issued: no reviewer who wrote neither client has reviewed it",
+        "review": state,
+        "report": report,
     }
 
 
 def program_files(root: Path, folder: str, entries: list[str]) -> list[Path]:
-    """The files under `entries` of `folder`, without Python's caches."""
+    """The files under `entries` of `folder`, without Python's caches. An entry that is not there
+    is an error, not an empty one."""
     found = []
     for entry in entries:
         start = root / folder / entry
+        if not start.exists():
+            raise FileNotFoundError(start)
         found.extend([start] if start.is_file() else start.rglob("*"))
     return [each for each in found if each.is_file() and "__pycache__" not in each.parts]
 
@@ -123,7 +178,8 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--pos", type=Path, help="the built `pos` program that serves the web client")
     chosen = parser.parse_args(arguments)
     found = identity(chosen.client, chosen.pos)
-    print(json.dumps({**declaration(chosen.client), "implementation": found}, indent=1))
+    declared = declaration(chosen.client, found["source_digest"], ROOT)
+    print(json.dumps({**declared, "implementation": found}, indent=1))
     return 0
 
 

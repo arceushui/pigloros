@@ -35,7 +35,7 @@ pub const ABI_MINOR: u16 = 0;
 pub const SCHEMA_ID: &str = "pigloros.gateway-client-conformance.case.v3";
 
 /// The route capabilities the adapter implements, sorted.
-pub const CAPABILITY_IDS: [&str; 29] = [
+pub const CAPABILITY_IDS: [&str; 31] = [
     "consent.revoke",
     "decision-preview.create",
     "decision-preview.read",
@@ -56,6 +56,8 @@ pub const CAPABILITY_IDS: [&str; 29] = [
     "preference.create",
     "preference.read",
     "preview-evidence.read",
+    "replay.create",
+    "replay.read",
     "scenario-room.create",
     "scenario-room.derive",
     "scenario-room.read",
