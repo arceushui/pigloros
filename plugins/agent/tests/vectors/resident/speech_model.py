@@ -102,8 +102,14 @@ class Town:
         """awaiting its answer at some Tick from T-d to T"""
         return any(self.awaiting(t, r, x, topic, kind) for t in range(max(0, T - self.d), T + 1))
 
+    def unsettled(self, T, r, x, topic, kind):
+        """r's latest ask/offer to x is neither answered nor closed by a leave"""
+        mine = [a for a in self.between(T, r, x, (kind,)) if a.topic == topic]
+        return bool(mine) and not self.closed(T, x, r, mine[-1].c) and not self.answered(T, x, r, mine[-1])
+
     def waiting(self, T, r, x):
-        return any(self.was_awaiting(T, r, x, p, k) for p in self.topics for k in ("ask", "offer"))
+        return any(self.unsettled(T, r, x, p, k) and self.was_awaiting(T, r, x, p, k)
+                   for p in self.topics for k in ("ask", "offer"))
 
     def gave_up(self, T, r, x):
         """an unanswered ask or offer since the last goodbye awaited at a Tick from T-d-w to T-d-1"""

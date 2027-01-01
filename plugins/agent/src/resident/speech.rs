@@ -118,10 +118,14 @@ impl<'a> Dialogue<'a> {
             .map(|leave| leave.tick)
     }
 
-    /// The questions and offers the resident committed before `tick`.
-    fn questions(&self, tick: u64) -> impl Iterator<Item = &'a SpeechActV1> + use<'_, 'a> {
-        self.said(tick, self.resident)
-            .filter(|act| matches!(act.kind, SpeechKindV1::Ask | SpeechKindV1::Offer))
+    /// The resident's questions and offers that are neither answered nor
+    /// closed by a goodbye.
+    fn unsettled(&self, tick: u64) -> impl Iterator<Item = &'a SpeechActV1> + use<'_, 'a> {
+        self.said(tick, self.resident).filter(move |act| {
+            matches!(act.kind, SpeechKindV1::Ask | SpeechKindV1::Offer)
+                && !self.closed(tick, act.tick)
+                && !self.answered(tick, act)
+        })
     }
 
     /// The question or offer of `actor` that the other may still answer.
@@ -176,7 +180,7 @@ impl<'a> Dialogue<'a> {
 
     /// Whether the resident is still waiting to be answered.
     fn waiting(&self, tick: u64) -> bool {
-        self.questions(tick)
+        self.unsettled(tick)
             .any(|item| self.was_awaiting(tick, item.kind, item.topic))
     }
 
@@ -185,8 +189,7 @@ impl<'a> Dialogue<'a> {
     fn gave_up(&self, tick: u64) -> bool {
         let until = tick.saturating_sub(self.room.rules.commit_distance);
         let from = until.saturating_sub(self.room.rules.act_window);
-        self.questions(tick)
-            .filter(|item| !self.closed(tick, item.tick) && !self.answered(tick, item))
+        self.unsettled(tick)
             .any(|item| (from..until).any(|earlier| self.awaiting(earlier, item.kind, item.topic)))
     }
 

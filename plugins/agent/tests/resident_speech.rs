@@ -963,3 +963,73 @@ fn what_was_said_since_the_choice_leaves_a_starting_act_no_place() {
     let earlier = [act(18, b(), a(), Tell, Some(1), None)];
     assert_eq!(check(&room, &earlier, hello), Ok(()));
 }
+
+/// A pair at `distance` where the second is a person if `person` is set.
+fn pair_with(distance: u64, person: bool) -> ResidentRoomV1 {
+    let mut room = delayed(distance);
+    if person {
+        room.persons.insert(b());
+    }
+    room
+}
+
+#[test]
+fn an_answered_question_is_no_longer_waited_on() {
+    let leave = "leave".to_owned();
+    // The delay, the Tick of the yes, whether a person said it, the first bye.
+    for (d, yes, person, first) in [
+        (1, 14, false, 15),
+        (2, 15, false, 16),
+        (4, 17, false, 18),
+        (4, 14, true, 15),
+        (8, 14, true, 15),
+    ] {
+        let room = pair_with(d, person);
+        let acts = after_hellos(&[
+            act(12, a(), b(), Ask, Some(1), None),
+            act(yes, b(), a(), Accept, Some(1), Some(12)),
+        ]);
+        for tick in 12..=first + 4 {
+            let offered = offers(&room, &acts, a(), b(), tick);
+            let listed = (first..first + 4).contains(&tick);
+            assert_eq!(offered.contains(&leave), listed, "{d} {person} {tick}");
+        }
+    }
+}
+
+#[test]
+fn a_goodbye_commits_once_the_question_is_answered_or_closed() {
+    let room = delayed(4);
+    let ask = act(12, a(), b(), Ask, Some(1), None);
+    let bye = act(15, a(), b(), Leave, None, None);
+    let answered = after_hellos(&[ask, act(14, b(), a(), Accept, Some(1), Some(12))]);
+    assert_eq!(check(&room, &answered, bye), Ok(()));
+    let closed = after_hellos(&[ask, act(13, b(), a(), Leave, None, None)]);
+    assert_eq!(check(&room, &closed, bye), Ok(()));
+    let unanswered = after_hellos(&[ask]);
+    assert_eq!(check(&room, &unanswered, bye), CLOSED);
+}
+
+#[test]
+fn a_hello_waits_on_no_answered_or_closed_question() {
+    let ask = act(12, a(), b(), Ask, Some(1), None);
+    // The Tick of the yes, whether a person said it, the first hello.
+    for (yes, person, first) in [(14, true, 16), (21, false, 23)] {
+        let mut room = pair_with(8, person);
+        room.rules.quiet_ticks = 1;
+        let acts = after_hellos(&[ask, act(yes, b(), a(), Accept, Some(1), Some(12))]);
+        for (tick, listed) in [(first - 1, false), (first, true)] {
+            let offered = offers(&room, &acts, a(), b(), tick);
+            assert_eq!(lists(&offered, "greet"), listed, "{yes} {tick}");
+        }
+    }
+    let mut room = pair_with(8, true);
+    room.rules.quiet_ticks = 1;
+    room.rules.act_window = 1;
+    room.rules.goodbye_ticks = 0;
+    let closed = after_hellos(&[ask, act(13, b(), a(), Leave, None, None)]);
+    for (tick, listed) in [(14, false), (15, true)] {
+        let offered = offers(&room, &closed, a(), b(), tick);
+        assert_eq!(lists(&offered, "greet"), listed, "{tick}");
+    }
+}
