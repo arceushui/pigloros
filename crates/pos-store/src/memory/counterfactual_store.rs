@@ -138,7 +138,7 @@ mod classified;
 mod dependency;
 pub(super) mod sealed;
 
-pub(super) use dependency::DependencyRowsV1;
+pub(super) use dependency::DependencyPrefixesV1;
 
 /// Test-only fault injected at the staged head, after staging and before
 /// installing anything.
@@ -708,7 +708,7 @@ impl MemoryStore {
     /// generation as a floor that no port read can reach, and the committed
     /// dependency prefix of a deleted parent Timeline.
     pub(super) fn purge_counterfactual_state(&mut self, timeline: TimelineId) {
-        self.dependency_prefixes.remove(&timeline);
+        self.dependency_prefixes.sets.remove(&timeline);
         if let Some(state) = self.counterfactual_forks.remove(&timeline) {
             self.counterfactual_generation_floors
                 .insert(timeline, state.generation);
@@ -777,6 +777,18 @@ impl MemoryStore {
             .and_then(|entries| step(&entries, drafts).map(|tick| (entries, tick)))
     }
 
+    /// Stage an invalidation's first Tick, once its frontier matches the
+    /// Fork's prefix.
+    fn staged_first_tick<E: From<CounterfactualStoreErrorV1>>(
+        &mut self,
+        command: &CounterfactualInvalidationCommandV1,
+        step: impl Fn(&ForkEntriesV1<'_>, &PipelineDraftBatchV1) -> Result<StagedTickV1, E>,
+    ) -> Result<(ForkEntriesV1<'_>, StagedTickV1), E> {
+        let fork = command.fork();
+        self.check_frontier_version(fork, command.frontier().sealed_prefix())?;
+        self.staged_tick(fork, command.first_tick_drafts(), step)
+    }
+
     /// The Fork's committed head, generation, and published facts.
     fn persisted_counterfactual_basis(
         &self,
@@ -803,7 +815,7 @@ impl MemoryStore {
                 conflict,
             ));
         }
-        let (mut entries, tick) = self.staged_tick(fork, command.first_tick_drafts(), step)?;
+        let (mut entries, tick) = self.staged_first_tick(command, step)?;
         // The receipt is built and sealed before anything is installed, so
         // even its `CorruptState` rejection commits nothing.
         command

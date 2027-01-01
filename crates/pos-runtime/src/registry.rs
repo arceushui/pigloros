@@ -364,39 +364,48 @@ fn forwarded_event_rows(subscribed: &[Event], forwarded: &[ForwardedPair]) -> Ve
         .collect()
 }
 
-/// Refuse a pass whose Timeline cannot take one more worst-case Tick.
+/// The segment the pass's Tick declares, or the refusal of a Timeline that
+/// cannot take one more worst-case Tick.
 ///
-/// The recorded dependency set reserves one full record (ADR-064 Revision 3,
-/// R3.10). The scheduled and authorized admission paths, the human path and the
-/// local host's `observe` all read the counts through this one check.
+/// A full segment is closed by the Tick itself, so a Timeline is refused only
+/// when it cannot open another: the recorded dependency set then reserves one
+/// full record. The scheduled and authorized admission paths, the human path
+/// and the local host's `observe` all read the segment through this one
+/// check.
 ///
 /// # Errors
-/// Returns the store's error, mapped by `store`, when the counts cannot be
-/// read, or the refusal at the reserve threshold, mapped by `declaration`.
-fn ensure_set_headroom_with<P, E>(
+/// Returns the store's error, mapped by `store`, when the segment cannot be
+/// read, or the refusal, mapped by `declaration`.
+fn next_segment_with<P, E>(
     port: &P,
     timeline: TimelineId,
     store: fn(pos_core::CoreError) -> E,
     declaration: fn(pos_core::FactualDependencyErrorV1) -> E,
-) -> Result<(), E>
+) -> Result<pos_core::FactualSegmentBindingV1, E>
 where
     P: pos_core::FactualPrefixReadPortV1 + ?Sized,
 {
-    port.factual_set_counts(timeline)
+    port.next_factual_segment(timeline)
         .map_err(store)
-        .and_then(|counts| pos_core::ensure_factual_set_headroom(counts).map_err(declaration))
+        .and_then(|next| {
+            next.declarable()
+                .map_err(|refusal| declaration(refusal.into()))
+        })
 }
 
-/// [`ensure_set_headroom_with`] with the runtime errors.
+/// [`next_segment_with`] with the runtime errors.
 ///
 /// # Errors
-/// Returns the store's error when the counts cannot be read, or
-/// [`RuntimeError::DependencyDeclaration`] at the reserve threshold.
-pub(crate) fn ensure_set_headroom<P>(port: &P, timeline: TimelineId) -> Result<(), RuntimeError>
+/// Returns the store's error when the segment cannot be read, or
+/// [`RuntimeError::DependencyDeclaration`] for the refusal.
+pub(crate) fn next_segment<P>(
+    port: &P,
+    timeline: TimelineId,
+) -> Result<pos_core::FactualSegmentBindingV1, RuntimeError>
 where
     P: pos_core::FactualPrefixReadPortV1 + ?Sized,
 {
-    ensure_set_headroom_with(
+    next_segment_with(
         port,
         timeline,
         RuntimeError::Store,

@@ -1,6 +1,8 @@
 //! The host over the qualified owner-store view, and the managed close.
 
 use super::{ErasureExecutionHostV1, ErasureHostErrorV1, ErasureReadSenderV1};
+#[cfg(any(test, feature = "test-support"))]
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -59,8 +61,22 @@ pub(super) trait QualifiedStorePortV1 {
     /// Whether this is the view of an installed owner store.
     fn is_owner_store(&self) -> bool;
 
+    /// The store's segment rollover, for a test of the host's choice.
+    #[cfg(any(test, feature = "test-support"))]
+    fn segment_rollover(&self) -> SegmentRolloverV1;
+
     /// Close the connection after a clean drain.
     fn close_store(self: Box<Self>) -> Result<(), ErasureHostCloseErrorV1>;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ErasureExecutionHostV1 {
+    /// The segment rollover of the store behind the host, for a test of a
+    /// composition's choice.
+    #[must_use]
+    pub fn segment_rollover_for_test(&self) -> SegmentRolloverV1 {
+        self.store.host_store_ref().segment_rollover()
+    }
 }
 
 impl QualifiedStorePortV1 for SqliteStore {
@@ -74,6 +90,11 @@ impl QualifiedStorePortV1 for SqliteStore {
 
     fn is_owner_store(&self) -> bool {
         false
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn segment_rollover(&self) -> SegmentRolloverV1 {
+        self.segment_rollover_for_test()
     }
 
     fn close_store(self: Box<Self>) -> Result<(), ErasureHostCloseErrorV1> {
@@ -92,6 +113,11 @@ impl QualifiedStorePortV1 for MemoryStore {
 
     fn is_owner_store(&self) -> bool {
         false
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn segment_rollover(&self) -> SegmentRolloverV1 {
+        self.segment_rollover_for_test()
     }
 
     fn close_store(self: Box<Self>) -> Result<(), ErasureHostCloseErrorV1> {
@@ -119,6 +145,10 @@ impl QualifiedStorePortV1 for QualifiedHostStoreV1 {
 
     fn is_owner_store(&self) -> bool {
         true
+    }
+
+    fn segment_rollover(&self) -> SegmentRolloverV1 {
+        self.segment_rollover_for_test()
     }
 
     fn close_store(self: Box<Self>) -> Result<(), ErasureHostCloseErrorV1> {
@@ -258,6 +288,7 @@ impl ErasureExecutionHostV1 {
         composition: &ErasureCoordinatorCompositionV1,
         limits: ErasureRecoveryLimitsV1,
     ) -> Result<Self, ErasureHostErrorV1> {
+        let store = store.with_segment_rollover(composition.segment_rollover);
         Self::recover_with_composition(Box::new(store), composition, limits)
     }
 }

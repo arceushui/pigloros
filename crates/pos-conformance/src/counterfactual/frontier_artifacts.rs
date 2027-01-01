@@ -562,8 +562,15 @@ fn field_name(
 
 /// Read every `RCF1` field straight-line; a failure carries its reader slot.
 fn decode_frontier(value: &Value) -> Result<RecomputationFrontierV1, FieldFailure> {
-    let mut fields =
-        FieldReader::with_header(value, FRONTIER_FIELDS, RECOMPUTATION_FRONTIER_MAGIC_V1, 1);
+    let sealed = uint_value(frontier_version(true));
+    let sealed_prefix = matches!(value, Value::Array(fields) if fields.get(1) == Some(&sealed));
+    let version = frontier_version(sealed_prefix);
+    let mut fields = FieldReader::with_header(
+        value,
+        FRONTIER_FIELDS,
+        RECOMPUTATION_FRONTIER_MAGIC_V1,
+        version,
+    );
     let frontier = RecomputationFrontierV1 {
         frontier_id: fields.read_bytes(),
         plan_digest: fields.read_bytes(),
@@ -581,6 +588,7 @@ fn decode_frontier(value: &Value) -> Result<RecomputationFrontierV1, FieldFailur
         classification_bundle_digest: fields.read_bytes(),
         provenance_digest: fields.read_bytes(),
         frontier_digest: fields.read_bytes(),
+        sealed_prefix,
     };
     fields.finish_at().map(|()| frontier)
 }
@@ -971,10 +979,19 @@ fn signed_encoding(mut unsigned: Vec<u8>, digest: [u8; 32]) -> Vec<u8> {
     unsigned
 }
 
+/// The `RCF1` version of a frontier over a prefix that is sealed or not.
+const fn frontier_version(sealed_prefix: bool) -> u64 {
+    if sealed_prefix {
+        2
+    } else {
+        1
+    }
+}
+
 fn frontier_fields(frontier: &RecomputationFrontierV1) -> Vec<Value> {
     vec![
         text_value(RECOMPUTATION_FRONTIER_MAGIC_V1),
-        uint_value(1),
+        uint_value(frontier_version(frontier.sealed_prefix)),
         bytes_value(&frontier.frontier_id),
         bytes_value(&frontier.plan_digest),
         bytes_value(&frontier.parent_cut_digest),

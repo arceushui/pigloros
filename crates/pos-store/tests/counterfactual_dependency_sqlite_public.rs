@@ -2233,6 +2233,9 @@ fn c14_drifted_dependency_tables_are_rejected_on_every_open() {
         ("commit_ranges", "CHECK (last_seq >= first_seq), "),
         ("event_nodes", "UNIQUE (timeline_id, artifact_digest), "),
         ("fold_heads", "CHECK (scanned_through >= 0), "),
+        ("segment_seals", "UNIQUE (timeline_id, last_tick), "),
+        ("segment_frontiers", "CHECK (opening_tick >= 1), "),
+        ("record_chain", "CHECK (tick >= 1), "),
     ] {
         let fixture = fixture();
         let name = format!("counterfactual_dependency_{table}");
@@ -2256,6 +2259,9 @@ fn c14_drifted_dependency_tables_are_rejected_on_every_open() {
         "commit_ranges",
         "event_nodes",
         "fold_heads",
+        "segment_seals",
+        "segment_frontiers",
+        "record_chain",
     ];
     for table in tables {
         let fixture = fixture();
@@ -2281,7 +2287,10 @@ fn c14_a_file_without_the_dependency_tables_fails_closed_read_only() {
          DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
-         DROP TABLE counterfactual_dependency_fold_heads;",
+         DROP TABLE counterfactual_dependency_fold_heads;
+         DROP TABLE counterfactual_dependency_segment_seals;
+         DROP TABLE counterfactual_dependency_segment_frontiers;
+         DROP TABLE counterfactual_dependency_record_chain;",
     ));
     // A read-only open cannot create them, and the storage schema alone is
     // not enough: the file fails the exact validation.
@@ -2314,7 +2323,10 @@ fn c14_a_pre_schema_file_reads_dependencies_as_not_found() {
          DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
-         DROP TABLE counterfactual_dependency_fold_heads;",
+         DROP TABLE counterfactual_dependency_fold_heads;
+         DROP TABLE counterfactual_dependency_segment_seals;
+         DROP TABLE counterfactual_dependency_segment_frontiers;
+         DROP TABLE counterfactual_dependency_record_chain;",
     ));
     let mut read_only = ok(SqliteStore::open_read_only(fixture_path_str(&fixture)));
     assert_ok(read_only.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open())));
@@ -2477,7 +2489,7 @@ fn factual_reads_fail(store: &SqliteStore, id: TimelineId) -> bool {
         store.nodes_for_committed_events(id, &seqs).is_err(),
         store.nodes_by_digest(id, &[hash(1)]).is_err(),
         store.last_step_node(id, &step).is_err(),
-        store.factual_set_counts(id).is_err(),
+        store.next_factual_segment(id).is_err(),
         store.fold_cursor(id).is_err(),
         store.fold_window(id, Seq::ZERO, seqs[0]).is_err(),
     ];
@@ -2682,9 +2694,18 @@ fn f7_set_counts_cover_only_the_timelines_own_set() {
         inputs: 0,
     };
 
-    assert_eq!(ok(store.factual_set_counts(lineage.root)), counts(10));
-    assert_eq!(ok(store.factual_set_counts(lineage.mid)), counts(2));
-    assert_eq!(ok(store.factual_set_counts(lineage.deep)), counts(0));
+    assert_eq!(
+        ok(store.next_factual_segment(lineage.root)).open_counts,
+        counts(10)
+    );
+    assert_eq!(
+        ok(store.next_factual_segment(lineage.mid)).open_counts,
+        counts(2)
+    );
+    assert_eq!(
+        ok(store.next_factual_segment(lineage.deep)).open_counts,
+        counts(0)
+    );
 }
 
 #[test]
@@ -2740,7 +2761,7 @@ fn f9_missing_and_deleted_timelines_are_not_found() {
     assert_ok(store.delete_timeline(deep));
     assert_ok(store.delete_timeline(mid));
     assert!(matches!(
-        err(store.factual_set_counts(mid)),
+        err(store.next_factual_segment(mid)),
         CoreError::TimelineNotFound(_)
     ));
     assert_eq!(head_of(store, root), head(3, 8));
@@ -2773,7 +2794,7 @@ fn f9_factual_reads_fail_closed_without_a_gate_or_past_a_blocked_ancestor() {
         CoreError::ErasureContainmentUnavailable
     ));
     assert!(matches!(
-        err(ungated.factual_set_counts(root)),
+        err(ungated.next_factual_segment(root)),
         CoreError::ErasureContainmentUnavailable
     ));
 }
@@ -2907,7 +2928,7 @@ fn f13_corrupt_stored_rows_fail_the_factual_reads() {
     assert!(found.is_err());
 
     let (store, lineage) = corrupted("records", "node_count = -1", "");
-    assert!(store.factual_set_counts(lineage.root).is_err());
+    assert!(store.next_factual_segment(lineage.root).is_err());
 
     let (store, lineage) = corrupted("commit_ranges", "tick = -1", "WHERE last_seq = 4");
     assert!(store.cut_tick_at(lineage.root, Seq::from_u64(3)).is_err());

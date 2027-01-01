@@ -219,7 +219,8 @@ use crate::{
     encode_bytes, encode_hash, encode_head, CborCursor, CborReadError, CounterfactualBasisV1,
     CounterfactualInvalidationCommandV1, CounterfactualInvalidationOutcomeV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, CounterfactualTickOutcomeV1,
-    ForkGenerationV1, Hash, PipelineDraftBatchV1, StoredCounterfactualArtifactV1, TimelineId,
+    ForkGenerationV1, Hash, PipelineDraftBatchV1, PrefixCommitmentEntryV1,
+    StoredCounterfactualArtifactV1, TimelineId,
 };
 
 /// Maximum number of nodes one graph records per set.
@@ -1257,6 +1258,38 @@ impl DependencyPagedRowV1 for DependencyEdgeRecordV1 {
     }
 }
 
+/// What proves the input edges of a referenced root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReferencedRootProofV1 {
+    /// Its Tick has a record-chain row, which only a checked commit writes.
+    CommitChain,
+    /// Its Tick was committed without a record chain; these are its input
+    /// edges.
+    Legacy(Vec<DependencyEdgeRecordV1>),
+    /// Its Tick should have a record-chain row and has none.
+    Missing,
+}
+
+/// A committed node of a sealed prefix that was asked for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferencedRootV1 {
+    /// The stitched Timeline that recorded the node.
+    pub timeline_id: TimelineId,
+    /// The node.
+    pub node: DependencyNodeRecordV1,
+    /// What proves its input edges.
+    pub proof: ReferencedRootProofV1,
+}
+
+/// A sealed parent prefix and the asked nodes of it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedPrefixV1 {
+    /// One entry per stitched Timeline, root first.
+    pub commitment: Vec<PrefixCommitmentEntryV1>,
+    /// The asked nodes the prefix holds, in the order asked.
+    pub roots: Vec<ReferencedRootV1>,
+}
+
 /// Which recorded rows a read addresses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DependencyReadScopeV1 {
@@ -1609,6 +1642,24 @@ pub trait CounterfactualDependencyRecordingPortV1: CounterfactualStorePortV1 {
 /// page are ordered by Tick, so a reader such as the frontier source can
 /// stop paging once a row's Tick passes its horizon.
 pub trait CounterfactualDependencyReadPortV1 {
+    /// Read the sealed state of the parent prefix of `timeline` through
+    /// `through_tick`, with the prefix node of each of `digests`.
+    ///
+    /// The prefix is sealed when some stitched Timeline has a segment after
+    /// its first that opened at or before its cut. The answer is `None` for a
+    /// prefix that is not sealed.
+    ///
+    /// # Errors
+    /// Returns `ForkNotFound` for an unknown or erased Timeline,
+    /// `CorruptState` for a stored row that fails re-validation, or
+    /// `StorageFailure`.
+    fn read_sealed_prefix(
+        &self,
+        timeline: TimelineId,
+        through_tick: u64,
+        digests: &[Hash],
+    ) -> Result<Option<SealedPrefixV1>, CounterfactualStoreErrorV1>;
+
     /// Read one page of nodes in canonical coordinate order.
     ///
     /// # Errors

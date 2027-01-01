@@ -1286,9 +1286,9 @@ fn window_refusal(window: &ProvisionalWindowV1) -> Option<CounterfactualSuffixFa
 /// Map a parent cut check error: a failed read is the store's, any other
 /// error is the rejected cut.
 ///
-/// `TickSeamV1::check_parent_cut` yields only `Store(StorageFailure)` or
-/// `ParentCutNotFound` today; a new admission error there must update this
-/// mapping.
+/// `TickSeamV1::check_parent_cut` yields only `Store(StorageFailure)`,
+/// `ParentCutNotFound` or `ParentUnavailable` today, and the last is a
+/// rejected cut too; a new admission error there must update this mapping.
 const fn parent_cut_error(error: &CounterfactualAdmissionErrorV1) -> CounterfactualSuffixErrorV1 {
     match error {
         CounterfactualAdmissionErrorV1::Store(store) => CounterfactualSuffixErrorV1::Store(*store),

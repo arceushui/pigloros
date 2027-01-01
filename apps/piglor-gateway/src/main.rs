@@ -85,6 +85,7 @@ use piglor_ledger::LedgerView;
 #[cfg(target_os = "linux")]
 use pos_core::WallTime;
 use pos_local_erasure_loader::deployment_trust::DEPLOYMENT_TRUST_STATE_PATH;
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::StoreConfig;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd as _;
@@ -137,7 +138,7 @@ macro_rules! migrate_mode_synopsis {
     };
 }
 const USAGE_SYNOPSIS: &str = concat!(
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--require-export-signer] [--allow-positive-registration] [--resident-second-place <directory>] [--bundle <folder>]|",
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--require-export-signer] [--allow-positive-registration] [--resident-second-place <directory>] [--bundle <folder>] [--no-segment-rollover]|",
     migrate_mode_synopsis!(),
     "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-export-signer <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|verify-bundle <folder>|version>"
 );
@@ -825,6 +826,7 @@ struct ServeArgs {
     registration: PositiveRegistrationV1,
     resident_second_place: Option<PathBuf>,
     bundle: Option<PathBuf>,
+    segment_rollover: SegmentRolloverV1,
 }
 
 impl ServeArgs {
@@ -851,6 +853,7 @@ struct ServeFlags {
     registration: PositiveRegistrationV1,
     resident_second_place: Option<PathBuf>,
     bundle: Option<PathBuf>,
+    segment_rollover: SegmentRolloverV1,
 }
 
 impl ServeFlags {
@@ -960,8 +963,8 @@ fn set_serve_flag_once(flag: &mut bool, repeated: &'static str) -> Result<(), Ru
 /// Apply the `serve` option `arg`, which takes no value, to `flags`, and
 /// answer whether `arg` is such an option. It may be given once.
 fn valueless_serve_option(flags: &mut ServeFlags, arg: &str) -> Result<bool, RunError> {
-    if arg == "--allow-positive-registration" {
-        allow_registration_once(&mut flags.registration)?;
+    if let Some(chosen) = choice_serve_option(flags, arg) {
+        chosen?;
         return Ok(true);
     }
     let Some((flag, repeated)) = boolean_serve_flag(flags, arg) else {
@@ -969,6 +972,24 @@ fn valueless_serve_option(flags: &mut ServeFlags, arg: &str) -> Result<bool, Run
     };
     set_serve_flag_once(flag, repeated)?;
     Ok(true)
+}
+
+/// Apply the `serve` option `arg` when it chooses a setting's other value.
+fn choice_serve_option(flags: &mut ServeFlags, arg: &str) -> Option<Result<(), RunError>> {
+    match arg {
+        "--allow-positive-registration" => Some(allow_registration_once(&mut flags.registration)),
+        "--no-segment-rollover" => Some(rollover_off_once(&mut flags.segment_rollover)),
+        _ => None,
+    }
+}
+
+/// Switch segment rollover off, unless its option was already given.
+fn rollover_off_once(rollover: &mut SegmentRolloverV1) -> Result<(), RunError> {
+    if *rollover == SegmentRolloverV1::Off {
+        return Err("Segment rollover option may be specified once".into());
+    }
+    *rollover = SegmentRolloverV1::Off;
+    Ok(())
 }
 
 /// Allow positive registration, unless its option was already given.
@@ -991,6 +1012,7 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
         registration: PositiveRegistrationV1::Refused,
         resident_second_place: None,
         bundle: None,
+        segment_rollover: SegmentRolloverV1::Active,
     };
     let mut index = 0;
     while index < args.len() {
@@ -1110,6 +1132,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         registration: flags.registration,
         resident_second_place: flags.resident_second_place,
         bundle: flags.bundle,
+        segment_rollover: flags.segment_rollover,
     })
 }
 
@@ -1337,13 +1360,9 @@ async fn serve_owner_store(
         .ok_or("--owner-store requires an SQLite path")?;
     let credential_directory =
         credentials.ok_or("systemd credentials require CREDENTIALS_DIRECTORY")?;
-    let ProfileServedV1 { gateway, mode } = start_owner_store_gateway(ProfileServeInputsV1 {
-        sqlite_path,
-        credential_directory,
-        profile: request.profile,
-        composition,
-    })
-    .await?;
+    let paths = (sqlite_path, credential_directory);
+    let inputs = owner_store_inputs(request, composition, paths);
+    let ProfileServedV1 { gateway, mode } = start_owner_store_gateway(inputs).await?;
     serve_gateway(
         gateway,
         &mode,
@@ -1353,6 +1372,22 @@ async fn serve_owner_store(
     )
     .await?;
     Ok(())
+}
+
+/// What the owner-store serve of `request` composes.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+const fn owner_store_inputs<'a>(
+    request: &ServeRequest,
+    composition: GatewayServeCompositionV1,
+    (sqlite_path, credential_directory): (&'a str, &'a Path),
+) -> ProfileServeInputsV1<'a> {
+    ProfileServeInputsV1 {
+        sqlite_path,
+        credential_directory,
+        profile: request.profile,
+        composition,
+        segment_rollover: request.args.segment_rollover,
+    }
 }
 
 /// Serve the Fork-admission deployment when it requires the Local Fork
@@ -1453,7 +1488,10 @@ fn open_bound_host(
     let mut host = open_recovered_erasure_host(
         store_config(request.args.sqlite_path.as_deref()),
         host_store(owner_key),
-        erasure.composition(),
+        &erasure
+            .composition()
+            .clone()
+            .with_segment_rollover(request.args.segment_rollover),
     )?;
     let mode = bind_gateway_mode_v1(request.profile, composition, &mut host)?;
     #[cfg(target_os = "linux")]
@@ -1529,33 +1567,43 @@ async fn serve_http(
 async fn serve_fork_admission(
     request: &ServeRequest,
     composition: GatewayServeCompositionV1,
-    (sqlite_path, credential_directory): (&str, &Path),
+    paths: (&str, &Path),
     owner_key: Option<&OwnTracksOwnerKey>,
     shutdown: impl Future<Output = ()> + Send + 'static,
     environment: LedgerEnvironment,
 ) -> Result<(), RunError> {
-    serve_managed_local_fork_admission(
-        ManagedLocalForkAdmissionV1 {
-            sqlite_path,
-            credential_directory,
-            profile: request.profile,
-            composition,
-            owntracks_owner_key: owner_key,
-            ledger: LedgerConfig::new(
-                environment.source.map(PathBuf::from),
-                environment.write_enabled,
-            ),
-            local_erasure_trust_state: request
-                .args
-                .require_local_erasure
-                .then_some(Path::new(DEPLOYMENT_TRUST_STATE_PATH)),
-            registration: request.args.registration,
-            resident_second_place: request.args.resident_second_place.as_deref(),
-            require_export_signer: request.args.require_export_signer.0,
-        },
-        shutdown,
-    )
-    .await
+    let deployment = managed_deployment(request, composition, paths, owner_key, environment);
+    serve_managed_local_fork_admission(deployment, shutdown).await
+}
+
+/// The managed Fork-admission deployment that `request` asks for.
+#[cfg(target_os = "linux")]
+fn managed_deployment<'a>(
+    request: &'a ServeRequest,
+    composition: GatewayServeCompositionV1,
+    (sqlite_path, credential_directory): (&'a str, &'a Path),
+    owner_key: Option<&'a OwnTracksOwnerKey>,
+    environment: LedgerEnvironment,
+) -> ManagedLocalForkAdmissionV1<'a> {
+    ManagedLocalForkAdmissionV1 {
+        sqlite_path,
+        credential_directory,
+        profile: request.profile,
+        composition,
+        owntracks_owner_key: owner_key,
+        ledger: LedgerConfig::new(
+            environment.source.map(PathBuf::from),
+            environment.write_enabled,
+        ),
+        local_erasure_trust_state: request
+            .args
+            .require_local_erasure
+            .then_some(Path::new(DEPLOYMENT_TRUST_STATE_PATH)),
+        registration: request.args.registration,
+        resident_second_place: request.args.resident_second_place.as_deref(),
+        require_export_signer: request.args.require_export_signer.0,
+        segment_rollover: request.args.segment_rollover,
+    }
 }
 
 async fn serve_gateway(
@@ -1870,6 +1918,83 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
 
+    /// Segment rollover is on unless the serve switches it off, once, also
+    /// for the owner store.
+    #[test]
+    fn serve_switches_segment_rollover_off_once(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let parse = |args: &[&str]| {
+            let args = args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>();
+            parse_serve_args(&args)
+        };
+        assert_eq!(parse(&[])?.segment_rollover, SegmentRolloverV1::Active);
+        let off = parse(&["--no-segment-rollover"])?;
+        assert_eq!(off.segment_rollover, SegmentRolloverV1::Off);
+        let twice = parse(&["--no-segment-rollover", "--no-segment-rollover"]);
+        assert_eq!(
+            twice.err().map(|error| error.to_string()).as_deref(),
+            Some("Segment rollover option may be specified once")
+        );
+        let owner = ["--owner-store", "--no-segment-rollover"].map(str::to_owned);
+        let flags = parse_serve_flags(&owner)?;
+        assert!(flags.owner_store);
+        assert_eq!(flags.segment_rollover, SegmentRolloverV1::Off);
+        // Only a build without the owner store refuses the pair.
+        assert_eq!(
+            sqlite_refusal(&flags, true),
+            owner_store_refusal(&flags, true, OWNER_STORE_COMPILED)
+        );
+        assert!(USAGE_SYNOPSIS.contains("[--no-segment-rollover]"));
+        Ok(())
+    }
+
+    /// The rollover that a serve chooses reaches the store of the host it
+    /// opens.
+    #[test]
+    fn serve_opens_its_host_with_the_chosen_rollover(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for rollover in [SegmentRolloverV1::Off, SegmentRolloverV1::Active] {
+            let mut request = super::local_request("127.0.0.1:0".parse()?, None, None);
+            request.args.segment_rollover = rollover;
+            let composition = request.composition(&LedgerEnvironment::default());
+            let erasure = LocalErasureServeV1::for_serve(None)?;
+            let (host, _, _) = open_bound_host(&request, composition, None, erasure)?;
+            assert_eq!(host.segment_rollover_for_test(), rollover);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fork_admission_serve_carries_the_chosen_rollover(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for rollover in [SegmentRolloverV1::Off, SegmentRolloverV1::Active] {
+            let mut request = super::local_request("127.0.0.1:0".parse()?, None, None);
+            request.args.segment_rollover = rollover;
+            let environment = LedgerEnvironment::default();
+            let composition = request.composition(&environment);
+            let paths = ("/srv/gateway.db", Path::new("/srv/credentials"));
+            let deployment = managed_deployment(&request, composition, paths, None, environment);
+            assert_eq!(deployment.segment_rollover, rollover);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn an_owner_store_serve_carries_the_chosen_rollover(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for rollover in [SegmentRolloverV1::Off, SegmentRolloverV1::Active] {
+            let mut request = super::local_request("127.0.0.1:0".parse()?, None, None);
+            request.args.segment_rollover = rollover;
+            let composition = request.composition(&LedgerEnvironment::default());
+            let paths = ("/srv/gateway.db", Path::new("/srv/credentials"));
+            let inputs = owner_store_inputs(&request, composition, paths);
+            assert_eq!(inputs.segment_rollover, rollover);
+        }
+        Ok(())
+    }
+
     #[test]
     fn serve_takes_one_bundle_folder() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let parse = |args: &[&str]| {
@@ -1920,6 +2045,7 @@ mod tests {
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
             bundle: None,
+            segment_rollover: SegmentRolloverV1::Active,
         };
         assert_eq!(
             owner_store_refusal(&flags, true, false),
@@ -4114,6 +4240,7 @@ fn local_request(
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
             bundle: None,
+            segment_rollover: SegmentRolloverV1::Active,
         },
         profile: GatewayModeProfileIdV1::Local,
         network_grants,
