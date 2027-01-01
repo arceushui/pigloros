@@ -2398,3 +2398,6 @@ mod step_tests;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod series_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod measure;
