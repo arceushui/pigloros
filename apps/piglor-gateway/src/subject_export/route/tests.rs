@@ -409,6 +409,26 @@ fn every_refusal_answers_its_problem() {
     }
 }
 
+/// The two `400`s of an export name what each refuses.
+#[test]
+fn each_invalid_request_names_what_it_refuses() {
+    use SubjectExportFailureV1 as Failure;
+    let cases = [
+        (
+            Failure::InvalidContinuation,
+            "the export cannot be continued with this request",
+        ),
+        (
+            Failure::CursorOutOfRange,
+            "the cursor names a member past the export",
+        ),
+    ];
+    for (error, detail) in cases {
+        let (body, _) = problem_of(&export_problem(error));
+        assert_eq!(body["detail"], detail);
+    }
+}
+
 /// The request grammar: a body outside the schema is `invalid-request` and
 /// any number but the integer 1 is an unsupported version.
 #[test]

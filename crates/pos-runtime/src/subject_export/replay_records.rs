@@ -966,6 +966,11 @@ fn read_export_manifest(reader: &mut ExportReaderV1<'_>) -> ExportManifestV3 {
 fn read_export_manifest_row(reader: &mut ExportReaderV1<'_>) -> ExportRowReadV3 {
     reader.export_count(MANIFEST_ROW_FIELDS);
     let class_code = reader.export_uint();
+    read_export_row_of_class(reader, class_code)
+}
+
+/// The rest of a manifest row of `class_code`.
+fn read_export_row_of_class(reader: &mut ExportReaderV1<'_>, class_code: u64) -> ExportRowReadV3 {
     if class_code == export_class_code_v1(SubjectExportClassV1::ReproManifest) {
         (None, read_export_records_row(reader))
     } else {

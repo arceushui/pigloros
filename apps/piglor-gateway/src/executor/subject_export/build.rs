@@ -39,7 +39,7 @@ use super::{
     built_revision_member, charge_export_member, export_budget, export_build_failure,
     export_deadline_check, export_disclosed_record, export_readable_fact, export_revision_cost,
     load_export_revision,
-    pins::{ExportPinsV1, ExportRowIdV1, ExportRowStateV1},
+    pins::{ExportPinsV1, ExportRowIdV1, ExportRowStateV1, ExportRowV1},
     read_revisions, subject_export_bound, subject_export_read_error, unread_export_member,
     volume::{export_epoch_fit, export_part_position, ExportAddedV1, ExportVolumeV1},
     BuildResult, BuiltExportMemberV1, ExportBuildErrorV1, ExportLimitsV1, ExportResult,
@@ -270,6 +270,24 @@ pub(crate) struct ExportBuildV1 {
     volume: Option<ExportVolumeV1>,
 }
 
+/// The read totals and deadline of the build of `plan`.
+fn export_plan_budget(plan: &ExportPlanV1) -> ExportReadBudgetV1 {
+    let mut budget = export_budget(&plan.limits, plan.started);
+    if plan.admits {
+        // A volume counts the rows it keeps itself.
+        budget.remaining_read_bytes = u64::MAX;
+    }
+    budget
+}
+
+/// Why an item's Timeline is listed without being read, if it is.
+fn export_unread_fact(row: &ExportRowV1, available: bool) -> Option<SubjectExportMemberFactV1> {
+    match row.state {
+        ExportRowStateV1::Hidden => Some(SubjectExportMemberFactV1::TimelineHidden),
+        _ => (!available || !row.readable()).then_some(SubjectExportMemberFactV1::TimelineFrozen),
+    }
+}
+
 /// The retryable answer of a build whose pinned rows changed.
 pub(super) const fn export_changed() -> SubjectExportFailureV1 {
     SubjectExportFailureV1::Store(CoreError::ErasureContainmentUnavailable)
@@ -287,11 +305,7 @@ impl ExportBuildV1 {
     pub(super) fn new(host: &ErasureExecutionHostV1, plan: ExportPlanV1) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let holds = plan.pins.holds(host, &stop);
-        let mut budget = export_budget(&plan.limits, plan.started);
-        if plan.admits {
-            // A volume counts the rows it keeps itself.
-            budget.remaining_read_bytes = u64::MAX;
-        }
+        let budget = export_plan_budget(&plan);
         Self {
             budget,
             limits: plan.limits,
@@ -457,13 +471,7 @@ impl ExportBuildV1 {
             .pins
             .row(ExportRowIdV1::Timeline(id))
             .ok_or(ExportBuildErrorV1::Internal)?;
-        let fact = match row.state {
-            ExportRowStateV1::Hidden => Some(SubjectExportMemberFactV1::TimelineHidden),
-            _ => {
-                (!available || !row.readable()).then_some(SubjectExportMemberFactV1::TimelineFrozen)
-            }
-        };
-        if let Some(fact) = fact {
+        if let Some(fact) = export_unread_fact(row, available) {
             let source = export_timeline_source(id, first, ensemble);
             self.push_member(unread_export_member(source, fact))?;
             self.at += 1;
@@ -728,9 +736,7 @@ impl ExportBuildV1 {
     /// The last part of a Timeline whose rows are all written. A part without
     /// rows, of an empty Timeline, may still not fit the volume.
     fn finish_timeline(&mut self, work: ExportTimelineWorkV1) -> BuildResult<()> {
-        let size = work.writer.size_with(0, 0);
-        let past = self.volume.is_some() && self.total.saturating_add(size) > self.limits.bytes;
-        if past {
+        if self.part_passes_volume(&work.writer) {
             return self.end_in_timeline(work);
         }
         let ExportTimelineWorkV1 {
@@ -744,6 +750,12 @@ impl ExportBuildV1 {
         self.push_part(&meta, ensemble, writer, (part_first, own))?;
         self.at += 1;
         Ok(())
+    }
+
+    /// Whether the part of `writer` passes what the volume may still hold.
+    fn part_passes_volume(&self, writer: &ExportMemberWriterV1) -> bool {
+        let size = writer.size_with(0, 0);
+        self.volume.is_some() && self.total.saturating_add(size) > self.limits.bytes
     }
 
     /// End the volume at a bound met inside a Timeline: between two of its
@@ -854,14 +866,36 @@ impl ExportBuildV1 {
                 .row(ExportRowIdV1::Revision(key))
                 .ok_or(ExportBuildErrorV1::Internal)?
                 .readable();
+        let revision = self.open_counted_revision(port, share, (key, readable))?;
+        let member = built_revision_member(self.actor, &revision)?;
+        self.add_revision(key, member, export_revision_cost(&revision))
+    }
+
+    /// Open one revision as a read call of `share`; one pinned readable must
+    /// still be present.
+    fn open_counted_revision(
+        &mut self,
+        port: &dyn GatewayRevisionPortV1,
+        share: &mut ExportStepShareV1,
+        (key, readable): (GatewayRevisionKeyV1, bool),
+    ) -> BuildResult<ExportRevisionMemberV1> {
         let before = self.budget.remaining_read_bytes;
         let revision = open_revision(port, self.actor, (key, readable), &mut self.budget)?;
         share.add(1, before - self.budget.remaining_read_bytes);
         if readable {
             require_present(&revision)?;
         }
-        let member = built_revision_member(self.actor, &revision)?;
-        if self.take_revision(key, &member, export_revision_cost(&revision))? {
+        Ok(revision)
+    }
+
+    /// Add the revision `member` to the volume, when the volume takes it.
+    fn add_revision(
+        &mut self,
+        key: GatewayRevisionKeyV1,
+        member: BuiltExportMemberV1,
+        cost: u64,
+    ) -> BuildResult<()> {
+        if self.take_revision(key, &member, cost)? {
             let member = self.without_unasked_bytes(member);
             self.push_member(member)?;
             self.at += 1;
@@ -919,16 +953,14 @@ impl ExportBuildV1 {
     /// The own Events kept for `timeline`, taken from its parts in order.
     #[cfg(target_os = "linux")]
     pub(crate) fn take_own_events(&mut self, timeline: TimelineId) -> OpenedEventsV1 {
-        let mut events = OpenedEventsV1::default();
-        for read in self
-            .members
+        self.members
             .iter_mut()
             .filter_map(|member| member.read.as_mut())
             .filter(|read| read.meta.id == timeline)
-        {
-            events.append(std::mem::take(&mut read.events));
-        }
-        events
+            .fold(OpenedEventsV1::default(), |mut events, read| {
+                events.append(std::mem::take(&mut read.events));
+                events
+            })
     }
 
     /// Refuse once a key step asked the build to stop.
