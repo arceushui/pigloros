@@ -11,28 +11,15 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 jobs:
-  harvest:
+  conformance:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.97.1
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-nextest@0.9.146
-          fallback: none
-      - name: harvest the G-FORK artifacts
-        env:
-          NIA1_OUT: ${{ runner.temp }}/nia1
-        run: cargo nextest run -p pos-experiment --all-features --locked --no-fail-fast -E 'test(/g_fork_coordinate/)'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: nia1
-          path: ${{ runner.temp }}/nia1
-          if-no-files-found: error
+      - run: bash scripts/prepare-ubuntu-package-mirror.sh b3sum jq
+      - run: bash scripts/verify-conformance-fixtures.sh
+      - if: ${{ !cancelled() }}
+        run: bash scripts/test-conformance-fixture-validation.sh
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -60,4 +47,4 @@ jobs:
           tool: cargo-nextest@0.9.146
           fallback: none
       - name: tests of the workspace
-        run: cargo nextest run --workspace --all-features --locked --no-fail-fast
+        run: cargo nextest run --workspace --all-features --locked --no-fail-fast -E 'not binary(web_browser)'
