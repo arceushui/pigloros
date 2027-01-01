@@ -4,6 +4,7 @@
 //! prompt that is neither the template's nor a label of the room is written
 //! here.
 
+use crate::protocol::choice::SpeechKindV1;
 use crate::protocol::content::{
     CatalogueEntryV1, ContentActV1, ContentReferenceV1, ContentValueV1, EntityEntryV1,
     ObservedItemV1, PromptContentSectionsV1, PromptContentV1,
@@ -16,24 +17,46 @@ use std::ops::Range;
 
 const INVALID: AgentDecisionError = AgentDecisionError::InvalidPromptContent;
 const MICRO: u64 = 1_000_000;
-/// The acts by act kind.
-const ACTS: [&str; 8] = [
-    "do nothing",
+/// Each act as it is offered, by act kind.
+const OFFERED: [&str; 8] = [
+    "say nothing for now",
     "greet",
     "ask",
     "tell news",
-    "offer",
-    "accept",
-    "refuse",
+    "make an offer",
+    "say yes",
+    "say no",
     "say goodbye",
 ];
+/// Each act as it is told once done, by act kind: what stands before and after
+/// the one it was done to.
+const DONE: [(&str, &str); 8] = [
+    ("said nothing", ""),
+    ("greeted", ""),
+    ("asked", ""),
+    ("told", " news"),
+    ("made", " an offer"),
+    ("said yes to", ""),
+    ("said no to", ""),
+    ("said goodbye to", ""),
+];
 /// The facts by fact kind, from kind 2.
-const FACTS: [&str; 5] = ["trust", "opinion", "economy", "culture", "polarization"];
+const FACTS: [&str; 5] = [
+    "social trust",
+    "opinion",
+    "economy",
+    "culture",
+    "polarization",
+];
 /// The participant kinds by kind code, from code 1.
 const KINDS: [&str; 4] = ["persona", "agent", "society", "world-body"];
+/// What the three scales of a relationship mean.
+const FEELINGS: &str = "How you feel about others (familiarity: 0 a stranger, 1000 as well \
+known as can be; trust and affinity: -1000 the most distrust or dislike, 0 neutral, 1000 the \
+most trust or liking)";
 
 /// The word of `code` in a table that starts at code `first`.
-fn word(words: &[&'static str], code: u16, first: u16) -> Result<&'static str, AgentDecisionError> {
+fn word<T: Copy>(words: &[T], code: u16, first: u16) -> Result<T, AgentDecisionError> {
     code.checked_sub(first)
         .and_then(|at| words.get(usize::from(at)))
         .copied()
@@ -41,17 +64,17 @@ fn word(words: &[&'static str], code: u16, first: u16) -> Result<&'static str, A
 }
 
 /// Writes `text` as quoted data that cannot end its own quotation or line.
+///
+/// The line and paragraph separators end a line though they are no control
+/// characters.
 fn quoted(text: &str) -> String {
     let mut output = String::from('"');
     for character in text.chars() {
         if matches!(character, '"' | '\\') {
             output.push('\\');
         }
-        output.push(if character.is_control() {
-            ' '
-        } else {
-            character
-        });
+        let breaks = character.is_control() || matches!(character, '\u{2028}' | '\u{2029}');
+        output.push(if breaks { ' ' } else { character });
     }
     output.push('"');
     output
@@ -172,34 +195,66 @@ impl Writer<'_> {
         }
     }
 
-    /// An act's arguments: its topic and the Tick of the act it answers.
-    fn details(&self, arguments: &[ContentValueV1]) -> String {
-        arguments.iter().fold(String::new(), |mut text, &argument| {
+    /// What the act of `actor` at Tick `at` was, where the content shows it.
+    fn asked(&self, actor: Option<EntityId>, at: i64) -> &'static str {
+        let observed = self.content.observations.observed.iter();
+        let shown = observed
+            .filter_map(|item| match item {
+                ObservedItemV1::Act {
+                    tick,
+                    actor: said,
+                    act,
+                    ..
+                } if actor == Some(*said) && u64::try_from(at) == Ok(*tick) => Some(act.kind),
+                _ => None,
+            })
+            .find_map(SpeechKindV1::from_code);
+        match shown {
+            Some(SpeechKindV1::Ask) => "question",
+            Some(SpeechKindV1::Offer) => "offer",
+            _ => "question or offer",
+        }
+    }
+
+    /// How `act` names the act of Tick `at` that it answers or returns.
+    fn returned(&self, act: &ContentActV1, at: i64) -> String {
+        let resident = Some(self.content.state.resident);
+        let to = act.target.and_then(ContentReferenceV1::entity);
+        let whose = if to == resident { "your" } else { "their" };
+        match SpeechKindV1::from_code(act.kind) {
+            Some(SpeechKindV1::Greet) => format!(" back ({whose} hello of Tick {at})"),
+            Some(SpeechKindV1::Leave) => format!(" in return ({whose} goodbye of Tick {at})"),
+            _ => {
+                let what = self.asked(to, at);
+                format!(", answering {whose} {what} of Tick {at}")
+            }
+        }
+    }
+
+    /// What an act says beyond who did what to whom.
+    fn details(&self, act: &ContentActV1) -> String {
+        let mut text = String::new();
+        for &argument in &act.arguments {
             let detail = match argument {
-                ContentValueV1::Code(code) => ["topic ", &self.topic(code)].concat(),
-                ContentValueV1::Integer(at) => format!("answering the act of Tick {at}"),
-                other => self.value(other),
+                ContentValueV1::Code(code) => [" about ", &self.topic(code)].concat(),
+                ContentValueV1::Integer(at) => self.returned(act, at),
+                other => [", ", &self.value(other)].concat(),
             };
-            text.push_str(", ");
             text.push_str(&detail);
-            text
-        })
+        }
+        if let Some(reference) = act.reference {
+            text.extend([", referring to ", self.party(reference)]);
+        }
+        text
     }
 
     fn act(&self, actor: &str, act: &ContentActV1) -> Result<String, AgentDecisionError> {
-        let verb = word(&ACTS, act.kind, 0)?;
-        let mut text = actor.to_owned();
+        let (verb, object) = word(&DONE, act.kind, 0)?;
+        let mut text = [actor, " ", verb].concat();
         if let Some(target) = act.target {
-            text.push_str(" -> ");
-            text.push_str(self.party(target));
+            text.extend([" ", self.party(target), object]);
         }
-        text.push_str(": ");
-        text.push_str(verb);
-        if let Some(reference) = act.reference {
-            text.push_str(", about ");
-            text.push_str(self.party(reference));
-        }
-        text.push_str(&self.details(&act.arguments));
+        text.push_str(&self.details(act));
         Ok(text)
     }
 
@@ -214,7 +269,7 @@ impl Writer<'_> {
             } => {
                 let fact = word(&FACTS, *kind, 2)?;
                 let (entity, value) = (self.who(*entity), decimal(*value));
-                Ok(format!("Tick {tick}, {entity}: {fact} {value}"))
+                Ok(format!("Tick {tick}, {entity}'s {fact} figure was {value}"))
             }
             ObservedItemV1::Fact { .. } => Err(INVALID),
             ObservedItemV1::Act {
@@ -278,7 +333,7 @@ impl Writer<'_> {
         relationships
             .map(|held| {
                 format!(
-                    "{}: familiarity {}, trust {}, affinity {}",
+                    "{}: familiarity {}, your trust in them {}, your affinity for them {}",
                     self.who(held.entity),
                     held.familiarity,
                     held.trust,
@@ -306,9 +361,9 @@ impl Writer<'_> {
         let name = self.name(self.content.state.resident);
         Ok([
             format!("You are {name}. It is Tick {tick}.\n"),
-            section("In the room", self.room()?),
+            section("Mentioned here", self.room()?),
             section("Your goals", self.goals()),
-            section("How you stand with others", self.relationships()),
+            section(FEELINGS, self.relationships()),
             section("What you remember, most important first", self.remembered()),
             section("What you noticed, oldest first", observed),
             section("What you did lately, oldest first", own),
@@ -317,32 +372,31 @@ impl Writer<'_> {
     }
 
     /// One target of an act, with its topics where the act takes one.
+    ///
+    /// Without a topic there is only one entry for an act and a target.
     fn target(
         &self,
+        verb: &str,
         entries: &[CatalogueEntryV1],
         labels: &[String],
         lists: &mut Vec<String>,
     ) -> Result<String, AgentDecisionError> {
-        let first = &entries[0];
-        let mut text = first
-            .act
-            .target
-            .map_or("", |target| self.party(target))
-            .to_owned();
-        if first.topic.is_none() {
-            text.push_str(&self.details(&first.act.arguments));
+        let target = entries[0].act.target;
+        let mut text = target.map_or("", |target| self.party(target)).to_owned();
+        if let [CatalogueEntryV1 { act, topic: None }] = entries {
+            let details = self.details(act);
+            if !details.is_empty() {
+                text.extend([": ", verb, &details]);
+            }
             return Ok(text);
         }
-        let topics: Vec<String> = entries
+        let topics = entries
             .iter()
             .map(|entry| {
-                let mut topic = entry
-                    .topic
-                    .map_or_else(String::new, |code| self.topic(code));
-                topic.push_str(&self.details(&entry.act.arguments));
-                topic
+                let code = entry.topic.ok_or(INVALID);
+                code.map(|code| [self.topic(code), self.details(&entry.act)].concat())
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let number = numbered(lists, listed(labels, &topics)?);
         Ok(format!("{text}, topic: list {number}"))
     }
@@ -355,13 +409,13 @@ impl Writer<'_> {
         lists: &mut Vec<String>,
     ) -> Result<String, AgentDecisionError> {
         let act = &entries[0].act;
-        let verb = word(&ACTS, act.kind, 0)?;
+        let verb = word(&OFFERED, act.kind, 0)?;
         if act.target.is_none() {
             return Ok(verb.to_owned());
         }
         let targets = entries
             .chunk_by(|left, right| left.act.target == right.act.target)
-            .map(|same| self.target(same, labels, lists))
+            .map(|same| self.target(verb, same, labels, lists))
             .collect::<Result<Vec<_>, _>>()?;
         let number = numbered(lists, listed(labels, &targets)?);
         Ok(format!("{verb}, whom: list {number}"))
@@ -399,7 +453,8 @@ pub fn renderer_code_hash() -> [u8; 32] {
 ///
 /// Returns [`AgentDecisionError::InvalidPromptContent`] for labels that do not
 /// hold exactly the codes of the content, a label table shorter than a list, a
-/// kind without a word or a fact that is no number.
+/// kind without a word, a fact that is no number or two entries without a topic
+/// for one act and target.
 pub fn render_prompt(
     content: &PromptContentV1,
     labels: &PromptLabelsV1,

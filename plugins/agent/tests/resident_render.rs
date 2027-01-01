@@ -24,7 +24,7 @@ const TEMPLATE: PromptTemplateV1<'static> = PromptTemplateV1 {
 
 const SITUATION: &str = r#"You are agent 1. It is Tick 14.
 
-In the room:
+Mentioned here:
 - agent 2
 - agent 3
 - society 1
@@ -34,44 +34,52 @@ Your goals:
 - "make a \"friend\"": progress 2
 - "rest \\ sleep": progress 0
 
-How you stand with others:
-- agent 2: familiarity 20, trust -5, affinity 10
+How you feel about others (familiarity: 0 a stranger, 1000 as well known as can be; trust and affinity: -1000 the most distrust or dislike, 0 neutral, 1000 the most trust or liking):
+- agent 2: familiarity 20, your trust in them -5, your affinity for them 10
 
 What you remember, most important first:
 - "talk": agent 2, you, "weather"
 - "news": society 1, 0.35
 
 What you noticed, oldest first:
-- Tick 1, society 1: trust 0.35
-- Tick 2, society 1: opinion -0.5
-- Tick 3, society 1: economy 2
-- Tick 4, society 1: culture 0
-- Tick 5, society 1: polarization -0.000001
-- Tick 6, agent 2 -> you: ask, topic "weather"
-- Tick 7, agent 3 -> you: accept, about society 1, topic "money", agent 2, true, answering the act of Tick 3
-- Tick 8, agent 2 -> you: tell news, topic "weather", saying "say \"hi\" now\\"
-- Tick 9, society 1: trust 10
-- Tick 10, society 1: opinion 12.000001
+- Tick 1, society 1's social trust figure was 0.35
+- Tick 2, society 1's opinion figure was -0.5
+- Tick 3, society 1's economy figure was 2
+- Tick 4, society 1's culture figure was 0
+- Tick 5, society 1's polarization figure was -0.000001
+- Tick 6, agent 2 asked you about "weather"
+- Tick 7, agent 3 said yes to you about "money", agent 2, true, answering your question or offer of Tick 3, referring to society 1
+- Tick 8, agent 2 made you an offer about "money", saying "say \"hi\" now\\ then "
+- Tick 9, society 1's social trust figure was 10
+- Tick 10, society 1's opinion figure was 12.000001
+- Tick 11, agent 3 greeted you back (your hello of Tick 1)
+- Tick 12, agent 2 said goodbye to you in return (your goodbye of Tick 4)
 
 What you did lately, oldest first:
-- you -> agent 3: greet
-- you -> agent 2: offer, topic "weather"
-- you -> agent 2: refuse, topic "weather", answering the act of Tick 2
-- you -> a person: say goodbye
-- you: do nothing
+- you greeted agent 3
+- you made agent 2 an offer about "weather"
+- you said no to agent 2 about "weather", answering their question or offer of Tick 2
+- you said goodbye to a person
+- you said nothing
+- you told agent 2 news about "money"
+- you asked agent 3 about "money"
+- you said yes to agent 2 about "weather", answering their question of Tick 6
+- you greeted agent 2 back (their hello of Tick 1)
 "#;
 
 const LISTING: &str = r#"
 What you can do now:
-A) do nothing
+A) say nothing for now
 B) greet, whom: list 1
 C) ask, whom: list 3
 D) tell news, whom: list 3
-E) accept, whom: list 5
-F) say goodbye, whom: list 6
+E) make an offer, whom: list 5
+F) say yes, whom: list 7
+G) say no, whom: list 9
+H) say goodbye, whom: list 10
 list 1:
 A) agent 2
-B) agent 3, answering the act of Tick 5
+B) agent 3: greet back (their hello of Tick 5)
 list 2:
 A) "weather"
 B) "money"
@@ -79,12 +87,21 @@ list 3:
 A) agent 2, topic: list 2
 B) agent 3, topic: list 2
 list 4:
-A) "money", answering the act of Tick 6
-B) "weather", answering the act of Tick 7
+A) "weather"
 list 5:
 A) agent 2, topic: list 4
 list 6:
+A) "weather", answering their question of Tick 6
+B) "money", answering their offer of Tick 8
+list 7:
+A) agent 2, topic: list 6
+list 8:
+A) "weather", answering their question of Tick 6
+list 9:
+A) agent 2, topic: list 8
+list 10:
 A) agent 2
+B) agent 3: say goodbye in return (their goodbye of Tick 5)
 "#;
 
 /// The entity whose 16 bytes count up from `start`.
@@ -200,14 +217,17 @@ fn observed() -> Vec<ObservedItemV1> {
         fact(5, 6, Integer(-1)),
         heard(6, a(), act(2, Some(r()), vec![Code(1)]), None),
         heard(7, b(), accept, None),
+        // A line and a paragraph separator end a line as a line feed does.
         heard(
             8,
             a(),
-            act(3, Some(r()), vec![Code(1)]),
-            Some("say \"hi\"\nnow\\"),
+            act(4, Some(r()), vec![Code(2)]),
+            Some("say \"hi\"\nnow\\\u{2028}then\u{2029}"),
         ),
         fact(9, 2, Integer(10_000_000)),
         fact(10, 3, Integer(12_000_001)),
+        heard(11, b(), act(1, Some(r()), vec![Integer(1)]), None),
+        heard(12, a(), act(7, Some(r()), vec![Integer(4)]), None),
     ]
 }
 
@@ -220,6 +240,10 @@ fn own_acts() -> Vec<PastActV1> {
         act(6, Some(a()), vec![Code(1), Integer(2)]),
         leave,
         act(0, None, Vec::new()),
+        act(3, Some(a()), vec![Code(2)]),
+        act(2, Some(b()), vec![Code(2)]),
+        act(5, Some(a()), vec![Code(1), Integer(6)]),
+        act(1, Some(a()), vec![Integer(1)]),
     ]
     .into_iter()
     .zip(1..)
@@ -239,19 +263,20 @@ const fn untopical(act: ContentActV1) -> CatalogueEntryV1 {
 }
 
 fn catalogue() -> Vec<CatalogueEntryV1> {
+    let answer = |kind, at, topic| CatalogueEntryV1 {
+        act: act(kind, Some(a()), vec![Integer(at)]),
+        topic: Some(topic),
+    };
     let mut entries = vec![
         untopical(act(0, None, Vec::new())),
         untopical(act(1, Some(a()), Vec::new())),
         untopical(act(1, Some(b()), vec![Integer(5)])),
+        offered(4, a(), 1),
+        answer(5, 6, 1),
+        answer(5, 8, 2),
+        answer(6, 6, 1),
         untopical(act(7, Some(a()), Vec::new())),
-        CatalogueEntryV1 {
-            act: act(5, Some(a()), vec![Integer(7)]),
-            topic: Some(1),
-        },
-        CatalogueEntryV1 {
-            act: act(5, Some(a()), vec![Integer(6)]),
-            topic: Some(2),
-        },
+        untopical(act(7, Some(b()), vec![Integer(5)])),
     ];
     for kind in [2, 3] {
         for target in [a(), b()] {
@@ -328,8 +353,8 @@ fn render(
 
 #[test]
 fn a_prompt_has_exactly_this_text() -> Result<(), AgentDecisionError> {
-    // The six acts of the first step take the whole of this table.
-    let prompt = render(&full(), 6)?;
+    // The eight acts of the first step take the whole of this table.
+    let prompt = render(&full(), 8)?;
     assert_eq!(prompt.listing(), LISTING);
     assert_eq!(
         prompt.text(),
@@ -341,7 +366,7 @@ fn a_prompt_has_exactly_this_text() -> Result<(), AgentDecisionError> {
 #[test]
 fn a_label_table_shorter_than_a_list_is_refused() -> Result<(), AgentDecisionError> {
     // The acts of the first step.
-    assert_eq!(render(&full(), 5), REFUSED);
+    assert_eq!(render(&full(), 7), REFUSED);
     // The targets of a greeting.
     let mut greetings = sections();
     greetings.catalogue = vec![
@@ -369,7 +394,7 @@ fn labels_that_are_not_those_of_the_content_are_refused() {
     let mut fewer = labels(&content);
     fewer.topics.remove(&2);
     for labels in [more, fewer] {
-        let refused = render_prompt(&content, &labels, 14, TEMPLATE, &table(6));
+        let refused = render_prompt(&content, &labels, 14, TEMPLATE, &table(8));
         assert_eq!(refused, REFUSED);
     }
 }
@@ -406,6 +431,18 @@ fn a_kind_without_a_word_is_refused() {
     }
     for sections in records {
         assert_eq!(render(&record(sections), 6), REFUSED);
+    }
+}
+
+#[test]
+fn an_act_and_target_have_one_entry_without_a_topic() {
+    let greet = |arguments| untopical(act(1, Some(a()), arguments));
+    let twice = vec![greet(Vec::new()), greet(vec![Integer(5)])];
+    let mixed = vec![offered(2, a(), 1), untopical(act(2, Some(a()), Vec::new()))];
+    for catalogue in [twice, mixed] {
+        let mut refused = sections();
+        refused.catalogue = catalogue;
+        assert_eq!(render(&record(refused), 8), REFUSED);
     }
 }
 

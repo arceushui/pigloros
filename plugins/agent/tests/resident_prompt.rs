@@ -142,11 +142,15 @@ fn state() -> StateRecordV1 {
 
 /// A fact about the society.
 fn fact(tick: u64, kind: u16, value: i64) -> ObservedItemV1 {
+    fact_of(s(), tick, kind, ContentValueV1::Integer(value))
+}
+
+const fn fact_of(entity: EntityId, tick: u64, kind: u16, value: ContentValueV1) -> ObservedItemV1 {
     ObservedItemV1::Fact {
         tick,
-        entity: s(),
+        entity,
         kind,
-        value: ContentValueV1::Integer(value),
+        value,
     }
 }
 
@@ -460,6 +464,98 @@ fn only_an_entry_with_a_tick_names_an_act_and_stand_ins_stay() {
 }
 
 #[test]
+fn the_latest_fact_is_kept_for_each_society_and_kind() {
+    let other = id(0xD8);
+    let participants = names(&[vec![
+        listed(r(), Agent),
+        listed(p(), Persona),
+        listed(a(), Agent),
+        listed(b(), Agent),
+        listed(c(), Agent),
+        listed(s(), Society),
+        listed(other, Society),
+        listed(w(), WorldBody),
+    ]]);
+    let integer = ContentValueV1::Integer;
+    let items = [
+        fact_of(s(), 5, 2, integer(1)),
+        fact_of(other, 6, 2, integer(2)),
+        fact_of(s(), 7, 3, integer(3)),
+    ];
+    let allowed = policy(2, 8);
+    let content = content_of(&town(), &participants, Some(&allowed), &items)
+        .test_ok()
+        .test_ok();
+    assert_eq!(content.sections().observations.observed, items);
+}
+
+#[test]
+fn the_entity_table_counts_every_place_that_names_an_entity() {
+    // Each of these is named in one place only, and `0x90` nowhere.
+    let mut sections = alone(7, Vec::new());
+    let table = &mut sections.observations.entities;
+    for entity in [p(), a(), b(), c(), s(), w()] {
+        table.push(named(entity, 2, "someone"));
+    }
+    sections.state.relationships = vec![RelationshipV1 {
+        entity: a(),
+        familiarity: 10,
+        trust: 0,
+        affinity: 0,
+    }];
+    // `B` is who the resident greeted, and `C` what that act refers to.
+    let mut greeting = content_act(1, b(), Vec::new());
+    greeting.reference = Some(ContentReferenceV1::Entity(c()));
+    sections.acts = vec![PastActV1 {
+        tick: 4,
+        act: greeting,
+    }];
+    // `0xD0` is who a fact is about, and `0xE0` its value.
+    sections.observations.observed = vec![fact_of(s(), 3, 2, ContentValueV1::Entity(w()))];
+    let rules = content_rules([r(), p(), a(), b(), c(), s(), w()].into(), [1].into());
+    let content = PromptContentV1::try_fitted(sections, &rules).test_ok();
+    let listed = [a(), b(), c(), s(), w()].map(|entity| named(entity, 2, "someone"));
+    let entities = &content.sections().observations.entities;
+    assert_eq!(entities[1..], listed);
+}
+
+#[test]
+fn a_topic_is_named_by_whichever_section_alone_holds_it() {
+    let mut sections = alone(7, vec![entry(4, 1)]);
+    sections
+        .observations
+        .entities
+        .push(named(a(), 2, "agent 2"));
+    sections.observations.observed = vec![heard(3, a(), 2, 2)];
+    sections.acts = vec![PastActV1 {
+        tick: 4,
+        act: content_act(3, a(), vec![ContentValueV1::Code(3)]),
+    }];
+    let wait = ContentActV1 {
+        kind: 0,
+        target: None,
+        reference: None,
+        arguments: Vec::new(),
+    };
+    sections.catalogue = vec![CatalogueEntryV1 {
+        act: wait,
+        topic: None,
+    }];
+    let rules = content_rules([r(), a()].into(), [1].into());
+    let content = PromptContentV1::try_new(sections, &rules).test_ok();
+    let room = PromptLabelsV1 {
+        topics: labels(&[(1, "art"), (2, "weather"), (3, "money"), (4, "rest")]),
+        goals: BTreeMap::new(),
+        memory_kinds: labels(&[(1, "met")]),
+    };
+    let picked = PromptLabelsV1::try_of(&content, &room).test_ok();
+    assert_eq!(
+        picked.topics,
+        labels(&[(2, "weather"), (3, "money"), (4, "rest")])
+    );
+}
+
+#[test]
 fn a_name_is_its_kind_and_the_next_number_of_that_kind_for_good() {
     let first = vec![
         listed(c(), Agent),
@@ -559,7 +655,7 @@ fn the_labels_of_a_request_are_those_of_the_codes_it_names() {
         .starts_with("You are agent 1. It is Tick 9.\n"));
     assert!(prompt
         .listing()
-        .contains("\"weather\", answering the act of Tick 3\n"));
+        .contains("\"weather\", answering their question of Tick 3\n"));
 }
 
 #[test]
