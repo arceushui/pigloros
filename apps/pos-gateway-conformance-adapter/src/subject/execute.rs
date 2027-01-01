@@ -814,8 +814,9 @@ async fn exchange_all(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        answer, bind_mode, compared, compose, entity, fixture_principal, keyed_gateway, provision_phase,
-        settled, stop_workers, store_host, AnswerV2, ScratchStore, Slots, WAIT_LIMIT,
+        answer, bind_mode, compared, compose, entity, fixture_principal, keyed_gateway,
+        provision_phase, settled, stop_workers, store_host, AnswerV2, ScratchStore, Slots,
+        WAIT_LIMIT,
     };
     use crate::subject::keyed_fixture::KeyedGatewayV1;
     use crate::subject::payload::{CaptureV2, CompositionV2, ExchangeV2};
