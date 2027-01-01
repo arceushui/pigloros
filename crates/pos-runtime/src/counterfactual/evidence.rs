@@ -24,7 +24,7 @@ use pos_conformance::counterfactual::{
     InterventionV1,
 };
 use pos_core::{
-    factual_artifact_digest, factual_event_schema_id, factual_output_content_digest, CoreError,
+    factual_artifact_digest, factual_node_schema_ids, factual_output_content_digest, CoreError,
     CounterfactualDependencyReadPortV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageCursorV1,
     DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1, EntityId, Event, EventId,
@@ -750,7 +750,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
         coordinate: &DependencyNodeCoordinateV1,
         event: &EventRowV1,
     ) -> Option<Hash> {
-        let schema_id = factual_event_schema_id(event.event_type.as_str());
+        let schema_id = coordinate.schema_id();
         let key = FactualNodeKeyV1 {
             tick: event.tick,
             scheduler_position: coordinate.scheduler_position(),
@@ -758,7 +758,8 @@ impl<'a> ForkEvidenceReadV1<'a> {
             output_ordinal: coordinate.output_ordinal(),
             schema_id,
         };
-        (coordinate.schema_id() == schema_id)
+        factual_node_schema_ids(event.event_type.as_str())
+            .any(|known| known == schema_id)
             .then(|| factual_artifact_digest(self.generation.fork, key, event.content))
     }
 

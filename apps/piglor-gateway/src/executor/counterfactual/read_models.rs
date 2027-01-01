@@ -18,6 +18,7 @@
 
 use std::{collections::BTreeMap, num::NonZeroU64};
 
+use pos_conformance::counterfactual::claim::CounterfactualClaimV1;
 use pos_core::{
     counterfactual_requests_timeline, ConsentAuthorityErrorV1, CoreError,
     CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, Event, GatewayModeBindingErrorV1,
@@ -34,7 +35,8 @@ use super::{
     records::{
         is_replay_claim, put_digest, put_opt, put_ulid, ClaimRecordV1, ConditionV1,
         CounterfactualKindV1, EnsembleRequestV1, EnsembleResultRecordV1, FailureV1, MemberResultV1,
-        MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1, TerminalMarkerV1,
+        MemberStateV1, ParentCutV1, ReplayTierV1, RequestedClaimV1, RoomRevisionRefV1,
+        TerminalMarkerV1,
     },
     timelines::CounterfactualTimelinesV1,
     worker::ensemble_state,
@@ -50,11 +52,6 @@ const INPUT_DELETED: &str = "input-deleted";
 const REVOKED: &str = "revoked";
 /// The code of a consent that is not found or not valid.
 const CONSENT_INVALID: &str = "consent-invalid";
-/// The tier of every admitted claim: only the mode's deterministic profile is
-/// admitted.
-const TIER: &str = "strict";
-/// What every admitted claim of that tier claims.
-const COUNTERFACTUAL_CLAIM: &str = "profile-recomputation";
 /// People's actions after the parent cut are left out.
 const PEOPLE_AFTER_CUT: &str = "absent";
 /// The domain of the provenance digest of a Fork and of an Ensemble.
@@ -274,6 +271,8 @@ struct ContentV1 {
 struct MemberV1 {
     condition: ConditionV1,
     replay_claim: RequestedClaimV1,
+    /// What the member claims.
+    claim: CounterfactualClaimV1,
     /// The digest of the member's disclosed result, once it has one.
     disclosed_digest: Option<[u8; 32]>,
     /// The state of the member's result, once it has one.
@@ -701,6 +700,7 @@ fn ended_member(
     MemberV1 {
         condition: content.condition,
         replay_claim: result_claim(requested, &result),
+        claim: result.labels.counterfactual_claim,
         disclosed_digest: Some(*blake3::hash(&result.disclosed_bytes()).as_bytes()),
         ended: Some(result.state),
         view: ForkMemberViewV1 {
@@ -710,7 +710,7 @@ fn ended_member(
             fork_generation: result.fork_generation,
             recomputed_through_tick: result.committed_through_tick,
             failure: result.failure,
-            counterfactual_claim: COUNTERFACTUAL_CLAIM,
+            counterfactual_claim: result.labels.counterfactual_claim.as_str(),
         },
     }
 }
@@ -753,10 +753,12 @@ fn running_progress(
     }
 }
 
-/// A member without a result: admitted until its Fork Timeline exists.
+/// A member without a result: admitted until its Fork Timeline exists. It
+/// claims what the tier of its claim's profile claims.
 fn open_member(
     host: &mut ErasureExecutionHostV1,
     requested: RequestedClaimV1,
+    claim: CounterfactualClaimV1,
     content: ContentMemberV1,
     child: Option<TimelineId>,
 ) -> Result<MemberV1, CounterfactualReadErrorV1> {
@@ -767,6 +769,7 @@ fn open_member(
     Ok(MemberV1 {
         condition: content.condition,
         replay_claim: requested,
+        claim,
         disclosed_digest: None,
         ended: None,
         view: ForkMemberViewV1 {
@@ -776,7 +779,7 @@ fn open_member(
             fork_generation: progress.map(|(generation, _)| generation),
             recomputed_through_tick: progress.map(|(_, tick)| tick),
             failure: None,
-            counterfactual_claim: COUNTERFACTUAL_CLAIM,
+            counterfactual_claim: claim.as_str(),
         },
     })
 }
@@ -934,6 +937,7 @@ fn read_resource(
     check_named_forks(timelines, query.claim_event_id, &results)?;
     let mut results = reported_results(kind, marker.is_some(), results);
     let requested = content.requested;
+    let tier = ReplayTierV1::of_profile(&record.profile_id);
     let members = content
         .members
         .into_iter()
@@ -943,7 +947,7 @@ fn read_resource(
                 Ok(ended_member(requested, content, result))
             } else {
                 let child = timelines.member(query.claim_event_id, member);
-                open_member(host, requested, content, child)
+                open_member(host, requested, tier.claim(), content, child)
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -966,7 +970,7 @@ fn read_resource(
             claim: record,
             mode_profile,
             replay_claim,
-            tier: TIER,
+            tier: tier.as_str(),
             people_after_cut: PEOPLE_AFTER_CUT,
             generation,
             provenance_digest,
@@ -1115,6 +1119,13 @@ pub fn read_ensemble_evidence(
         .iter()
         .map(|member| (member.replay_claim, member.disclosed_digest))
         .collect();
+    let counterfactual_claim = read
+        .members
+        .iter()
+        .map(|member| member.claim)
+        .max()
+        .unwrap_or_default()
+        .as_str();
     // Every condition has one Fork, so its index is the Fork's ordinal.
     let forks = read
         .members
@@ -1132,7 +1143,7 @@ pub fn read_ensemble_evidence(
         view: EnsembleViewV1 {
             resource: read.resource,
             state,
-            counterfactual_claim: COUNTERFACTUAL_CLAIM,
+            counterfactual_claim,
             forks,
         },
         entity: read.entity,

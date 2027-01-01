@@ -260,6 +260,8 @@ FACTUAL_RULES = (
     ("pos.factual.external-ingress", EXOGENOUS),
     ("pos.factual.fold-checkpoint", ENDOGENOUS),
     ("pos.factual.fold-history", ENDOGENOUS),
+    ("pos.factual.provider-request", ENDOGENOUS),
+    ("pos.factual.provider-response-deferred", ENDOGENOUS),
 )
 RULE_CLASS = dict(FACTUAL_RULES)
 SCHEDULED_AI_DRIVER = 2  # `ingress_tag`
@@ -967,10 +969,10 @@ def self_test() -> None:
         "fixture_authority_public_key_hex"
     ]:
         raise SystemExit("the TPS1 trust root is not the DFA1 fixture authority key")
-    # The classification bundle: nine `[rule, 1, class]`, external ingress ExogenousFrozen.
+    # The classification bundle: eleven `[rule, 1, class]`, external ingress ExogenousFrozen.
     bundle = decode(classification_bundle_bytes())[0]
     ingress = ["pos.factual.external-ingress", 1, EXOGENOUS]
-    if len(bundle) != 9 or ingress not in bundle or bundle != sorted(bundle):
+    if len(bundle) != 11 or ingress not in bundle or bundle != sorted(bundle):
         raise SystemExit("the classification bundle is wrong")
     # Owner ids are `plugin:` and 64 lowercase hex digits, one per Driver.
     owners = [owner for owner, *_ in lanes()]
