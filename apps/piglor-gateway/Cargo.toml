@@ -55,7 +55,7 @@ serde_json = { workspace = true }
 ciborium = { workspace = true }
 thiserror = { workspace = true }
 ulid = { workspace = true }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
 blake3 = { workspace = true }

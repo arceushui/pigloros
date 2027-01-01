@@ -3,8 +3,10 @@
 //! the next start.
 
 use std::collections::BTreeSet;
+use std::future::poll_fn;
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::time::Duration;
 
 use pos_core::{
@@ -21,7 +23,7 @@ use pos_resident_keys::{
     check_start, resident_start_query, ResidentFileStateV1, ResidentStartLeftV1,
     ResidentStartPlanV1,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
 use tokio::net::UnixStream;
 
 use super::{wire, InferencePlacesV1, ProvenanceClosedV1};
@@ -176,20 +178,36 @@ impl LinkV1 {
         })
         .await
         .flatten()?;
-        self.stream.write_all(&frame).await.ok()
+        let mut rest = frame.as_slice();
+        while !rest.is_empty() {
+            let written = poll_fn(|context| Pin::new(&mut self.stream).poll_write(context, rest))
+                .await
+                .ok()?;
+            rest = rest.get(written..)?;
+        }
+        Some(())
+    }
+
+    /// The next `length` bytes. None if the connection ends first.
+    async fn received(&mut self, length: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; length];
+        let mut buffer = ReadBuf::new(&mut bytes);
+        while buffer.remaining() > 0 {
+            let room = buffer.remaining();
+            poll_fn(|context| Pin::new(&mut self.stream).poll_read(context, &mut buffer))
+                .await
+                .ok()?;
+            if buffer.remaining() == room {
+                return None;
+            }
+        }
+        Some(bytes)
     }
 
     async fn answer(&mut self) -> Option<Answer> {
-        let mut prefix = [0; 4];
-        self.stream.read_exact(&mut prefix).await.ok()?;
+        let prefix: [u8; 4] = self.received(4).await?.try_into().ok()?;
         let length = resident_channel_frame_length_v1(prefix).ok()?;
-        let mut document = Vec::new();
-        // A document that the connection cuts short is malformed.
-        (&mut self.stream)
-            .take(length as u64)
-            .read_to_end(&mut document)
-            .await
-            .ok()?;
+        let document = self.received(length).await?;
         aside(move || Answer::from_bytes(&document).ok())
             .await
             .flatten()
