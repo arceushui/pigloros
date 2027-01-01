@@ -19,6 +19,7 @@ use crate::{
     operation::{CreateReplayOperation, OperationAuthority, ReadReplayOperation},
     problem::{ProblemCodeV1, ProblemV1},
     revision::canonical_ulid,
+    subject_export::route::AbandonOnDropV1,
     Gateway,
 };
 
@@ -222,16 +223,19 @@ pub(crate) async fn create_replay_route(
         Err(error) => return error.into_response(),
     };
     let gateway = gateway.clone();
-    tokio::spawn(async move {
-        gateway
-            .create_replay(permit, &idempotency_key, request, served)
+    // Set when this request is dropped, which ends its build.
+    let abandoned = AbandonOnDropV1::default();
+    let flag = abandoned.flag();
+    let settled = tokio::spawn(async move {
+        Box::pin(gateway.create_replay_unless(permit, &idempotency_key, request, served, &flag))
             .await
     })
-    .await
-    .unwrap_or_else(|_| Err(CounterfactualErrorV1::Internal.into()))
-    .map_or_else(replay_problem, |receipt| {
-        (StatusCode::ACCEPTED, Json(receipt_json(&receipt))).into_response()
-    })
+    .await;
+    settled
+        .unwrap_or_else(|_| Err(CounterfactualErrorV1::Internal.into()))
+        .map_or_else(replay_problem, |receipt| {
+            (StatusCode::ACCEPTED, Json(receipt_json(&receipt))).into_response()
+        })
 }
 
 /// `GET /v1/replays/{replay_id}`: read one Replay under the permit of its

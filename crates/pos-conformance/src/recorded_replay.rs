@@ -66,9 +66,9 @@
 //!
 //! # One stored result
 //!
-//! [`execute_export_replay_v1`](crate::execute_export_replay_v1) takes the
-//! same steps over the full logical history of an exported Timeline, compares
-//! the published form of the result with one stored value and, when they are
+//! [`seal_export_replay_v1`](crate::seal_export_replay_v1) takes the same
+//! steps over the full logical history of an exported Timeline, compares the
+//! published form of the result with one stored value and, when they are
 //! equal, the digest of the history with another. Its host can stop it.
 //!
 //! [`preflight_verification_v1`]: crate::preflight_verification_v1

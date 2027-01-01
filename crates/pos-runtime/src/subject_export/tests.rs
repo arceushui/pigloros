@@ -1723,8 +1723,8 @@ fn the_export_constants_have_their_adr_142_values() {
     assert_eq!(MAX_EXPORT_MEMBERS_V1, 1_024);
     assert_eq!(MAX_EXPORT_DATA_MEMBERS_V1, 1_023);
     assert_eq!(MAX_EXPORT_MEMBER_BYTES_V1, 8_388_608);
-    assert_eq!(MAX_EXPORT_BYTES_V1, 8_388_608);
-    assert_eq!(MAX_EXPORT_READ_BYTES_V1, 8_388_608);
+    assert_eq!(MAX_EXPORT_BYTES_V1, 16_777_216);
+    assert_eq!(MAX_EXPORT_READ_BYTES_V1, 16_777_216);
     assert_eq!(EXPORT_READ_EVENT_OVERHEAD_V1, 64);
     assert_eq!(MAX_EXPORT_MANIFEST_BYTES_V1, 262_144);
     assert_eq!(MAX_EXPORT_MODE_PROFILES_V1, 64);
@@ -1837,7 +1837,7 @@ fn an_ensemble_row_is_withheld_by_type_or_else_disclosed_by_its_record() {
         store_event(2, actor(), "consent.granted.v1"),
         store_event(3, actor(), "note.other"),
     ];
-    let rows = ok(export_ensemble_rows_v1(&events, 3, &disclose_kept));
+    let rows = ok(export_ensemble_rows_from_v1(&events, 1, &disclose_kept));
     let kept = disclosed(1, "note.kept", &[1]);
     assert_eq!(
         rows,
@@ -1851,8 +1851,14 @@ fn an_ensemble_row_is_withheld_by_type_or_else_disclosed_by_its_record() {
 
 #[test]
 fn ensemble_rows_need_contiguous_sequences_up_to_the_head_and_a_record() {
-    let rows =
-        |events: &[Event], head| export_ensemble_rows_v1(events, head, &disclose_kept).map(|_| ());
+    let rows = |events: &[Event], head| {
+        export_ensemble_rows_from_v1(events, 1, &disclose_kept).and_then(|rows| {
+            let root = ensemble_member().timeline_id;
+            let mut writer = ExportMemberWriterV1::ensemble(root, actor(), head, false);
+            writer.push_ensemble_rows(&rows);
+            writer.finish().map(|_| ())
+        })
+    };
     let first = store_event(1, actor(), "note.kept");
     let third = store_event(3, actor(), "note.kept");
     assert_eq!(rows(&[first.clone(), third], 2), INVALID);
@@ -1910,4 +1916,65 @@ fn a_manifest_holds_one_ensemble_row_after_the_revisions() {
         with(|manifest| manifest.members[2].fact = SubjectExportMemberFactV1::RevisionPresent),
         INVALID
     );
+}
+
+#[test]
+fn a_kept_buffer_grows_into_a_new_one_only_when_it_is_full() {
+    let mut kept = Zeroizing::default();
+    let mut capacities = Vec::new();
+    for bytes in [&[1, 2, 3][..], &[4], &[5, 6], &[7; 10]] {
+        export_extend_wiped(&mut kept, bytes);
+        capacities.push(kept.capacity());
+    }
+    assert_eq!(capacities, [3, 6, 6, 16]);
+    assert_eq!(kept.len(), 16);
+    assert_eq!(kept.get(..6), Some(&[1, 2, 3, 4, 5, 6][..]));
+}
+
+#[test]
+fn a_member_written_in_parts_is_the_encoded_member() {
+    let bytes = bytes_of("exe2-root");
+    let member = ok(decode_export_events_member_v1(&bytes, actor()));
+    let head = ExportEventsHeadV1 {
+        timeline_id: member.timeline_id,
+        actor_owned: member.actor_owned,
+        fork: member.fork,
+    };
+    let rows = ok(u64::try_from(member.rows.len()));
+    for keep_bytes in [true, false] {
+        let mut writer = ExportMemberWriterV1::events(head, actor(), rows, keep_bytes);
+        assert_eq!(writer.next_position(), 1);
+        for row in &member.rows {
+            writer.push_event_rows(std::slice::from_ref(row));
+        }
+        assert_eq!(writer.next_position(), rows + 1);
+        assert_eq!(writer.size(), bytes.len());
+        let written = ok(writer.finish());
+        assert_eq!(written.digest, export_member_digest_v1(&bytes));
+        assert_eq!(written.byte_size, ok(u64::try_from(bytes.len())));
+        assert!(written.withheld);
+        assert_eq!(
+            written.bytes,
+            keep_bytes.then(|| Zeroizing::new(bytes.clone()))
+        );
+    }
+
+    let kept_only = ExportMemberWriterV1::events(head, actor(), 0, false);
+    assert!(!ok(kept_only.finish()).withheld);
+
+    let bytes = bytes_of("exc1-root");
+    let member = ok(decode_export_ensemble_member_v1(&bytes, actor()));
+    let rows = ok(u64::try_from(member.rows.len()));
+    let mut writer = ExportMemberWriterV1::ensemble(member.timeline_id, actor(), rows, false);
+    for row in &member.rows {
+        writer.push_ensemble_rows(std::slice::from_ref(row));
+    }
+    assert_eq!(ok(writer.finish()).digest, export_member_digest_v1(&bytes));
+
+    let root = member.timeline_id;
+    let mut writer = ExportMemberWriterV1::ensemble(root, actor(), 1, false);
+    writer.push_ensemble_rows(&[ExportEnsembleRowV1::Withheld(
+        ExportEnsembleWithheldV1::NotExported,
+    )]);
+    assert!(ok(writer.finish()).withheld);
 }

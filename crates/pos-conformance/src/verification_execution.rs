@@ -339,7 +339,8 @@ pub fn rebuild_projections(
     ancestry: Option<&[TimelineMeta]>,
     events: &[Event],
 ) -> Result<HashMap<String, StateRegistry>, Refusal> {
-    fold_history(projections, timeline, events, |_| true);
+    projections.clear_state();
+    projections.fold_events(timeline, events);
     fenced_snapshot(projections, timeline, ancestry).map_err(|_| missing(claim))
 }
 
@@ -359,25 +360,6 @@ pub(crate) fn fenced_snapshot(
         .and_then(|()| projections.state_snapshot(timeline))
 }
 
-/// Clear `projections` and fold `events` into it, asking `may_continue`
-/// about each Event before it is folded; `false` when it said no and the fold
-/// stopped there.
-pub(crate) fn fold_history(
-    projections: &mut ProjectionRegistry,
-    timeline: TimelineId,
-    events: &[Event],
-    mut may_continue: impl FnMut(&Event) -> bool,
-) -> bool {
-    projections.clear_state();
-    for event in events {
-        if !may_continue(event) {
-            return false;
-        }
-        projections.fold_events(timeline, std::slice::from_ref(event));
-    }
-    true
-}
-
 /// The authoritative stream of `events` and their Projection `snapshot`,
 /// addressed by `timeline_id`; `event_id` gives the Event id bytes the
 /// identity digest covers.
@@ -391,22 +373,31 @@ pub fn authoritative_stream<S: std::hash::BuildHasher>(
     snapshot: &HashMap<String, StateRegistry, S>,
     event_id: impl Fn(&Event) -> [u8; 16],
 ) -> Result<AuthoritativeStreamV1, CoreError> {
+    checkpoint_digest(snapshot).map(|checkpoint| AuthoritativeStreamV1 {
+        events: events
+            .iter()
+            .map(|event| compared_event(timeline_id, event_id(event), event))
+            .collect(),
+        checkpoints: BTreeMap::from([(checkpoint_coordinate(timeline_id, events), checkpoint)]),
+        ..AuthoritativeStreamV1::default()
+    })
+}
+
+/// The digest of one Projection `snapshot`.
+///
+/// # Errors
+/// Returns the codec error when the Snapshot cannot be encoded as canonical
+/// CBOR.
+pub(crate) fn checkpoint_digest<S: std::hash::BuildHasher>(
+    snapshot: &HashMap<String, StateRegistry, S>,
+) -> Result<CheckpointDigestV1, CoreError> {
     pos_crypto::canonical::encode(snapshot).map(|bytes| {
         let bytes = bytes.as_slice();
         let mut digest = domain_hasher(CHECKPOINT_DOMAIN_V1);
         digest.update(bytes);
-        let coordinate = checkpoint_coordinate(timeline_id, events);
-        let checkpoint = CheckpointDigestV1 {
+        CheckpointDigestV1 {
             digest: *digest.finalize().as_bytes(),
             size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        };
-        AuthoritativeStreamV1 {
-            events: events
-                .iter()
-                .map(|event| compared_event(timeline_id, event_id(event), event))
-                .collect(),
-            checkpoints: BTreeMap::from([(coordinate, checkpoint)]),
-            ..AuthoritativeStreamV1::default()
         }
     })
 }
@@ -428,6 +419,22 @@ fn compared_event(
     event_id: [u8; 16],
     event: &Event,
 ) -> (TimelinePositionV1, ComparedEventV1) {
+    let position = TimelinePositionV1 {
+        timeline_id,
+        seq: event.seq.as_u64(),
+    };
+    let (identity, schema) = event_marks(event_id, event);
+    let compared = ComparedEventV1 {
+        tick: 0,
+        identity,
+        schema,
+        payload: event.payload.as_slice().to_vec(),
+    };
+    (position, compared)
+}
+
+/// The identity and schema digests of one compared Event.
+fn event_marks(event_id: [u8; 16], event: &Event) -> ([u8; 32], [u8; 32]) {
     let event_type = event.event_type.as_str().as_bytes();
     let mut identity = domain_hasher(EVENT_IDENTITY_DOMAIN_V1);
     identity.update(&event_id);
@@ -437,39 +444,69 @@ fn compared_event(
     schema.update(event_type);
     schema.update(&[0]);
     schema.update(&event.schema_version.as_u32().to_be_bytes());
-    let position = TimelinePositionV1 {
-        timeline_id,
-        seq: event.seq.as_u64(),
-    };
-    let compared = ComparedEventV1 {
-        tick: 0,
-        identity: *identity.finalize().as_bytes(),
-        schema: *schema.finalize().as_bytes(),
-        payload: event.payload.as_slice().to_vec(),
-    };
-    (position, compared)
+    (
+        *identity.finalize().as_bytes(),
+        *schema.finalize().as_bytes(),
+    )
+}
+
+/// The authoritative result digest, taken one Event at a time.
+pub(crate) struct ResultDigestV1(blake3::Hasher);
+
+impl ResultDigestV1 {
+    /// The digest of a result of `events` Events, before the first one.
+    pub(crate) fn new(events: usize) -> Self {
+        let mut digest = domain_hasher(AUTHORITATIVE_RESULT_DOMAIN_V1);
+        digest.update(&count(events));
+        Self(digest)
+    }
+
+    /// Add the Event `event` of the Timeline `timeline_id`, under its own id.
+    pub(crate) fn event(&mut self, timeline_id: [u8; 16], event: &Event) {
+        let (identity, schema) = event_marks(event.id.inner().to_bytes(), event);
+        let position = TimelinePositionV1 {
+            timeline_id,
+            seq: event.seq.as_u64(),
+        };
+        self.compared(position, identity, schema, event.payload.as_slice());
+    }
+
+    fn compared(
+        &mut self,
+        position: TimelinePositionV1,
+        identity: [u8; 32],
+        schema: [u8; 32],
+        payload: &[u8],
+    ) {
+        self.0.update(&position.timeline_id);
+        self.0.update(&position.seq.to_be_bytes());
+        self.0.update(&identity);
+        self.0.update(&schema);
+        self.0.update(blake3::hash(payload).as_bytes());
+    }
+
+    /// The digest, with the checkpoints and typed failures of `actual`.
+    pub(crate) fn finish(mut self, actual: &AuthoritativeStreamV1) -> [u8; 32] {
+        let digest = &mut self.0;
+        digest.update(&count(actual.checkpoints.len()));
+        for (coordinate, checkpoint) in &actual.checkpoints {
+            digest.update(&coordinate.timeline_id);
+            digest.update(&coordinate.fold_cursor.to_be_bytes());
+            digest.update(&coordinate.tick.to_be_bytes());
+            digest.update(&checkpoint.digest);
+            digest.update(&checkpoint.size.to_be_bytes());
+        }
+        digest_typed_failures(digest, actual);
+        *self.0.finalize().as_bytes()
+    }
 }
 
 pub(crate) fn authoritative_result_digest(actual: &AuthoritativeStreamV1) -> [u8; 32] {
-    let mut digest = domain_hasher(AUTHORITATIVE_RESULT_DOMAIN_V1);
-    digest.update(&count(actual.events.len()));
+    let mut digest = ResultDigestV1::new(actual.events.len());
     for (position, event) in &actual.events {
-        digest.update(&position.timeline_id);
-        digest.update(&position.seq.to_be_bytes());
-        digest.update(&event.identity);
-        digest.update(&event.schema);
-        digest.update(blake3::hash(&event.payload).as_bytes());
+        digest.compared(*position, event.identity, event.schema, &event.payload);
     }
-    digest.update(&count(actual.checkpoints.len()));
-    for (coordinate, checkpoint) in &actual.checkpoints {
-        digest.update(&coordinate.timeline_id);
-        digest.update(&coordinate.fold_cursor.to_be_bytes());
-        digest.update(&coordinate.tick.to_be_bytes());
-        digest.update(&checkpoint.digest);
-        digest.update(&checkpoint.size.to_be_bytes());
-    }
-    digest_typed_failures(&mut digest, actual);
-    *digest.finalize().as_bytes()
+    digest.finish(actual)
 }
 
 /// Append the typed-failure count and each typed failure's coordinate and

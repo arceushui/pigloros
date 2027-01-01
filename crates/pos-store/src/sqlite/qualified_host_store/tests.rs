@@ -38,6 +38,7 @@ use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
 use crate::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
+use crate::person_seal::PersonKeyAtV1;
 #[cfg(target_os = "linux")]
 use crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1;
 use crate::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
@@ -216,6 +217,22 @@ fn an_owner_signing_store_takes_no_consent_grant_through_the_view() -> TestResul
     ));
     assert!(view.list_timelines()?.is_empty());
     view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_view_names_the_key_of_an_owned_timeline() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let gate = Arc::new(pos_core::ErasureContainmentGateV1::new_test_open());
+    view.bind_erasure_gate(Arc::clone(&gate))?;
+    let person = EntityId::new();
+    let meta = TimelineMeta::root_owned("owned", person);
+    let owned = view.create_timeline_with_meta(meta)?.id();
+    let permit = gate.host_timeline_read_permit();
+    let key = view.timeline_person_key(&permit, owned)?;
+    assert_eq!(key, Some(PersonKeyAtV1 { person, epoch: 1 }));
+    view.close().map_err(|_| "close")?;
     Ok(())
 }
 

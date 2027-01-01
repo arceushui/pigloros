@@ -1,27 +1,29 @@
 //! Export seals, `EXP1` and the manifest signature on a bound in-memory host.
 
 use pos_conformance::draft_execution_profile_bytes_v1;
-use std::{num::NonZeroU64, time::Duration};
+use std::time::Duration;
 
 use pos_core::{
-    subject_exports_timeline, ConsentAuthorityErrorV1, ExportSealErasureHostV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, Seq,
+    store::EventStore as _, subject_exports_timeline, CanonicalBytes, ConsentAuthorityErrorV1,
+    EventDraft, ExportSealErasureHostV1, Kind, Seq, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
     encode_export_claim_v2, export_claim_entity_v1, export_manifest_digest_v2,
     export_manifest_signature_payload_v1, export_member_digest_v1, export_record_digest_v1,
-    subject_export_claim_key_v1, ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV2,
-    ExportExpectedFormV1, ExportManifestRowV1, ExportReplayRecordsV1, SubjectExportClassV1,
-    SubjectExportMemberFactV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    subject_export_claim_key_v1, ExportClaimV2, ExportExpectedFormV1, ExportReplayRecordsV1,
+    SubjectExportClassV1, SubjectExportMemberFactV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 
 use super::super::tests::{
     admit_export, append_export_event, claim_of, export_admission_of, export_host, export_ok,
     exports_events, fresh_export_commit, member_bytes_of, owned_root, raw_claim, read_export_page,
-    refusal_text, MustV1, EVENTS, PRINCIPAL,
+    refusal_text, seeded_export_host, MustV1, EVENTS, PRINCIPAL,
 };
-use super::super::{is_export_results_root, sign_export_page, AdmittedExportV1, ExportAdmissionV1};
+use super::super::{
+    is_export_results_root, pin_new_export, pins::ExportRowIdV1, sign_export_page,
+    AdmittedExportV1, ExportAdmissionV1, ExportPinV1,
+};
 use super::*;
 use crate::export_signer::serve_export_signer;
 
@@ -281,33 +283,116 @@ fn a_fork_folds_its_inherited_events() {
     assert_eq!(counted, Some((1, ExportExpectedFormV1::Plain)));
 }
 
+/// Fold every Timeline of `build` on this thread.
+fn folded_of(
+    host: &mut ErasureExecutionHostV1,
+    build: &mut ExportBuildV1,
+) -> ExportResult<FoldedExportV1> {
+    let mut fold = plan_export_fold(build)?;
+    loop {
+        let next = fold.next_timeline()?;
+        let Some(mut timeline) = next else { break };
+        loop {
+            let step = export_fold_step(host, &mut timeline, &fold.context())?;
+            fold.count(step);
+            match step.progress {
+                ExportFoldProgressV1::More => {}
+                ExportFoldProgressV1::Folded => {
+                    let ended = fold.ending(timeline).end()?;
+                    fold.add(ended);
+                    break;
+                }
+                ExportFoldProgressV1::Skipped(reason) => {
+                    fold.skip(timeline.timeline(), reason);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(fold.into_folded())
+}
+
+/// The ancestor is another person's root. While its key waits for its
+/// destruction at the pin, the store freezes the Fork with it, so the Fork's
+/// member is not read and has neither a result nor a skip.
 #[test]
-fn a_fork_of_an_unavailable_ancestor_has_no_result() {
+fn a_fork_of_an_ancestor_with_a_pending_key_is_a_frozen_member() {
+    for pending in [false, true] {
+        let directory = tempfile::tempdir().must();
+        let (actor, other) = (EntityId::new(), EntityId::new());
+        let (mut host, fork) = seeded_export_host(&directory, |store| {
+            let meta = TimelineMeta::root_owned("r", other);
+            let root = store.create_timeline_with_meta(meta).must().id();
+            let payload = CanonicalBytes::from_vec(vec![1]);
+            let draft = EventDraft::new(other, Kind::new("note"), payload);
+            store.append(root, &[draft]).must();
+            let at = Seq::from_u64(1);
+            let meta = TimelineMeta::forked_from_owned(root, at, "f", actor);
+            store.create_timeline_with_meta(meta).must().id()
+        });
+        host.assign_test_person_key(actor).must();
+        host.assign_test_person_key(other).must();
+        if pending {
+            host.pend_test_person_key(other).must();
+        }
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let admission = sealing(ExportLimitsV1::SERVED);
+        let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+        let mut build = match export_ok(pinned).must() {
+            ExportPinV1::Build(new) => Some(new.build),
+            ExportPinV1::Retried(_) => None,
+        }
+        .ok_or("a fresh request builds")
+        .must();
+        while !export_ok(build.step(&mut host)).must() {}
+        let folded = export_ok(folded_of(&mut host, &mut build)).must();
+        let frozen = build.members().iter().any(|member| {
+            member.row.source == ExportDataSourceV1::Timeline(fork)
+                && member.row.fact == SubjectExportMemberFactV1::TimelineFrozen
+        });
+        let results: Vec<_> = folded
+            .results
+            .iter()
+            .map(|result| (result.timeline_id, result.event_count))
+            .collect();
+        let expected = if pending { Vec::new() } else { vec![(fork, 1)] };
+        assert_eq!(
+            (frozen, results, folded.skipped),
+            (pending, expected, Vec::new())
+        );
+    }
+}
+
+/// A pinned ancestor row that is not readable gives its Fork no result. No
+/// store answers so beside a readable Fork, so the row is changed after the
+/// pin.
+#[test]
+fn a_fork_over_an_unreadable_pinned_ancestor_is_skipped() {
     let actor = EntityId::new();
     let mut host = keyed_host(actor);
     let root = owned_root(&mut host, actor, 1);
     let fork = fork_at_head(&mut host, root);
-    let meta = host
-        .read_sender()
-        .must()
-        .fork_ancestry(fork)
-        .must()
-        .remove(0);
-    let read = ExportMemberReadBackV1 {
-        meta,
-        events: Vec::new(),
-    };
-    let scope = FoldScopeV1 {
-        actor,
-        reads: BTreeMap::new(),
-        unavailable: BTreeSet::from([root]),
-    };
-    let mut budget = ExportReadBudgetV1 {
-        deadline: Instant::now(),
-        remaining_read_bytes: 0,
-    };
-    let folded = export_ok(fold_timeline(&mut host, &scope, &read, &mut budget)).must();
-    assert_eq!(folded, Err(ExportSkipReasonV1::AncestorUnreadable));
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+    let mut build = match export_ok(pinned).must() {
+        ExportPinV1::Build(new) => Some(new.build),
+        ExportPinV1::Retried(_) => None,
+    }
+    .ok_or("a fresh request builds")
+    .must();
+    while !export_ok(build.step(&mut host)).must() {}
+    build.freeze_pinned_row(ExportRowIdV1::Timeline(root));
+    let folded = export_ok(folded_of(&mut host, &mut build)).must();
+    let mut expected = [root, fork].map(|timeline_id| ExportSkippedTimelineV1 {
+        timeline_id,
+        reason: ExportSkipReasonV1::AncestorUnreadable,
+    });
+    expected.sort_by_key(|skipped| skipped.timeline_id);
+    assert_eq!(
+        (folded.results.len(), folded.skipped),
+        (0, expected.to_vec())
+    );
 }
 
 /// An erased seal leaves `EXP1` without shared inputs or records.
@@ -369,52 +454,11 @@ fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1)
 
 #[test]
 fn a_claim_of_too_many_members_takes_no_seal() {
-    let actor = EntityId::new();
-    let member = export_built_member(TimelineId::new());
-    let pinned = |count: usize, revisions: u64| {
-        let revisions = (1..=revisions)
-            .filter_map(NonZeroU64::new)
-            .map(|revision| ExportClaimRevisionV1 {
-                key: GatewayRevisionKeyV1::new(
-                    GatewayRevisionKindV1::Preference,
-                    [3; 16],
-                    revision,
-                ),
-                available_at_creation: true,
-            })
-            .collect();
-        let timelines = (0..count)
-            .map(|_| ExportClaimTimelineV1 {
-                timeline_id: TimelineId::new(),
-                local_head: 0,
-                available_at_creation: true,
-            })
-            .collect();
-        claim_of(actor, timelines, revisions)
-    };
-    let built = [member];
-    assert!(export_can_seal(&pinned(1_022, 0), &built));
-    assert!(export_can_seal(&pinned(1_021, 1), &built));
-    assert!(!export_can_seal(&pinned(1_023, 0), &built));
-    assert!(!export_can_seal(&pinned(1_022, 1), &built));
-    assert!(!export_can_seal(&pinned(1, 0), &[]));
-}
-
-/// A readable `events` member of `timeline_id`.
-fn export_built_member(timeline_id: TimelineId) -> BuiltExportMemberV1 {
-    BuiltExportMemberV1 {
-        row: ExportManifestRowV1 {
-            source: ExportDataSourceV1::Timeline(timeline_id),
-            fact: SubjectExportMemberFactV1::TimelineReadable,
-            content: None,
-        },
-        bytes: None,
-        epoch: None,
-        read: Some(ExportMemberReadBackV1 {
-            meta: TimelineMeta::root_owned("t", EntityId::new()),
-            events: Vec::new(),
-        }),
-    }
+    assert!(export_can_seal(1_022, 0, true));
+    assert!(export_can_seal(1_021, 1, true));
+    assert!(!export_can_seal(1_023, 0, true));
+    assert!(!export_can_seal(1_022, 1, true));
+    assert!(!export_can_seal(1, 0, false));
 }
 
 #[test]
@@ -442,8 +486,8 @@ fn a_fold_without_a_result_skips_its_timeline_or_fails() {
     let skip = |error| export_ok(export_fold_skip(&error)).must();
     assert_eq!(skip(Error::Stopped), ExportSkipReasonV1::PastLimit);
     assert_eq!(
-        skip(Error::Unavailable),
-        ExportSkipReasonV1::AncestorUnreadable
+        refusal_text(export_fold_skip(&Error::Unavailable)),
+        "Store(ErasureContainmentUnavailable)"
     );
     let encoding = Error::Encoding(CoreError::CanonicalCborSerialization("x".to_owned()));
     for error in [Error::NonCanonicalOrder, encoding] {
@@ -638,4 +682,76 @@ fn a_list_head_grows_at_the_cbor_boundaries() {
         .map(export_list_head)
         .collect();
     assert_eq!(heads, [1, 1, 2, 2, 3]);
+}
+
+/// A fold step that was never run, for a full queue or a passed command
+/// deadline, ends the folding; one that ran answers as it did.
+#[test]
+fn a_fold_step_that_did_not_run_is_told_apart_from_one_that_ran() {
+    for error in [
+        StoreExecutorError::Saturated,
+        StoreExecutorError::DeadlineExceeded,
+    ] {
+        let not_run = export_ok(queued_export_step::<u8>(Err(error))).must();
+        assert_eq!(not_run, None);
+    }
+    assert_eq!(export_ok(queued_export_step(Ok(Ok(7_u8)))).must(), Some(7));
+    let refused = queued_export_step::<u8>(Ok(Err(SubjectExportFailureV1::Internal)));
+    assert_eq!(refusal_text(refused), "Internal");
+}
+
+/// The pin step of a fresh request.
+fn pinned_new(host: &mut ErasureExecutionHostV1, actor: EntityId) -> NewExportV1 {
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let pinned = export_ok(pin_new_export(host, &commit, &admission, Instant::now())).must();
+    let new = match pinned {
+        ExportPinV1::Build(new) => Some(*new),
+        ExportPinV1::Retried(_) => None,
+    };
+    new.ok_or("a fresh request builds").must()
+}
+
+#[test]
+fn an_export_whose_only_timeline_is_frozen_is_not_folded() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    host.freeze_timeline_for_test(root);
+    assert!(pinned_new(&mut host, actor).release.is_none());
+}
+
+/// With no time left a fold runs no step, and a folded Timeline whose result
+/// is taken then is skipped.
+#[test]
+fn a_fold_without_time_left_is_skipped() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let mut new = pinned_new(&mut host, actor);
+    while !export_ok(new.build.step(&mut host)).must() {}
+    let mut fold = export_ok(plan_export_fold(&mut new.build)).must();
+    let next = export_ok(fold.next_timeline()).must();
+    let mut timeline = next.ok_or("a Timeline to fold").must();
+    let step = export_fold_step(&mut host, &mut timeline, &fold.context());
+    let step = export_ok(step).must();
+    assert_eq!(step.progress, ExportFoldProgressV1::Folded);
+    fold.count(ExportFoldStepV1 {
+        elapsed: Duration::MAX,
+        ..step
+    });
+    let again = export_fold_step(&mut host, &mut timeline, &fold.context());
+    let skipped = ExportFoldProgressV1::Skipped(ExportSkipReasonV1::PastLimit);
+    assert_eq!(export_ok(again).must().progress, skipped);
+    let ended = export_ok(fold.ending(timeline).end()).must();
+    fold.add(ended);
+    let folded = fold.into_folded();
+    assert!(folded.results.is_empty());
+    assert_eq!(
+        folded.skipped,
+        [ExportSkippedTimelineV1 {
+            timeline_id: root,
+            reason: ExportSkipReasonV1::PastLimit,
+        }]
+    );
 }

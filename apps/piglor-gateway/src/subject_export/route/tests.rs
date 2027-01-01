@@ -19,6 +19,7 @@ use pos_core::{
 use pos_runtime::{
     decode_export_ensemble_member_v1, export_manifest_digest_v2, export_member_digest_v1,
     ErasureCoordinatorCompositionV1, ExportClaimV1, ExportMemberContentV1,
+    MAX_EXPORT_MEMBER_BYTES_V1,
 };
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 use tower::ServiceExt;
@@ -239,6 +240,11 @@ async fn served_bound(
         local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused).must();
     // These tests test no executor deadline, so a slow runner must not fail them.
     gateway.store.lift_deadlines_for_test();
+    served_of(gateway).await
+}
+
+/// `gateway` with its router and the consent its session discloses.
+async fn served_of(gateway: Gateway) -> ServedRoutes {
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),
@@ -1502,13 +1508,13 @@ fn the_contract_limits_are_the_gateway_constants() {
     let served = ExportLimitsV1::SERVED;
     assert_eq!(limit("export_members"), served.data_members + 1);
     assert_eq!(limit("export_bytes"), served.bytes);
-    assert_eq!(limit("export_member_bytes"), served.bytes);
+    assert_eq!(limit("export_member_bytes"), MAX_EXPORT_MEMBER_BYTES_V1);
     assert_eq!(limit("export_read_bytes"), served.read_bytes);
     assert_eq!(limit("export_mode_profiles"), served.mode_profiles);
     assert_eq!(limit("exports_per_store"), served.exports);
     assert_eq!(limit("exports_per_minute"), served.per_minute);
     assert_eq!(limit("export_builds_in_flight"), 1);
-    assert_eq!(served.build_budget, Duration::from_secs(2));
+    assert_eq!(served.build_budget, Duration::from_secs(8));
     assert_eq!(MAX_MEMBER_INDEX + 1, 1024);
     assert_eq!(limit("export_members"), MAX_MEMBER_INDEX + 1);
 }

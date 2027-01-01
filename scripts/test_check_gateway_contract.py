@@ -145,8 +145,14 @@ def without_nonsemantic_contract_metadata(value: object) -> object:
     return value
 
 
-# The one request widened since it was frozen (rule 9 lets a request accept more).
+# The one request schema widened since it was frozen (rule 9 lets a request accept more).
 WIDENED_REQUEST = ("CreateExportRequest", ("properties", "include"))
+
+# The request limits raised since they were frozen, each with its frozen and served values.
+RAISED_LIMITS = {
+    "export_bytes": (8_388_608, 16_777_216),
+    "export_read_bytes": (8_388_608, 16_777_216),
+}
 
 
 LOCAL_MODE = "gateway-mode-local-v1"
@@ -1587,11 +1593,12 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "does not declare the window"):
             checker.check_compatibility(contract(), baseline=baseline)
 
-    def with_the_frozen_export_include(self, fresh: dict) -> dict:
-        """`fresh`, a new freeze, with the one widened request put back to its frozen form.
+    def with_the_frozen_export_request(self, fresh: dict) -> dict:
+        """`fresh`, a new freeze, with what `createExport` widened put back to its frozen form.
 
         Since it was frozen, `createExport` takes one class more: `include` may also name
-        `ensemble`, and so holds one item more. It must differ in exactly that.
+        `ensemble`, and so holds one item more. Its two byte limits were also raised. It must
+        differ in exactly that.
         """
         narrowed = copy.deepcopy(fresh)
         include = document_node(narrowed, *WIDENED_REQUEST)
@@ -1607,6 +1614,12 @@ class CheckGatewayContractTest(unittest.TestCase):
         )
         include.clear()
         include.update(copy.deepcopy(frozen))
+        frozen_limits = checker.load(checker.BASELINE)["x-pigloros-limits"]
+        for name, (before, after) in RAISED_LIMITS.items():
+            limit = narrowed["x-pigloros-limits"][name]
+            self.assertEqual(frozen_limits[name]["value"], before)
+            self.assertEqual((limit["value"], limit["direction"]), (after, "request"))
+            limit["value"] = before
         return narrowed
 
     def test_only_the_known_request_widening_is_put_back(self) -> None:
@@ -1626,19 +1639,24 @@ class CheckGatewayContractTest(unittest.TestCase):
             changed = copy.deepcopy(fresh)
             edit(document_node(changed, *WIDENED_REQUEST))
             with self.assertRaises(AssertionError):
-                self.with_the_frozen_export_include(changed)
+                self.with_the_frozen_export_request(changed)
+        for name in RAISED_LIMITS:
+            changed = copy.deepcopy(fresh)
+            changed["x-pigloros-limits"][name]["value"] += 1
+            with self.assertRaises(AssertionError):
+                self.with_the_frozen_export_request(changed)
         changed = copy.deepcopy(fresh)
         request = document_node(changed, "CreateExportRequest", ("properties",))
         request["external_copy_acknowledged"]["const"] = False
         self.assertNotEqual(
             without_nonsemantic_contract_metadata(
-                self.with_the_frozen_export_include(changed)
+                self.with_the_frozen_export_request(changed)
             ),
             baseline,
         )
 
     def test_fresh_freeze_matches_without_nonsemantic_contract_metadata(self) -> None:
-        fresh = self.with_the_frozen_export_include(checker.freeze(contract(), None))
+        fresh = self.with_the_frozen_export_request(checker.freeze(contract(), None))
         baseline = checker.load(checker.BASELINE)
         self.assertEqual(
             without_nonsemantic_contract_metadata(fresh),
@@ -1676,7 +1694,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         checker.check_appended(baseline, frozen)
         self.assertGreater(checker.check_compatibility(current, baseline=frozen), 0)
         self.assertEqual(checker.freeze(current, frozen), frozen)
-        fresh = self.with_the_frozen_export_include(checker.freeze(current, None))
+        fresh = self.with_the_frozen_export_request(checker.freeze(current, None))
         self.assertEqual(
             without_nonsemantic_contract_metadata(fresh),
             without_nonsemantic_contract_metadata(frozen),
@@ -1774,7 +1792,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             self.assertEqual(frozen["paths"][path], baseline["paths"][path])
         checker.check_appended(baseline, frozen)
         self.assertGreater(checker.check_compatibility(promoted, baseline=frozen), 0)
-        fresh = self.with_the_frozen_export_include(checker.freeze(contract(), None))
+        fresh = self.with_the_frozen_export_request(checker.freeze(contract(), None))
         self.assertEqual(
             without_nonsemantic_contract_metadata(fresh),
             without_nonsemantic_contract_metadata(current),
@@ -1934,7 +1952,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             self.assertEqual(checker.freeze_examples(contract(), checker.EXAMPLES, target), [])
             baseline = Path(directory) / "baseline.json"
             checker.write_baseline(contract(), baseline)
-            written = self.with_the_frozen_export_include(checker.load(baseline))
+            written = self.with_the_frozen_export_request(checker.load(baseline))
             self.assertEqual(
                 without_nonsemantic_contract_metadata(written),
                 without_nonsemantic_contract_metadata(checker.load(checker.BASELINE)),

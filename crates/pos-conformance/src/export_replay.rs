@@ -1,11 +1,11 @@
 //! `RecordedReplay` of one Timeline of a subject export against the one
 //! result stored when the export was made.
 //!
-//! [`export_timeline_result_v1`] computes a Timeline's result at creation and
-//! [`execute_export_replay_v1`] computes it again. Both fold the full logical
-//! history, inherited Events included, the same way and take the same result
-//! digest and history digest in that one pass. Both take the Timeline's Fork
-//! ancestry, so that the erasure of an ancestor denies the result too.
+//! An [`ExportTimelineFoldV1`] computes a Timeline's result, at creation and
+//! again in [`seal_export_replay_v1`]. Both fold the full logical history,
+//! inherited Events included, the same way and take the same result digest and
+//! history digest in that one pass. Both take the Timeline's Fork ancestry, so
+//! that the erasure of an ancestor denies the result too.
 //!
 //! # Published result
 //!
@@ -45,18 +45,20 @@
 //! unkeyed digest over hidden Events, so it never leaves the export's seal
 //! and the comparison: no export member, record, response or log holds it.
 
+use std::collections::{BTreeMap, HashMap};
+
 use ciborium::value::Value;
 use pos_core::{
-    CoreError, Event, ReplayClaimEvaluationV1, TimelineExport, TimelineId, TimelineMeta,
+    CoreError, Event, ReplayClaimEvaluationV1, StateRegistry, TimelineExport, TimelineId,
+    TimelineMeta,
 };
 use pos_state::ProjectionRegistry;
 
-use crate::recorded_replay::{
-    admit_recorded_replay, history_stream, in_timeline_order, RecordedReplayClosureV1,
-};
+use crate::authoritative_comparison::AuthoritativeStreamV1;
+use crate::recorded_replay::{admit_recorded_replay, in_timeline_order, RecordedReplayClosureV1};
 use crate::verification_execution::{
-    authoritative_result_digest, checkpoint_coordinate, event_count, fenced_snapshot, fold_history,
-    missing, Refusal, ResultHeader, VerificationExecutionOutcomeV1,
+    checkpoint_coordinate, checkpoint_digest, event_count, fenced_snapshot, missing, Refusal,
+    ResultDigestV1, ResultHeader, VerificationExecutionOutcomeV1,
 };
 use crate::{
     ReplayClaimV1, SafeErrorCodeV1, VerificationOutcomeV1, VerificationPreflightCoordinateV1,
@@ -95,7 +97,7 @@ pub struct ExportTimelineResultV1 {
     pub history_digest: [u8; 32],
 }
 
-/// Why [`export_timeline_result_v1`] has no result.
+/// Why an [`ExportTimelineFoldV1`] has no result.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportTimelineResultErrorV1 {
     /// The history's sequences are not strictly increasing.
@@ -146,54 +148,160 @@ impl ExportResultDisclosureV1<'_> {
     }
 }
 
-/// Compute the result of `timeline` over its full logical history `events`.
+/// The result of one Timeline, folded a part at a time.
 ///
-/// `events` are in Timeline Order with the inherited Events of a Fork, and
-/// `ancestry` is the chain [`pos_core::fork_ancestry()`] gives for
-/// `timeline`. `projections` must hold the Reducers the export names and a
-/// host-bound erasure gate; its State is cleared and rebuilt. `may_continue`
-/// is asked before each Event is folded and before and after the final digest.
-///
-/// # Errors
-/// Returns `NonCanonicalOrder` for a history a Replay would refuse, `Stopped`
-/// once `may_continue` says no, `Unavailable` when the ancestry is not the
-/// Timeline's or the erasure fence of the Timeline or of an ancestor denies the
-/// Snapshot, and `Encoding` when the Snapshot cannot be encoded as canonical
-/// CBOR.
-pub fn export_timeline_result_v1(
-    projections: &mut ProjectionRegistry,
+/// Its State is in the Reducers that each call is given, which must be the
+/// same ones every time and serve no other fold meanwhile.
+pub struct ExportTimelineFoldV1 {
     timeline: TimelineId,
-    ancestry: &[TimelineMeta],
-    events: &[Event],
-    mut may_continue: impl FnMut() -> bool,
-) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
-    if !in_timeline_order(events) {
-        return Err(ExportTimelineResultErrorV1::NonCanonicalOrder);
-    }
-    let mut history = history_hasher(timeline, events);
-    let folded = fold_history(projections, timeline, events, |event| {
-        hash_event(&mut history, event);
-        may_continue()
-    });
-    if !folded || !may_continue() {
-        return Err(ExportTimelineResultErrorV1::Stopped);
-    }
-    fenced_snapshot(projections, timeline, Some(ancestry))
-        .map_err(|_| ExportTimelineResultErrorV1::Unavailable)
-        .and_then(|snapshot| {
-            history_stream(timeline, events, &snapshot)
-                .map_err(ExportTimelineResultErrorV1::Encoding)
+    folded: usize,
+    history: blake3::Hasher,
+    result: ResultDigestV1,
+}
+
+impl ExportTimelineFoldV1 {
+    /// Start the result of `timeline` over its full logical history `events`.
+    ///
+    /// `events` are in Timeline Order with the inherited Events of a Fork. The
+    /// Reducers each later call is given must be those the export names, with
+    /// a host-bound erasure gate; their State is cleared and rebuilt.
+    ///
+    /// # Errors
+    /// Returns `NonCanonicalOrder` for a history a Replay would refuse.
+    pub fn new(
+        timeline: TimelineId,
+        events: &[Event],
+    ) -> Result<Self, ExportTimelineResultErrorV1> {
+        if !in_timeline_order(events) {
+            return Err(ExportTimelineResultErrorV1::NonCanonicalOrder);
+        }
+        Ok(Self {
+            timeline,
+            folded: 0,
+            history: history_hasher(timeline, events),
+            result: ResultDigestV1::new(events.len()),
         })
-        .and_then(|stream| {
-            let result = ExportTimelineResultV1 {
-                event_count: event_count(events),
-                result_digest: authoritative_result_digest(&stream),
-                history_digest: *history.finalize().as_bytes(),
-            };
-            may_continue()
-                .then_some(result)
-                .ok_or(ExportTimelineResultErrorV1::Stopped)
-        })
+    }
+
+    /// Fold up to `most` further Events of `events`, the history the fold was
+    /// started with, and answer whether all of them are folded.
+    ///
+    /// The State folded so far is kept when the inventory generation was
+    /// replaced since the last part, as long as the erasure fence of the
+    /// Timeline and of `ancestry` still permits the Snapshot.
+    ///
+    /// # Errors
+    /// Returns `Stopped` once `may_continue`, asked before each Event, says
+    /// no, and `Unavailable` when a later part finds that `ancestry` is not
+    /// the Timeline's or that the fence of the Timeline or of an ancestor
+    /// denies the Snapshot.
+    pub fn fold(
+        &mut self,
+        projections: &mut ProjectionRegistry,
+        ancestry: &[TimelineMeta],
+        events: &[Event],
+        most: usize,
+        may_continue: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, ExportTimelineResultErrorV1> {
+        self.keep_state(projections, ancestry)?;
+        let timeline_id = self.timeline.inner().to_bytes();
+        for event in events.iter().skip(self.folded).take(most) {
+            if !may_continue() {
+                return Err(ExportTimelineResultErrorV1::Stopped);
+            }
+            projections.fold_events(self.timeline, std::slice::from_ref(event));
+            hash_event(&mut self.history, event);
+            self.result.event(timeline_id, event);
+            self.folded += 1;
+        }
+        Ok(self.folded >= events.len())
+    }
+
+    /// Clear the State before the first part; keep it for every later one.
+    fn keep_state(
+        &self,
+        projections: &mut ProjectionRegistry,
+        ancestry: &[TimelineMeta],
+    ) -> Result<(), ExportTimelineResultErrorV1> {
+        if self.folded == 0 {
+            projections.clear_state();
+            return Ok(());
+        }
+        projections
+            .carry_into_current_generation(self.timeline, ancestry)
+            .map_err(|_| ExportTimelineResultErrorV1::Unavailable)
+    }
+
+    /// The Projection Snapshot of the folded history, under the erasure fence
+    /// of the Timeline and of `ancestry`.
+    ///
+    /// A caller that takes it with the last part lets no inventory change come
+    /// between the two; the result then reads no store.
+    ///
+    /// # Errors
+    /// Returns `Stopped` once `may_continue` says no, and `Unavailable` when
+    /// the ancestry is not the Timeline's or the erasure fence of the Timeline
+    /// or of an ancestor denies the Snapshot.
+    pub fn snapshot(
+        self,
+        projections: &mut ProjectionRegistry,
+        ancestry: &[TimelineMeta],
+        may_continue: &mut dyn FnMut() -> bool,
+    ) -> Result<ExportTimelineSnapshotV1, ExportTimelineResultErrorV1> {
+        if !may_continue() {
+            return Err(ExportTimelineResultErrorV1::Stopped);
+        }
+        fenced_snapshot(projections, self.timeline, Some(ancestry))
+            .map_err(|_| ExportTimelineResultErrorV1::Unavailable)
+            .map(|snapshot| ExportTimelineSnapshotV1 {
+                timeline: self.timeline,
+                snapshot,
+                history: self.history,
+                result: self.result,
+            })
+    }
+}
+
+/// A folded Timeline whose Projection Snapshot has been read.
+pub struct ExportTimelineSnapshotV1 {
+    timeline: TimelineId,
+    snapshot: HashMap<String, StateRegistry>,
+    history: blake3::Hasher,
+    result: ResultDigestV1,
+}
+
+impl ExportTimelineSnapshotV1 {
+    /// The result of the folded `events`, the history the fold was started
+    /// with.
+    ///
+    /// # Errors
+    /// Returns `Stopped` once `may_continue`, asked after the final digest,
+    /// says no, and `Encoding` when the Snapshot cannot be encoded as
+    /// canonical CBOR.
+    pub fn result(
+        self,
+        events: &[Event],
+        may_continue: &mut dyn FnMut() -> bool,
+    ) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
+        let timeline = self.timeline;
+        checkpoint_digest(&self.snapshot)
+            .map_err(ExportTimelineResultErrorV1::Encoding)
+            .and_then(|checkpoint| {
+                let coordinate = checkpoint_coordinate(timeline.inner().to_bytes(), events);
+                let checkpoints = AuthoritativeStreamV1 {
+                    checkpoints: BTreeMap::from([(coordinate, checkpoint)]),
+                    ..AuthoritativeStreamV1::default()
+                };
+                let result = ExportTimelineResultV1 {
+                    event_count: event_count(events),
+                    result_digest: self.result.finish(&checkpoints),
+                    history_digest: *self.history.finalize().as_bytes(),
+                };
+                may_continue()
+                    .then_some(result)
+                    .ok_or(ExportTimelineResultErrorV1::Stopped)
+            })
+    }
 }
 
 /// The hasher of one Timeline's history digest, before its first Event.
@@ -261,8 +369,6 @@ pub struct ExportReplayInputV1<'a> {
     pub closure: RecordedReplayClosureV1<'a>,
     /// The host-owned claim evaluation of the closure artifacts.
     pub replay_claim_evaluation: &'a ReplayClaimEvaluationV1,
-    /// The chain [`pos_core::fork_ancestry()`] gives for the Timeline.
-    pub ancestry: &'a [TimelineMeta],
     /// How the stored value was published.
     pub disclosure: ExportResultDisclosureV1<'a>,
     /// The result as the export's record holds it.
@@ -271,7 +377,7 @@ pub struct ExportReplayInputV1<'a> {
     pub expected_history: [u8; 32],
 }
 
-/// Why [`execute_export_replay_v1`] has no result.
+/// Why [`seal_export_replay_v1`] has no result.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportReplayErrorV1 {
     /// The host stopped the Replay; it has no outcome.
@@ -286,11 +392,11 @@ pub enum ExportReplayErrorV1 {
 /// Replay one exported Timeline and compare it with what its export stored.
 ///
 /// The steps and refusals before the fold are those of
-/// [`execute_recorded_replay_v1`](crate::recorded_replay::execute_recorded_replay_v1),
-/// and the fold is that of [`export_timeline_result_v1`], `may_continue`
-/// included. The rebuilt State is also fenced by the Timeline's ancestry, so a
-/// denied ancestor, like an ancestry that is not the Timeline's, is
-/// `UnverifiableArtifactsMissing`.
+/// [`execute_recorded_replay_v1`](crate::recorded_replay::execute_recorded_replay_v1).
+/// `computed` answers the result of the admitted history, as an
+/// [`ExportTimelineFoldV1`] folds it, and is asked only when no step before
+/// the fold refuses. A denied Snapshot of the Timeline or of an ancestor, like
+/// an ancestry that is not the Timeline's, is `UnverifiableArtifactsMissing`.
 ///
 /// The result is compared first. A difference is `Diverged`: the outcome holds
 /// the published form of the computed digest, and the divergence report is at
@@ -300,20 +406,20 @@ pub enum ExportReplayErrorV1 {
 /// a result digest nor a report.
 ///
 /// # Errors
-/// Returns `Stopped` once `may_continue` says no, and `Codec` when the
+/// Returns `Stopped` when `computed` is `Stopped`, and `Codec` when the
 /// Projection Snapshot cannot be encoded as canonical CBOR, when the
 /// checkpoint is a coordinate the closed `DVR1` shape rejects, or when the
 /// result cannot be sealed as a `VRR1`.
-pub fn execute_export_replay_v1(
+pub fn seal_export_replay_v1(
     input: ExportReplayInputV1<'_>,
-    projections: &mut ProjectionRegistry,
-    may_continue: impl FnMut() -> bool,
+    computed: impl FnOnce(
+        &TimelineExport,
+    ) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1>,
 ) -> Result<VerificationExecutionOutcomeV1, ExportReplayErrorV1> {
     let ExportReplayInputV1 {
         preflight,
         closure,
         replay_claim_evaluation,
-        ancestry,
         disclosure,
         expected,
         expected_history,
@@ -323,15 +429,7 @@ pub fn execute_export_replay_v1(
     admitted.map_or_else(
         |refusal| header.refuse(refusal).map_err(ExportReplayErrorV1::Codec),
         |(claim, export)| {
-            let timeline = export.timeline.id();
-            export_timeline_result_v1(
-                projections,
-                timeline,
-                ancestry,
-                &export.events,
-                may_continue,
-            )
-            .map_or_else(
+            computed(export).map_or_else(
                 |error| {
                     replay_failure(error).and_then(|()| {
                         header
