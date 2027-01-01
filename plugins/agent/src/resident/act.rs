@@ -82,10 +82,10 @@ impl SpeechActV1 {
         act: &ContentActV1,
     ) -> Result<Self, AgentDecisionError> {
         match act.arguments.as_slice() {
-            [ContentValueV1::Code(topic), named @ ..] => {
-                Self::assemble(tick, actor, act, Some(*topic), named)
+            [ContentValueV1::Code(topic), rest @ ..] => {
+                Self::assemble(tick, actor, act, Some(*topic), rest)
             }
-            named => Self::assemble(tick, actor, act, None, named),
+            rest => Self::assemble(tick, actor, act, None, rest),
         }
     }
 
@@ -111,9 +111,9 @@ impl SpeechActV1 {
         actor: EntityId,
         act: &ContentActV1,
         topic: Option<u16>,
-        named: &[ContentValueV1],
+        rest: &[ContentValueV1],
     ) -> Result<Self, AgentDecisionError> {
-        let names = match named {
+        let names = match rest {
             [] => None,
             [ContentValueV1::Integer(at)] => Some(u64::try_from(*at).map_err(|_| INCONSISTENT)?),
             _ => return Err(INCONSISTENT),
