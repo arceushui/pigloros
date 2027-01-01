@@ -60,7 +60,7 @@ pub fn ensemble_result(
     };
     let conditions = (0..)
         .zip(&plan.conditions)
-        .map(|(index, condition)| result_condition(index, condition, measured, &placed))
+        .map(|(index, condition)| result_condition(plan.tier, index, condition, measured, &placed))
         .collect();
     let members = (0..)
         .zip(placed.iter().zip(&plan.members))
@@ -114,6 +114,7 @@ fn result_measure(measure: &MeasureRequestV1) -> ResultMeasureV1 {
 }
 
 fn result_condition(
+    tier: ReplayTierV1,
     condition_index: u8,
     condition: &EnsembleConditionPlanV1,
     measure_count: usize,
@@ -136,7 +137,7 @@ fn result_condition(
                 .iter()
                 .filter_map(|member| member.values.get(position))
                 .collect();
-            let block = distribution(&values)
+            let block = distribution(tier, &values)
                 .filter(|block| enough && block.count >= condition.min_complete);
             ConditionMeasureV1 {
                 measure_index,
@@ -170,8 +171,9 @@ fn count_of(members: usize) -> u8 {
     u8::try_from(members).unwrap_or(u8::MAX)
 }
 
-/// The strict distribution of the values, or `None` when none is available.
-fn distribution(values: &[&MeasureValueV1]) -> Option<DistributionV1> {
+/// The distribution of the values under the label of their tier, or `None` when
+/// none is available.
+fn distribution(label: ReplayTierV1, values: &[&MeasureValueV1]) -> Option<DistributionV1> {
     let mut excluded = ExcludedV1::default();
     let mut available = Vec::new();
     for value in values {
@@ -185,7 +187,7 @@ fn distribution(values: &[&MeasureValueV1]) -> Option<DistributionV1> {
     }
     available.sort_unstable();
     stats(&available).map(|stats| DistributionV1 {
-        label: ReplayTierV1::Strict,
+        label,
         model_set: None,
         count: count_of(available.len()),
         excluded,

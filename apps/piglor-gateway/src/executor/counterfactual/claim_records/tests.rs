@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::io::Write as _;
 
+use pos_conformance::counterfactual::claim::CounterfactualClaimV1;
 use pos_core::{
     counterfactual_requests_timeline, ConsentAuthorityErrorV1, ErasureRecoveryLimitsV1,
 };
@@ -15,7 +16,7 @@ use crate::executor::counterfactual::{
         EnsembleResultRecordV1, EventRefV1, FailureV1, ForkContentV1, ForkRequestV1,
         InterventionRequestV1, MeasuresOutcomeV1, MemberLabelsV1, MemberStateV1, ParentCutV1,
         PeopleAfterCutV1, ReplayTierV1, RequestedClaimV1, ResultConditionV1, ResultMemberV1,
-        RoomRevisionRefV1,
+        RoomRevisionRefV1, StopReasonV1,
     },
 };
 use crate::host_timelines::actor_results_root;
@@ -218,7 +219,7 @@ impl Fixture {
                 retryable: false,
             }),
             fork_provenance: None,
-            labels: MemberLabelsV1::RECOMPUTED,
+            labels: MemberLabelsV1::default(),
             ensemble: None,
         }
     }
@@ -589,6 +590,40 @@ fn a_member_of_an_ensemble_is_stored_with_its_place() {
     assert_eq!(fixture.results(), Ok(vec![placed]));
 }
 
+#[test]
+fn a_written_result_takes_its_tier_and_claim_from_the_claims_profile() {
+    for (profile_id, tier, claim) in [
+        (
+            "deterministic-local-v1",
+            ReplayTierV1::Strict,
+            CounterfactualClaimV1::ProfileRecomputation,
+        ),
+        (
+            "recorded-local-v1",
+            ReplayTierV1::Recorded,
+            CounterfactualClaimV1::RecordedCounterfactual,
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.record.profile_id = profile_id.to_owned();
+        let mut result = fixture.result(0);
+        result.labels.people_after_cut = PeopleAfterCutV1::HeldFixed;
+        result.labels.stop_reason = Some(StopReasonV1::PopulationMemberIsPerson);
+        assert_eq!(fixture.append(&result, ROOMY), Ok(true));
+        let written = fixture.results().map(|results| results[0].labels);
+        assert_eq!(
+            written,
+            Ok(MemberLabelsV1 {
+                counterfactual_claim: claim,
+                tier,
+                people_after_cut: PeopleAfterCutV1::HeldFixed,
+                stop_reason: Some(StopReasonV1::PopulationMemberIsPerson),
+            }),
+            "{profile_id}"
+        );
+    }
+}
+
 /// A result of two completed members of `claim` without measures.
 fn ensemble_record(claim: Ulid) -> EnsembleResultRecordV1 {
     let condition = |condition_index| ResultConditionV1 {
@@ -607,7 +642,7 @@ fn ensemble_record(claim: Ulid) -> EnsembleResultRecordV1 {
         ordinal,
         condition_index: ordinal,
         replicate_index: 0,
-        counterfactual_claim: MemberLabelsV1::RECOMPUTED.counterfactual_claim,
+        counterfactual_claim: MemberLabelsV1::default().counterfactual_claim,
         control_check: false,
         state: MemberStateV1::Complete,
         reached_tick: Some(10),

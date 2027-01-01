@@ -174,7 +174,7 @@ fn complete_result() -> MemberResultV1 {
             scheduler_seed: [0x04; 32],
             plugin_composition_hash: [0x63; 32],
         }),
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     }
 }
@@ -232,7 +232,7 @@ fn a_disclosed_failed_result_holds_its_failure_and_nulls() {
             retryable: false,
         }),
         fork_provenance: None,
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     };
     let expected = [

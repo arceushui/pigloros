@@ -791,7 +791,7 @@ fn complete_result() -> MemberResultV1 {
         cfr1_digest: Some(digest(0xb2)),
         failure: None,
         fork_provenance: Some(provenance()),
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     }
 }
@@ -1741,6 +1741,39 @@ fn the_launch_plan_record_matches_its_vector_and_digest() {
     let preimage = [PLAN_DOMAIN, &payload].concat();
     assert_eq!(plan_record().digest(), *blake3::hash(&preimage).as_bytes());
     assert_eq!(plan_record().plan_digests(), [digest(0x88), digest(0x99)]);
+}
+
+#[test]
+fn only_a_deterministic_profile_fixes_the_strict_tier_and_its_claim() {
+    let strict = (
+        ReplayTierV1::Strict,
+        CounterfactualClaimV1::ProfileRecomputation,
+    );
+    let recorded = (
+        ReplayTierV1::Recorded,
+        CounterfactualClaimV1::RecordedCounterfactual,
+    );
+    for (profile_id, expected) in [
+        ("deterministic-local-v1", strict),
+        ("deterministic-air-gapped-v1", strict),
+        ("recorded-local-v1", recorded),
+        ("recorded-air-gapped-v1", recorded),
+        ("live-local-v1", recorded),
+        ("deterministic-other-v1", recorded),
+    ] {
+        let tier = ReplayTierV1::of_profile(profile_id);
+        assert_eq!((tier, tier.claim()), expected, "{profile_id}");
+    }
+}
+
+#[test]
+fn a_launch_plan_takes_its_tier_from_the_request_profile() {
+    let request = edited(ensemble_request(), |request| {
+        request.profile_id = "recorded-local-v1".to_owned();
+    });
+    let plan = EnsemblePlanRecordV1::launch(&request, [0; 32], &[digest(0x88), digest(0x99)]);
+    assert_eq!(plan.tier, ReplayTierV1::Recorded);
+    assert_eq!(plan_record().tier, ReplayTierV1::Strict);
 }
 
 #[test]
