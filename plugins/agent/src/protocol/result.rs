@@ -449,18 +449,16 @@ impl ProviderOutcomeV2 {
         }
     }
 
-    /// Whether this can be the result of a local attempt that ended `last`: a
-    /// choice or words need an answer, and a decision tells a refused host
-    /// check from an unavailable provider.
+    /// Whether this can be the result of a local attempt that ended `last`.
+    /// A choice or words need an answer. A failed last attempt fixes a
+    /// decision's provider reason, and reason 9 needs a failed host check.
     fn can_follow(&self, last: LocalAttemptOutcomeV1) -> bool {
-        let refused = last == LocalAttemptOutcomeV1::RefusedByHostCheck;
         match self {
             Self::Decision(DecisionOutcomeV2::NoAction(ModelNoActionV2::Provider(code))) => {
-                match code {
-                    DecisionNoActionCodeV1::ProviderUnavailable => !refused,
-                    DecisionNoActionCodeV1::ResponseValueInvalid => refused,
-                    _ => true,
-                }
+                last.live_no_action().map_or(
+                    *code != DecisionNoActionCodeV1::ResponseValueInvalid,
+                    |failed| *code == failed,
+                )
             }
             _ => self.reason().is_some() || last == LocalAttemptOutcomeV1::Answered,
         }

@@ -1231,8 +1231,12 @@ fn admits_local(outcome: ProviderOutcomeV2, attempts: Vec<LocalAttemptRecordV1>)
     let chosen_digest = golden_digest("weight_vector_digest");
     let weight_vector = (outcome == ProviderOutcomeV2::Decision(chosen())).then_some(chosen_digest);
     if let ProviderOutcomeV2::Decision(DecisionOutcomeV2::NoAction(reason)) = &outcome {
-        let refused = *reason == provider(DecisionNoActionCodeV1::ResponseValueInvalid);
-        fields.response_digest = refused.then_some([0x0C; 32]);
+        let refused_bytes = [
+            provider(DecisionNoActionCodeV1::ResponseMalformed),
+            provider(DecisionNoActionCodeV1::ResponseValueInvalid),
+        ]
+        .contains(reason);
+        fields.response_digest = refused_bytes.then_some([0x0C; 32]);
     }
     fields.result = ProviderResultV2 {
         outcome,
@@ -1258,18 +1262,19 @@ fn a_local_result_is_that_of_its_last_attempt() {
     let invalid = provider(DecisionNoActionCodeV1::ResponseValueInvalid);
     let choice = ProviderOutcomeV2::Decision(chosen());
     let made = ProviderOutcomeV2::Render(words());
-    // For each last outcome: choice, words, reason 1, reason 9, render reason 9.
+    // For each last outcome: choice, words, reasons 1, 7 and 9, render reason 9.
     for (last, admitted) in [
-        (Answered, [true, true, true, false, true]),
-        (EngineError, [false, false, true, false, true]),
-        (OutOfMemory, [false, false, true, false, true]),
-        (Late, [false, false, true, false, true]),
-        (RefusedByHostCheck, [false, false, false, true, true]),
+        (Answered, [true, true, true, true, false, true]),
+        (EngineError, [false, false, true, false, false, true]),
+        (OutOfMemory, [false, false, true, false, false, true]),
+        (Late, [false, false, true, false, false, true]),
+        (RefusedByHostCheck, [false, false, false, false, true, true]),
     ] {
         let results = [
             choice.clone(),
             made.clone(),
             unmade(unavailable),
+            unmade(provider(DecisionNoActionCodeV1::ResponseMalformed)),
             unmade(invalid),
             withheld(invalid),
         ];
