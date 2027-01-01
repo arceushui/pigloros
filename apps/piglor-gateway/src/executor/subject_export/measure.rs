@@ -799,16 +799,17 @@ fn key_file_probe(bench: &mut Bench, label: &str, stats: &Stats) {
     stats.note(&format!("{label}: load_gateway_revision={loaded:?}"));
     let request = fresh_export_commit(actor, label, REVISIONS);
     let admission = admission(false);
-    let built = pin_new_export(&mut bench.host, &request, &admission, Instant::now()).and_then(
-        |pin| match pin {
-            ExportPinV1::Build(mut new) => loop {
-                if new.build.step(&mut bench.host)? {
-                    break Ok(new.build.members().len());
-                }
-            },
-            ExportPinV1::Retried(_) => Ok(0),
-        },
-    );
+    let built =
+        pin_new_export(&mut bench.host, &request, &admission, Instant::now()).and_then(|pin| {
+            match pin {
+                ExportPinV1::Build(mut new) => loop {
+                    if new.build.step(&mut bench.host)? {
+                        break Ok(new.build.members().len());
+                    }
+                },
+                ExportPinV1::Retried(_) => Ok(0),
+            }
+        });
     stats.note(&format!(
         "{label}: revisions-only build members={:?}",
         built.map_err(|error| format!("{error:?}"))
