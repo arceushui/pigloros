@@ -1,13 +1,16 @@
 """Write the model provider record vectors.
 
 An independent encoder of `PCR1`, `SRC1`, `SLT1`, `PIR1`, `PQR1` V2, `RCK1`,
-`RIR1` and `PDR2`, with its own CBOR writer and BLAKE3, sharing no code with the
-plugin. It needs the standard library only. Regenerate with:
+`RIR1`, `PDR2`, `PDP1` and `PAA1` version 2, `LAR1`, `MAC1`, `MEE1`, the consent
+answers, `RSS1` and `RST1`, with their digests, using its own CBOR writer,
+BLAKE3 and exponential table and sharing no code with the plugin. It needs the
+standard library only. Regenerate with:
 
     PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3.11 generate.py
 """
 
 import json
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -312,11 +315,24 @@ def vectors():
     }
     by_tier = {"live": 0, "strict": 2}
 
-    result = [0, 2, -1, None, "ok", [fill(0x09)]]
-    attempt = [0, 0, fill(0x0A)]
     speech_request = [b"SRQ1", 1, 5]
+    mac1, mee1_cpu, mee1_gpu = closure_records()
+    loaded_weights = domain_digest(b"PiglorOS.LoadedWeights.v1\0", mac1[3])
+    mee1_digest = domain_digest(b"PiglorOS.ModelExecutionEnvironment.v1\0", mee1_cpu)
+    weight_vector = domain_digest(b"PiglorOS.WeightVector.v1\0", WEIGHT_VECTORS)
 
-    def decision_record(form, response, attempts):
+    local = [0, None, loaded_weights, mee1_digest]
+    local_chosen = [0, weight_vector, loaded_weights, mee1_digest]
+    hosted_nulls = [1, None, None]
+    failed = [b"LAR1", 1, 0, 1, None, mee1_digest, None]
+    answered = [b"LAR1", 1, 1, 0, loaded_weights, mee1_digest, 15]
+    only = [b"LAR1", 1, 0, 0, loaded_weights, mee1_digest, 15]
+    hosted_attempt = [0, 0, fill(0x0A)]
+    answer = [b"PDP1", 2, 0, CHOICE, 2336]
+    no_action = [b"PDP1", 2, 1]
+    response = derive("pigloros.agent.response.v2", cbor(answer))
+
+    def decision_record(form, response_digest, outcome, provider, attempts):
         return [
             b"PDR2",
             2,
@@ -326,12 +342,12 @@ def vectors():
             bound_input,
             decision_tag,
             slot,
-            response,
-            result,
+            response_digest,
+            [0, outcome, provider],
             attempts,
         ]
 
-    def render_record(form, response, attempts):
+    def render_record(form, outcome, provider, attempts):
         return [
             b"PDR2",
             2,
@@ -340,10 +356,16 @@ def vectors():
             render_hash,
             render_tag,
             render_slot,
-            response,
-            result,
+            None,
+            [1, outcome, provider],
             attempts,
         ]
+
+    def unsent(reason):
+        return [b"PDR2", 2, 4, [b"PQR1", 1, *V1_FIELDS], v1_hash, slot, reason]
+
+    words = [0, fill(0x0D), 3, 1]
+    chosen = decision_record(0, response, [0, CHOICE, 2336], local_chosen, [failed, answered])
 
     records = {
         "slot": slot,
@@ -357,10 +379,28 @@ def vectors():
         "issued_reissue": reissue,
         "issued_render_reissue": render_reissue,
         "issued_refused": refused,
-        "record_decision": decision_record(0, fill(0x0C), [attempt, attempt]),
-        "record_render": render_record(1, None, []),
-        "record_reissued": decision_record(2, None, [attempt]),
-        "record_render_reissued": render_record(3, fill(0x0C), [attempt]),
+        "record_decision": chosen,
+        "record_render": render_record(1, words, hosted_nulls, []),
+        "record_reissued": decision_record(2, None, [1, 12, None], None, []),
+        "record_render_reissued": render_record(3, words, hosted_nulls, [hosted_attempt]),
+        "record_revoked": decision_record(0, None, [1, 13, 812], local, [only]),
+        "record_closed": decision_record(0, None, [1, 18, None], local, [only]),
+        "record_rejected": decision_record(
+            0, None, [1, 2, None], hosted_nulls, [hosted_attempt]
+        ),
+        "record_withheld": render_record(1, [1, 16, None, 4, 2], local, [only]),
+        "record_unsent_unavailable": unsent(1),
+        "record_unsent_content": unsent(10),
+        "record_unsent_too_large": unsent(14),
+        "response_answer": answer,
+        "response_no_action": no_action,
+        "action": [b"PAA1", 2, CHOICE, 2336, 7, fill(0xAA), decided(chosen)],
+        "attempt_failed": failed,
+        "attempt_answered": answered,
+        "closure": mac1,
+        "environment_cpu": mee1_cpu,
+        "environment_gpu": mee1_gpu,
+        "issued_refused_prompt": [*refused[:5], 5],
     }
     for name, reason in by_reason.items():
         records[f"issued_refused_{name}"] = [*refused[:5], reason]
@@ -382,8 +422,212 @@ def vectors():
         "issued_decision_digest": parent,
         "issued_render_digest": issued(render),
         "record_decision_hash": decided(records["record_decision"]),
+        "response_digest": response,
+        "attempt_failed_digest": domain_digest(b"PiglorOS.LocalAttempt.v1\0", failed),
+        "attempt_answered_digest": domain_digest(b"PiglorOS.LocalAttempt.v1\0", answered),
+        "closure_digest": domain_digest(b"PiglorOS.ModelArtifactClosure.v1\0", mac1),
+        "environment_cpu_digest": mee1_digest,
+        "environment_gpu_digest": domain_digest(
+            b"PiglorOS.ModelExecutionEnvironment.v1\0", mee1_gpu
+        ),
+        "loaded_weights_digest": loaded_weights,
+        "weight_vector_digest": weight_vector,
     }
+    for name, record in records.items():
+        if name.startswith("record_unsent") or name in ("record_revoked", "record_withheld"):
+            output[f"{name}_hash"] = decided(record)
+    output |= state_vectors()
+    output |= framing_vectors(prompt_root, mac1, output)
     return {name: value.hex() for name, value in output.items()}
+
+
+def domain_digest(domain, value):
+    return digest(domain + cbor(value))
+
+
+CHOICE = [[3, FRIEND, None, []], 8]
+WEIGHT_VECTORS = [
+    [576813, 212207, 212207, 47349],
+    [893332, 155244],
+    [349526, 349525, 349525],
+]
+
+
+def exponential_table():
+    """T[j] = floor(2^30 * 2^(-j / 4096)) with 60 decimal digits."""
+    with localcontext() as context:
+        context.prec = 60
+        ln2 = Decimal(2).ln()
+        table = [1 << 30]
+        table += [int(Decimal(1 << 30) * (-ln2 * j / 4096).exp()) for j in range(1, 4096)]
+    return b"".join(value.to_bytes(4, "big") for value in table)
+
+
+def closure_records():
+    def sized(size, byte):
+        return [size, fill(byte)]
+
+    weights = [
+        ["model-00001-of-00002.safetensors", 4_000_000_000, fill(0x61)],
+        ["model-00002-of-00002.safetensors", 1_500_000_000, fill(0x62)],
+    ]
+    mac1 = [
+        b"MAC1",
+        1,
+        ["open-model", "1.0"],
+        weights,
+        sized(2_000_000, 0x63),
+        ["decision", 1, *sized(4096, 0x64), 8192, 4096],
+        [*sized(8192, 0x65), 256],
+        ["engine", "0.9.1", *sized(90_000_000, 0x66)],
+        sized(30_000, 0x67),
+        ["q4", sized(1024, 0x68)],
+        [1, 24, 4096, digest(exponential_table())],
+        [1000, 0, 1],
+        [False, False, False, False, False],
+        [[sized(11_000, 0x69)], sized(500, 0x6A), sized(70_000, 0x6B)],
+    ]
+    cpu = [
+        b"MEE1",
+        1,
+        [],
+        [0, None],
+        [["libc", "2.39"]],
+        ["GenuineIntel", "Xeon 8480+", ["avx2", "avx512f"]],
+        [["bios", "1.4.2"]],
+        "0x2b000603",
+        1,
+        [0, None],
+    ]
+    gpu = [
+        b"MEE1",
+        1,
+        [["NVIDIA", "H100", 2, "550.54.15"], ["NVIDIA", "L40S", 1, "550.54.15"]],
+        [1, "12.4"],
+        [["libc", "2.39"], ["cudnn", "9.1"]],
+        ["AuthenticAMD", "EPYC 9654", ["avx2"]],
+        [["gsp", "550.54.15"], ["vbios", "96.00.74"]],
+        "0x0a101144",
+        32,
+        [1, "deterministic-v2"],
+    ]
+    return mac1, cpu, gpu
+
+
+def state_vectors():
+    """From the empty state at Tick 5, one ask of FRIEND at Tick 4."""
+    values = [[3, FRIEND], [3, RESIDENT], [2, 8]]
+    memory = [1, values, 100, 4]
+    goal = [2, 0]
+    relationship = [FRIEND, 10, 0, 0, 4, None]
+    empty = [b"RSS1", 1, RESIDENT, None, [], [], []]
+    state = [b"RSS1", 1, RESIDENT, 4, [memory], [goal], [relationship]]
+    event = [b"RST1", 1, RESIDENT, 5, 4, [[0, memory]], [goal], [relationship]]
+    later_relationship = [PLACE, 20, -7, 12, 8, 8]
+    later = [
+        b"RST1",
+        1,
+        RESIDENT,
+        9,
+        8,
+        [[1, 1, values]],
+        [[2, 5]],
+        [[FRIEND], later_relationship],
+    ]
+    after = [b"RSS1", 1, RESIDENT, 8, [], [[2, 5]], [later_relationship]]
+    records = {
+        "state_empty": empty,
+        "state": state,
+        "state_later": after,
+        "state_event": event,
+        "state_event_removals": later,
+    }
+    output = {name: cbor(record) for name, record in records.items()}
+    output["goal_rank"] = digest(
+        b"PiglorOS.ResidentGoalAssignment.v1\0" + RESIDENT + (2).to_bytes(2, "big")
+    )
+    return output
+
+
+def framing_vectors(prompt_root, mac1, made):
+    """One PIR1 and RCK1 pair whose every digest is computed from plaintexts."""
+    observation = b"observation plaintext"
+    prompt = "You are Ada."
+    answers = [
+        [RESIDENT, 3, 16, True],
+        [RESIDENT, 3, 32, False],
+        [FRIEND, 1, 16, True],
+    ]
+    observation_digest = keyed(
+        PROVENANCE_KEY,
+        b"PiglorOS.ProviderInput.Observation.v1\0" + digest(observation),
+    )
+    state_digest = keyed(
+        PROVENANCE_KEY, b"PiglorOS.ProviderInput.State.v1\0" + digest(made["state"])
+    )
+    prompt_digest = keyed(
+        PROVENANCE_KEY, b"PiglorOS.ProviderInput.Prompt.v1\0" + prompt.encode()
+    )
+
+    def answers_digest(list_):
+        return keyed(PROVENANCE_KEY, b"PiglorOS.ConsentAnswers.v1\0" + cbor(list_))
+
+    render_digest = domain_digest(b"PiglorOS.PromptRender.v1\0", ["decision", 1, fill(0x71)])
+    catalogue = [span(0x80), 1, [0, 1, 2], fill(0x72), None, fill(0x73)]
+    catalogue_hash = domain_digest(b"PiglorOS.ModelCatalogue.v1\0", catalogue)
+    decoding = domain_digest(b"PiglorOS.DecodingParameters.v1\0", [1000, 0, 1, 0, None])
+    capped = domain_digest(b"PiglorOS.DecodingParameters.v1\0", [0, 5, 0, 0, 280])
+    closure = [0, made["closure_digest"]]
+    slot = [RESIDENT, 7, 0, 0]
+    coordinates = [fill(0x04, 16), 7, 0, RESIDENT, ["pigloros.model.choice.v1", 0]]
+    bound_input = [
+        b"PIR1",
+        1,
+        fill(0x74),
+        observation_digest,
+        state_digest,
+        prompt_root,
+        prompt_digest,
+        *closure,
+        2,
+        coordinates,
+        SEED_DRAW,
+        slot,
+        answers_digest([]),
+    ]
+    sections = prompt_content()[2]
+    check_record = [
+        b"RCK1",
+        1,
+        slot,
+        prompt_root,
+        sections,
+        render_digest,
+        *closure,
+        catalogue_hash,
+        decoding,
+        SEED_DRAW,
+    ]
+    return {
+        "observation_digest": observation_digest,
+        "state_digest": state_digest,
+        "prompt_digest": prompt_digest,
+        "answers_empty": cbor([]),
+        "answers_empty_digest": answers_digest([]),
+        "answers": cbor(answers),
+        "answers_digest": answers_digest(answers),
+        "answers_record_id": cbor([TIMELINE, slot]),
+        "render_digest": render_digest,
+        "catalogue_hash": catalogue_hash,
+        "decoding_digest": decoding,
+        "capped_decoding_digest": capped,
+        "keyed_weight_vector_digest": keyed(
+            fill(0x0F), b"PiglorOS.WeightVector.v1\0" + cbor([[1048575, 1], None, None])
+        ),
+        "table_digest": digest(exponential_table()),
+        "bound_input": cbor(bound_input),
+        "bound_check": cbor(check_record),
+    }
 
 
 def self_check():
