@@ -1,0 +1,30 @@
+{
+ "resident_goals": {
+  "blake3": "6cadacbffd6086c2344425481a35a1eca3e921451c26e457b665619b5de368bf",
+  "document": "{\"goals\":[{\"code\":1,\"label\":\"make a friend\",\"progress\":[{\"code\":1,\"delta\":1,\"event\":\"act\",\"role\":\"actor\",\"topic\":null}],\"target\":10}],\"schema\":\"pigloros.resident-goals.v1\"}",
+  "extra_member": "{\"goals\":[{\"code\":1,\"label\":\"make a friend\",\"progress\":[{\"code\":1,\"delta\":1,\"event\":\"act\",\"role\":\"actor\",\"topic\":null}],\"target\":10}],\"schema\":\"pigloros.resident-goals.v1\",\"zz\":1}",
+  "non_canonical": "{\"goals\": [{\"code\":1,\"label\":\"make a friend\",\"progress\":[{\"code\":1,\"delta\":1,\"event\":\"act\",\"role\":\"actor\",\"topic\":null}],\"target\":10}],\"schema\":\"pigloros.resident-goals.v1\"}",
+  "wrong_order": "{\"schema\":\"pigloros.resident-goals.v1\",\"goals\":[{\"code\":1,\"label\":\"make a friend\",\"progress\":[{\"code\":1,\"event\":\"act\",\"role\":\"actor\",\"topic\":null,\"delta\":1}],\"target\":10}]}"
+ },
+ "resident_memory_codes": {
+  "blake3": "1e846ed2860f1b6edd869f5334ae902e4a48d00b4636d2902eecef6dc4b6db98",
+  "document": "{\"kinds\":[{\"code\":1,\"label\":\"was greeted\",\"reinforce\":10,\"salience\":100,\"trigger\":{\"code\":1,\"event\":\"act\",\"role\":\"target\",\"topic\":null}}],\"schema\":\"pigloros.resident-memory-codes.v1\"}",
+  "extra_member": "{\"kinds\":[{\"code\":1,\"label\":\"was greeted\",\"reinforce\":10,\"salience\":100,\"trigger\":{\"code\":1,\"event\":\"act\",\"role\":\"target\",\"topic\":null}}],\"schema\":\"pigloros.resident-memory-codes.v1\",\"zz\":1}",
+  "non_canonical": "{\"kinds\": [{\"code\":1,\"label\":\"was greeted\",\"reinforce\":10,\"salience\":100,\"trigger\":{\"code\":1,\"event\":\"act\",\"role\":\"target\",\"topic\":null}}],\"schema\":\"pigloros.resident-memory-codes.v1\"}",
+  "wrong_order": "{\"schema\":\"pigloros.resident-memory-codes.v1\",\"kinds\":[{\"code\":1,\"label\":\"was greeted\",\"reinforce\":10,\"salience\":100,\"trigger\":{\"code\":1,\"event\":\"act\",\"role\":\"target\",\"topic\":null}}]}"
+ },
+ "speech_templates": {
+  "blake3": "d62a50d0cb61da5fcc0933a4233e90ae6f2d757a42bf7e0ec22c30a7e7421df6",
+  "document": "{\"language\":\"en\",\"schema\":\"pigloros.speech-templates.v1\",\"templates\":[{\"act\":1,\"text\":\"{actor} greets {target}.\",\"topic\":null},{\"act\":2,\"text\":\"{actor} asks {target} about {topic}.\",\"topic\":null},{\"act\":3,\"text\":\"{actor} tells {target} about {topic}.\",\"topic\":null},{\"act\":4,\"text\":\"{actor} makes {target} an offer on {topic}.\",\"topic\":null},{\"act\":5,\"text\":\"{actor} says yes to {target} on {topic}.\",\"topic\":null},{\"act\":6,\"text\":\"{actor} says no to {target} on {topic}.\",\"topic\":null},{\"act\":7,\"text\":\"{actor} says goodbye to {target}.\",\"topic\":null}]}",
+  "extra_member": "{\"language\":\"en\",\"schema\":\"pigloros.speech-templates.v1\",\"templates\":[{\"act\":1,\"text\":\"{actor} greets {target}.\",\"topic\":null},{\"act\":2,\"text\":\"{actor} asks {target} about {topic}.\",\"topic\":null},{\"act\":3,\"text\":\"{actor} tells {target} about {topic}.\",\"topic\":null},{\"act\":4,\"text\":\"{actor} makes {target} an offer on {topic}.\",\"topic\":null},{\"act\":5,\"text\":\"{actor} says yes to {target} on {topic}.\",\"topic\":null},{\"act\":6,\"text\":\"{actor} says no to {target} on {topic}.\",\"topic\":null},{\"act\":7,\"text\":\"{actor} says goodbye to {target}.\",\"topic\":null}],\"zz\":1}",
+  "non_canonical": "{\"language\": \"en\",\"schema\":\"pigloros.speech-templates.v1\",\"templates\":[{\"act\":1,\"text\":\"{actor} greets {target}.\",\"topic\":null},{\"act\":2,\"text\":\"{actor} asks {target} about {topic}.\",\"topic\":null},{\"act\":3,\"text\":\"{actor} tells {target} about {topic}.\",\"topic\":null},{\"act\":4,\"text\":\"{actor} makes {target} an offer on {topic}.\",\"topic\":null},{\"act\":5,\"text\":\"{actor} says yes to {target} on {topic}.\",\"topic\":null},{\"act\":6,\"text\":\"{actor} says no to {target} on {topic}.\",\"topic\":null},{\"act\":7,\"text\":\"{actor} says goodbye to {target}.\",\"topic\":null}]}",
+  "wrong_order": "{\"templates\":[{\"act\":1,\"text\":\"{actor} greets {target}.\",\"topic\":null},{\"act\":2,\"text\":\"{actor} asks {target} about {topic}.\",\"topic\":null},{\"act\":3,\"text\":\"{actor} tells {target} about {topic}.\",\"topic\":null},{\"act\":4,\"text\":\"{actor} makes {target} an offer on {topic}.\",\"topic\":null},{\"act\":5,\"text\":\"{actor} says yes to {target} on {topic}.\",\"topic\":null},{\"act\":6,\"text\":\"{actor} says no to {target} on {topic}.\",\"topic\":null},{\"act\":7,\"text\":\"{actor} says goodbye to {target}.\",\"topic\":null}],\"schema\":\"pigloros.speech-templates.v1\",\"language\":\"en\"}"
+ },
+ "speech_topics": {
+  "blake3": "39f5148d7b58c15b7d5032e0b1d5d880266ae42cb798ba6f6e8fd62a4775144c",
+  "document": "{\"schema\":\"pigloros.speech-topics.v1\",\"topics\":[{\"code\":1,\"label\":\"weather\"}]}",
+  "extra_member": "{\"schema\":\"pigloros.speech-topics.v1\",\"topics\":[{\"code\":1,\"label\":\"weather\"}],\"zz\":1}",
+  "non_canonical": "{\"schema\": \"pigloros.speech-topics.v1\",\"topics\":[{\"code\":1,\"label\":\"weather\"}]}",
+  "wrong_order": "{\"topics\":[{\"code\":1,\"label\":\"weather\"}],\"schema\":\"pigloros.speech-topics.v1\"}"
+ }
+}

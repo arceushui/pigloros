@@ -92,14 +92,15 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   `examples/` and the gateway-client-conformance fixtures name the head; a frozen example under
   `compatibility/examples/` may name any revision of the chain, because rule 6 freezes its wire
   validity, not what the current release serves.
-- The Scenario Room routes are served: `createScenarioRoom`, `deriveScenarioRoomRevision`
-  and `getScenarioRoomRevision`, each under its own grant (`scenario-room.create`, `.derive`,
-  `.read`). Every `persona` participant must be an actor the Principal's grant covers, and
+- The Scenario Room routes are served: `createScenarioRoom`, `deriveScenarioRoomRevision`,
+  `getScenarioRoomRevision` and `getScenarioRoomDocument`, each under its own grant
+  (`scenario-room.create`, `.derive`, `.read`; a document is read under `.read`). Every `persona` participant must be an actor the Principal's grant covers, and
   `governance_ref` must be the host's governance record: the optional `governance_record_id` of
   the Local Principal provisioning document. A room may name only Plugins of the reviewed host
-  catalogue the Gateway ships: `gateway-world-actions`, `society-area-a`, `society-area-b` and
-  `society-area-c`, each `0.1.0`. The `scenario-room-society` example shows the room a Fork
-  needs, which names all four (see [Society areas](#society-areas)). Each room is one Timeline,
+  catalogue the Gateway ships: `agent`, `gateway-world-actions`, `society-area-a`,
+  `society-area-b` and `society-area-c`, each `0.1.0`. The `scenario-room-society` example shows
+  the room a Fork needs, which names the last four and not `agent` (see
+  [Society areas](#society-areas)). Each room is one Timeline,
   and the revision's `commit` is its `room.revision.v1` Event. `privacy_export_ref` must name a consent the
   acting Principal holds (the `consent_ref` of its `consent.granted.v1` Event): one it does not
   hold is `403 consent-invalid` and a revoked one `403 revoked`, checked under the operation's
@@ -114,6 +115,14 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   `getScenarioRoomRevision`, `deriveScenarioRoomRevision` and an exact retry of the request that
   created the room answer its maker `410 deleted`, after the authority decision and the consent
   check.
+- A room of the `agent` Plugin may have model residents. Its descriptor names up to four room
+  documents by the BLAKE3 of their bytes (`resident_goals`, `resident_memory_codes`,
+  `speech_topics`, `speech_templates`), and `residents` marks which `agent` participants are
+  residents when not all are. A write brings the documents as strings in `documents`, each
+  canonical JSON (RFC 8785) of at most 65,536 bytes; they are stored with the revision, sealed
+  as room content, and `getScenarioRoomDocument` returns their exact bytes. The two room write
+  routes accept 600 KiB. A room with at least one model resident is `503
+  temporarily-unavailable`, because the host runs no inference service yet.
 - A room may ask for no backup of its resident keys with `resident_key_backup`, whose only value
   is `none`; any other value, `null` included, is `400 invalid-request`. The descriptor has the
   member only when the room set it, so a room without it keeps its bytes and its
@@ -213,7 +222,7 @@ failed.
 2. `GET /v1/authoring-context`. Read `governance_record_id`, `admitted_plugins` and
    `world_bodies`.
 3. `POST /v1/scenario-rooms` with a `descriptor` like that of the `scenario-room-society` example:
-   the four Plugins of `admitted_plugins`; the actor as a `persona` participant and exactly one
+   the Plugins of `admitted_plugins` other than `agent`; the actor as a `persona` participant and exactly one
    `society` participant, whose `entity_id` is a ULID you make and that stands for no person;
    `intervention_policy` 1; a `max_ticks` at least 1 plus the horizon of step 7; `rules` and
    `initial_conditions` may be empty; `governance_ref` from step 2 and `privacy_export_ref` from
@@ -687,8 +696,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
 - **The room.** A Fork or ensemble needs a room revision that names `society-area-a`,
   `society-area-b` and `society-area-c` `0.1.0` and has exactly one `society` participant, and an
   Intervention on `signal_a`, `signal_b` or `signal_c` must target that participant: each of these
-  is `422 admission-rejected`. A room whose Plugins are not the four the Gateway ships is
-  `409 incompatible-profile`.
+  is `422 admission-rejected`. A room whose Plugins are not `gateway-world-actions` and the three
+  Society areas is `409 incompatible-profile`.
 - **Cut and Ticks.** `parent_cut.timeline_id` is the preview's factual Timeline: the `timeline_id`
   of a simulated-action receipt, also the preview's `factual_timeline_id`. It must hold an Event.
   Each World action admitted on it is one Tick of it, whatever its payload's `tick` says, and

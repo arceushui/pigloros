@@ -6111,6 +6111,176 @@
           }
         }
       }
+    },
+    "/v1/scenario-rooms/{room_id}/revisions/{revision}/documents/{name}": {
+      "get": {
+        "operationId": "getScenarioRoomDocument",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "description": "Read the exact bytes of one room document that a Scenario Room revision names, under the read rules of the revision. Requires `scenario-room.read` for the acting entity; the decision precedes the lookup. An unknown `name`, a revision that names no such document, an unknown room or revision and a protected one answer alike.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RoomId"
+          },
+          {
+            "$ref": "#/components/parameters/Revision"
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 32
+            },
+            "description": "`resident_goals`, `resident_memory_codes`, `speech_topics` or `speech_templates`."
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and every `persona` participant. Without it the operation is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The document's exact bytes; their BLAKE3 is the digest the descriptor names.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "schema"
+                  ],
+                  "properties": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` or `unsupported-version`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: identical for a missing and a protected resource; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized` or `revoked`: the authority decision precedes any lookup. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`; retryable.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`: the denial-record bound; retryable, with `Retry-After`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the room's maker erased it, or its key is lost; answered only to its maker.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7640,6 +7810,28 @@
           "resident_key_backup": {
             "const": "none",
             "description": "Present only for a room that asked for no backup of its resident keys, and then in every revision."
+          },
+          "residents": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{1,64}$",
+            "description": "The model residents as lowercase hex, one bit per `agent` participant in the order of `participants`, most significant bit first, zero-filled to a whole digit. Absent when every agent is a resident or the room has none."
+          },
+          "resident_goals": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `resident_goals` document."
+          },
+          "resident_memory_codes": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `resident_memory_codes` document."
+          },
+          "speech_topics": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `speech_topics` document."
+          },
+          "speech_templates": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `speech_templates` document."
           }
         }
       },
@@ -7799,6 +7991,55 @@
           "resident_key_backup": {
             "const": "none",
             "description": "`none` asks for no backup of the room's resident keys, and the room's record shows it. The Gateway assigns no room keys yet. Left out when the room is created, the room asks for nothing. The choice is fixed then: a derived revision may repeat it, or leave it out and keep the room's own value, and one that names `none` for a room that did not set it is `400 invalid-request`."
+          },
+          "resident_goals": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `resident_goals` document."
+          },
+          "resident_memory_codes": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `resident_memory_codes` document."
+          },
+          "speech_topics": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `speech_topics` document."
+          },
+          "speech_templates": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "BLAKE3 of the exact bytes of the room's `speech_templates` document."
+          },
+          "documents": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The documents the revision brings, each as a string. Not part of the descriptor. Each is UTF-8 JSON in RFC 8785 canonical form, at most 65,536 bytes (`x-pigloros-limits.room_document_bytes`), and the BLAKE3 of its bytes equals the descriptor member of the same name. A derived revision needs no document for a digest of an earlier revision of the room.",
+            "properties": {
+              "resident_goals": {
+                "type": "string",
+                "maxLength": 65536
+              },
+              "resident_memory_codes": {
+                "type": "string",
+                "maxLength": 65536
+              },
+              "speech_topics": {
+                "type": "string",
+                "maxLength": 65536
+              },
+              "speech_templates": {
+                "type": "string",
+                "maxLength": 65536
+              }
+            }
+          },
+          "residents": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+            },
+            "description": "The model residents, each a listed `agent` participant. Only with `agent.resident_tier_max` 1 or more, and at most that many. Naming every agent is the same as leaving the member out."
           }
         }
       },
@@ -13425,6 +13666,36 @@
         "runtime": {
           "code": "resource-limit-exceeded",
           "status": 409
+        }
+      }
+    },
+    "room_request_body_bytes": {
+      "value": 614400,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "adr",
+      "source": "apps/piglor-gateway MAX_ROOM_BODY_BYTES: the two room writes",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 413
+        }
+      }
+    },
+    "room_document_bytes": {
+      "value": 65536,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "adr",
+      "source": "plugins/agent MAX_DOCUMENT_BYTES: one room document",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "admission-rejected",
+          "status": 422
         }
       }
     }

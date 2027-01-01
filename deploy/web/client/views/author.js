@@ -164,7 +164,9 @@ function roomForm(ctx) {
   const seed = text(newSeed());
   const scheduler = text(0);
   const intervention = text(1);
-  const chosenPlugins = rows("plugin", [["plugin_id", "Plugin id"], ["version", "Version"]], plugins, 32);
+  // A Fork cannot run a room that names the agent Plugin, so a new room starts without it.
+  const runnable = plugins.filter((plugin) => plugin.plugin_id !== "agent");
+  const chosenPlugins = rows("plugin", [["plugin_id", "Plugin id"], ["version", "Version"]], runnable, 32);
   const nudges = plugins.some((plugin) => plugin.plugin_id === "gateway-world-actions")
     ? [{ rule_id: "gateway-world-actions.nudge.scale", value: "0.25" }]
     : [];

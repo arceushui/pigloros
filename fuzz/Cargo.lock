@@ -1281,6 +1281,7 @@ dependencies = [
  "pos-core",
  "pos-crypto",
  "pos-local-erasure-loader",
+ "pos-plugin-agent",
  "pos-plugin-geo",
  "pos-plugin-ledger",
  "pos-plugin-society",
@@ -1476,6 +1477,20 @@ dependencies = [
  "toml",
  "ulid",
  "zeroize",
+]
+
+[[package]]
+name = "pos-plugin-agent"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "pos-core",
+ "pos-runtime",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ulid",
 ]
 
 [[package]]

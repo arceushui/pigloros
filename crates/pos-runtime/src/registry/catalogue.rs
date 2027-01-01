@@ -137,8 +137,9 @@ impl ActionApprover for NoActionApproverV1 {
 ///
 /// The entry fixes the reviewed output specification: accepted native Plugin,
 /// Driver and approver types, source closure, declarations, and executable
-/// budget. A composition root can only select [`Self::gateway`] or
-/// [`Self::society_areas`] for its compiled factory; there is no constructor that accepts callbacks or a specification.
+/// budget. A composition root can only select [`Self::gateway`],
+/// [`Self::agent`] or [`Self::society_areas`] for its compiled factory; there
+/// is no constructor that accepts callbacks or a specification.
 ///
 /// Closure over the factory is enforced at runtime, not by the type system:
 /// `F` may be any [`InstalledPluginFactoryV1`], and registration rejects a
@@ -175,6 +176,18 @@ impl<F: InstalledPluginFactoryV1> HostCatalogueEntryV1<F> {
     pub const fn gateway() -> Self {
         Self {
             spec: OutputPolicySourceV1::Gateway,
+            factory: std::marker::PhantomData,
+        }
+    }
+
+    /// Select the reviewed agent entry for the Agent Plugin factory.
+    ///
+    /// As with [`Self::gateway`], only the agent crate's own factory can
+    /// register successfully.
+    #[must_use]
+    pub const fn agent() -> Self {
+        Self {
+            spec: OutputPolicySourceV1::Agent,
             factory: std::marker::PhantomData,
         }
     }

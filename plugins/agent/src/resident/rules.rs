@@ -20,6 +20,10 @@ pub enum ResidentAdmissionError {
     TierExceeded,
     #[error("catalogue-too-large")]
     CatalogueTooLarge,
+    #[error("room-document-invalid")]
+    DocumentInvalid,
+    #[error("room-document-missing")]
+    DocumentMissing,
 }
 
 /// The counts of a room that bound one resident's decision content.
@@ -95,6 +99,22 @@ impl RoomRules<'_> {
         self.count_or(name, range, absent)
             .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
     }
+
+    /// Free text needs its render delay and its retention, in a room for
+    /// adults only.
+    fn free_text(&self) -> Result<(), ResidentAdmissionError> {
+        let on = |name| self.count_or(name, 0..=1, 0).map(|value| value == 1);
+        if !on("resident_free_text")? {
+            return Ok(());
+        }
+        for name in ["resident_render_delay", "resident_speech_retention_days"] {
+            self.count(name, 0..=u64::MAX)?
+                .ok_or(ResidentAdmissionError::RuleMissing)?;
+        }
+        on("resident_adult_only")?
+            .then_some(())
+            .ok_or(ResidentAdmissionError::RuleRange)
+    }
 }
 
 impl ResidentRulesV1 {
@@ -117,6 +137,8 @@ impl ResidentRulesV1 {
             ("resident_reorder_window", 0..=4),
             ("resident_free_text", 0..=1),
             ("resident_adult_only", 0..=1),
+            ("resident_speech_length_cap", 0..=u64::MAX),
+            ("resident_speech_retention_days", 0..=u64::MAX),
         ] {
             room.count(name, range)?;
         }
@@ -142,6 +164,7 @@ impl ResidentRulesV1 {
         let (_, forwarded) = distance
             .zip(forwarded)
             .ok_or(ResidentAdmissionError::RuleMissing)?;
+        room.free_text()?;
         let residents = u64::try_from(residents).unwrap_or(u64::MAX);
         if residents > tier {
             return Err(ResidentAdmissionError::TierExceeded);

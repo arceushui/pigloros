@@ -43,6 +43,7 @@ pub(crate) const ROUTES: &[&str] = &[
     "/v1/scenario-rooms",
     "/v1/scenario-rooms/{room_id}/revisions",
     "/v1/scenario-rooms/{room_id}/revisions/{revision}",
+    "/v1/scenario-rooms/{room_id}/revisions/{revision}/documents/{name}",
     "/v1/me/consent-revocations",
     "/v1/me/erasures",
     "/v1/me/erasures/{erasure_id}",

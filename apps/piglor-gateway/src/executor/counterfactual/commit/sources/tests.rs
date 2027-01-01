@@ -61,6 +61,7 @@ fn input() -> ScenarioRoomInputV1 {
         governance_ref: governance,
         privacy_export_ref: governance,
         resident_key_backup: None,
+        model_residents: pos_runtime::RoomResidentsV1::default(),
     }
 }
 
@@ -87,6 +88,7 @@ fn create_room(
             request_digest: [0; 32],
         },
         input: Box::new(input),
+        documents: crate::executor::scenario_room::RoomDocumentTextsV1::default(),
     };
     let outcome = must(run_room_operation(host, operation, &admission));
     let stored = must(match outcome {

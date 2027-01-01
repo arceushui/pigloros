@@ -377,7 +377,7 @@ fn gateway_context_validates_schemas_and_principal_identity() -> TestResult {
     assert_eq!(parsed.actor_entity_ids, vec![ACTOR_A]);
     assert_eq!(parsed.governance_record_id.as_deref(), Some(GOVERNANCE));
     assert_eq!(parsed.consents.len(), 1);
-    assert_eq!(parsed.admitted_plugins.len(), 4);
+    assert_eq!(parsed.admitted_plugins.len(), 5);
     assert_eq!(parsed.world_bodies, vec![BODY_A]);
 
     assert_code(

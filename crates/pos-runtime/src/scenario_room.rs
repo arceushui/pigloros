@@ -24,6 +24,10 @@
 //! Every string the encoder writes is drawn from an alphabet that RFC 8785
 //! writes verbatim (ULIDs, lower-case hex, lower-case keys, dotted versions,
 //! four kind names and one key backup choice), so no string needs an escape.
+//!
+//! A room with model residents also names which of its agents they are and
+//! the digest of each of its documents. Their bytes are room content and not
+//! part of the descriptor.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -108,6 +112,10 @@ pub enum ScenarioRoomErrorV1 {
     /// A rule's first segment names no requested plugin.
     #[error("the room declares a rule that names no requested plugin")]
     RuleWithoutPlugin,
+    /// The resident list is empty, repeats an entity or names one that is not
+    /// an agent participant.
+    #[error("the room's resident list is not a list of its agents")]
+    ResidentList,
     /// The operating system could not supply correlation entropy, or drew
     /// sixteen zero bytes.
     #[error("the room correlation ID could not be generated")]
@@ -212,6 +220,80 @@ impl RoomKeyBackupV1 {
     }
 }
 
+/// One of the documents a room with model residents may carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomDocumentKindV1 {
+    ResidentGoals,
+    ResidentMemoryCodes,
+    SpeechTopics,
+    SpeechTemplates,
+}
+
+impl RoomDocumentKindV1 {
+    /// Every document kind.
+    pub const ALL: [Self; 4] = [
+        Self::ResidentGoals,
+        Self::ResidentMemoryCodes,
+        Self::SpeechTopics,
+        Self::SpeechTemplates,
+    ];
+
+    /// The name of the kind's descriptor member.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ResidentGoals => "resident_goals",
+            Self::ResidentMemoryCodes => "resident_memory_codes",
+            Self::SpeechTopics => "speech_topics",
+            Self::SpeechTemplates => "speech_templates",
+        }
+    }
+}
+
+/// The BLAKE3 digest of the exact bytes of each document a room carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoomDocumentDigestsV1([Option<Hash>; 4]);
+
+impl RoomDocumentDigestsV1 {
+    /// The digests the optional members name, given in the order of
+    /// [`RoomDocumentKindV1::ALL`]; `None` where one is not 64 lower-case hex
+    /// digits.
+    #[must_use]
+    pub fn from_members(members: [Option<&str>; 4]) -> Option<Self> {
+        let mut digests = Self::default();
+        RoomDocumentKindV1::ALL
+            .into_iter()
+            .zip(members)
+            .try_for_each(|(kind, member)| {
+                member.map_or(Some(()), |text| {
+                    hex_bytes(text).map(|bytes| digests.set(kind, Hash::from_bytes(bytes)))
+                })
+            })
+            .map(|()| digests)
+    }
+
+    /// The digest of the room's document of `kind`, if it carries one.
+    #[must_use]
+    pub const fn get(&self, kind: RoomDocumentKindV1) -> Option<Hash> {
+        self.0[kind as usize]
+    }
+
+    /// Carry the document of `kind` with `digest`.
+    pub const fn set(&mut self, kind: RoomDocumentKindV1, digest: Hash) {
+        self.0[kind as usize] = Some(digest);
+    }
+}
+
+/// The members of a room that say which model residents it has and what they
+/// read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomResidentsV1 {
+    /// The agents that are model residents; `None` for every listed agent.
+    /// An admitted room never lists them all.
+    pub listed: Option<Vec<EntityId>>,
+    pub documents: RoomDocumentDigestsV1,
+}
+
 /// The participant-authored members of one ADR-041 descriptor.
 ///
 /// The server-owned members (room ID, revision, correlation ID and the three
@@ -232,6 +314,20 @@ pub struct ScenarioRoomInputV1 {
     pub privacy_export_ref: EntityId,
     /// Left out of the descriptor unless the room asks for no backup.
     pub resident_key_backup: Option<RoomKeyBackupV1>,
+    pub model_residents: RoomResidentsV1,
+}
+
+impl ScenarioRoomInputV1 {
+    /// The agents that are model residents where the room's rules give it
+    /// residents: the listed ones, or else every agent participant.
+    pub fn resident_agents(&self) -> impl Iterator<Item = EntityId> + '_ {
+        agents(&self.participants).filter(|agent| {
+            self.model_residents
+                .listed
+                .as_ref()
+                .is_none_or(|listed| listed.contains(agent))
+        })
+    }
 }
 
 /// The runtime-generated correlation identity of one room: sixteen bytes
@@ -623,6 +719,17 @@ impl ScenarioRoomDescriptorV1 {
                 .resident_key_backup
                 .map(|backup| ("resident_key_backup", string(backup.as_str()))),
         );
+        members.extend(input.model_residents.listed.as_ref().map(|listed| {
+            let mask = resident_mask(&input.participants, listed);
+            ("residents", string(&mask))
+        }));
+        members.extend(RoomDocumentKindV1::ALL.into_iter().filter_map(|kind| {
+            input
+                .model_residents
+                .documents
+                .get(kind)
+                .map(|digest| (kind.name(), string(&hex(digest.as_bytes()))))
+        }));
         members
     }
 
@@ -696,7 +803,7 @@ impl ScenarioRoomDescriptorV1 {
 /// Validate an input and sort its lists into their canonical order
 /// (amendment A1). The checks run in this order, and the first that fails
 /// is the refusal: the schema version, the list bounds, each field, then
-/// uniqueness and the cross-references after sorting.
+/// uniqueness and the cross-references after sorting, then the resident list.
 fn canonical_input(
     mut input: ScenarioRoomInputV1,
 ) -> Result<ScenarioRoomInputV1, ScenarioRoomErrorV1> {
@@ -713,7 +820,68 @@ fn canonical_input(
     input.initial_conditions.sort_by(|left, right| {
         (left.entity_id, &left.dimension).cmp(&(right.entity_id, &right.dimension))
     });
-    first_failure(&order_checks(&input)).map(|()| input)
+    first_failure(&order_checks(&input))?;
+    let listed = input.model_residents.listed.take();
+    input.model_residents.listed = canonical_residents(&input.participants, listed)?;
+    Ok(input)
+}
+
+/// The agent participants, in the order they are listed.
+fn agents(participants: &[RoomParticipantV1]) -> impl Iterator<Item = EntityId> + '_ {
+    participants
+        .iter()
+        .filter(|participant| participant.kind == RoomParticipantKindV1::Agent)
+        .map(|participant| participant.entity_id)
+}
+
+/// The resident list sorted, and left out where it names every agent.
+fn canonical_residents(
+    participants: &[RoomParticipantV1],
+    listed: Option<Vec<EntityId>>,
+) -> Result<Option<Vec<EntityId>>, ScenarioRoomErrorV1> {
+    let Some(mut listed) = listed else {
+        return Ok(None);
+    };
+    let agents: Vec<EntityId> = agents(participants).collect();
+    listed.sort_unstable();
+    let named = !listed.is_empty()
+        && strictly_ascending(listed.iter())
+        && listed.iter().all(|resident| agents.contains(resident));
+    named
+        .then(|| (listed.len() < agents.len()).then_some(listed))
+        .ok_or(ScenarioRoomErrorV1::ResidentList)
+}
+
+/// One bit per agent participant in canonical order, most significant first,
+/// filled with zero bits to a whole hexadecimal digit.
+fn resident_mask(participants: &[RoomParticipantV1], listed: &[EntityId]) -> String {
+    let bits: Vec<bool> = agents(participants)
+        .map(|agent| listed.contains(&agent))
+        .collect();
+    bits.chunks(4)
+        .filter_map(|digit| {
+            let value = digit
+                .iter()
+                .zip([8_u32, 4, 2, 1])
+                .filter(|&(&set, _)| set)
+                .map(|(_, bit)| bit)
+                .sum();
+            char::from_digit(value, 16)
+        })
+        .collect()
+}
+
+/// The agents a stored `residents` member sets a bit for. A member admission
+/// never writes does not re-encode to itself, so it is refused with the payload.
+fn masked_agents(participants: &[RoomParticipantV1], mask: &str) -> Vec<EntityId> {
+    let bits = mask.chars().flat_map(|digit| {
+        let value = digit.to_digit(16).unwrap_or(0);
+        [8, 4, 2, 1].map(|bit| value & bit != 0)
+    });
+    agents(participants)
+        .zip(bits)
+        .filter_map(|(agent, set)| set.then_some(agent))
+        .collect()
 }
 
 /// The schema-version, bound and per-field checks of an unsorted input.
@@ -1008,6 +1176,16 @@ struct WireDescriptor {
     privacy_export_ref: String,
     #[serde(default)]
     resident_key_backup: Option<String>,
+    #[serde(default)]
+    residents: Option<String>,
+    #[serde(default)]
+    resident_goals: Option<String>,
+    #[serde(default)]
+    resident_memory_codes: Option<String>,
+    #[serde(default)]
+    speech_topics: Option<String>,
+    #[serde(default)]
+    speech_templates: Option<String>,
     correlation_id: String,
     plugin_composition_hash: String,
     rule_set_hash: String,
@@ -1044,7 +1222,18 @@ struct WireCondition {
 }
 
 impl WireDescriptor {
+    /// The stored document digests; `None` where one does not read.
+    fn document_digests(&self) -> Option<RoomDocumentDigestsV1> {
+        RoomDocumentDigestsV1::from_members([
+            self.resident_goals.as_deref(),
+            self.resident_memory_codes.as_deref(),
+            self.speech_topics.as_deref(),
+            self.speech_templates.as_deref(),
+        ])
+    }
+
     fn into_parts(self) -> Option<WireParts> {
+        let documents = self.document_digests();
         let participants = self
             .participants
             .iter()
@@ -1080,7 +1269,9 @@ impl WireDescriptor {
                     .zip(hex_bytes::<32>(&self.descriptor_hash).map(Hash::from_bytes)),
             );
         let key_backup = RoomKeyBackupV1::from_member(self.resident_key_backup.as_deref()).ok();
-        let lists = participants.zip(initial_conditions).zip(key_backup);
+        let lists = participants
+            .zip(initial_conditions)
+            .zip(key_backup.zip(documents));
         identity.zip(lists).map(
             |(
                 (
@@ -1090,7 +1281,7 @@ impl WireDescriptor {
                     ),
                     stored_hashes,
                 ),
-                ((participants, initial_conditions), resident_key_backup),
+                ((participants, initial_conditions), (resident_key_backup, documents)),
             )| WireParts {
                 room_id,
                 revision,
@@ -1098,6 +1289,13 @@ impl WireDescriptor {
                 plugin_composition_hash,
                 stored_hashes,
                 input: ScenarioRoomInputV1 {
+                    model_residents: RoomResidentsV1 {
+                        listed: self
+                            .residents
+                            .as_deref()
+                            .map(|mask| masked_agents(&participants, mask)),
+                        documents,
+                    },
                     schema_version: self.schema_version,
                     tick_duration_ms: self.tick_duration_ms,
                     max_ticks: self.max_ticks,

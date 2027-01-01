@@ -102,10 +102,14 @@ fn compiled_catalogue_matches_catalogue_generation() -> TestResult {
             )
         })
         .collect::<Vec<_>>();
-    assert_eq!(ADMITTED_PLUGINS_CATALOGUE_GENERATION, 1);
+    assert_eq!(ADMITTED_PLUGINS_CATALOGUE_GENERATION, 2);
     assert_eq!(
         entries,
         [
+            (
+                "agent",
+                "9529bf5e0dad3b2cc2631138f057896065e5cd887e1db5ac9575371bccaf2070",
+            ),
             (
                 "gateway-world-actions",
                 "988699bb5d887cb637e7c64990b000b08d285236b106681756225da87394e403",
@@ -436,7 +440,7 @@ async fn served_route_discloses_context_tracks_generations_and_enforces_auth() -
         send_get(&app_two, "/v1/authoring-context", Some(ACTOR), None).await?;
     assert_eq!(status_two, StatusCode::OK);
     assert_eq!(body_two["redaction_generation"], 3);
-    assert_eq!(body_two["generation"], 7);
+    assert_eq!(body_two["generation"], 8);
     assert_eq!(body_two["world_bodies"], json!([BODY_ONE, BODY_TWO]));
     assert_ne!(
         body_two["provenance"]["digest"],

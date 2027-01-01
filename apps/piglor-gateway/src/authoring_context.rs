@@ -26,7 +26,7 @@ const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_PLUGIN_ID_BYTES: usize = 128;
 /// Monotonic generation of the host's compiled `admitted_plugins` catalogue;
 /// increment whenever the shipped catalogue membership or digests change.
-const ADMITTED_PLUGINS_CATALOGUE_GENERATION: u64 = 1;
+const ADMITTED_PLUGINS_CATALOGUE_GENERATION: u64 = 2;
 
 /// Strict `SemVer` 2.0.0 core triple used for numeric version ordering.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

@@ -1110,6 +1110,7 @@ fn pattern(source: &str) -> Option<Matcher> {
 fn hex_pattern(source: &str) -> Option<Matcher> {
     let matcher: Matcher = match source {
         r"^[0-9a-f]{64}$" => digest_hex,
+        r"^[0-9a-f]{1,64}$" => short_hex,
         r"^[0-9a-f]{128}$" => |text| text.len() == 128 && all_hex(text),
         r"^(?!0{32})[0-9a-f]{32}$" => nonzero_hex,
         r"^([0-9a-f]{2})*$" => even_hex,
@@ -1183,6 +1184,10 @@ fn plain_version(text: &str) -> bool {
 
 fn all_hex(text: &str) -> bool {
     text.bytes().all(|byte| hex_digit(byte).is_some())
+}
+
+fn short_hex(text: &str) -> bool {
+    (1..=64).contains(&text.len()) && all_hex(text)
 }
 
 fn nonzero_hex(text: &str) -> bool {

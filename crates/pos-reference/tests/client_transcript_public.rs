@@ -1575,7 +1575,7 @@ fn assert_patterns(cases: &[(&str, Vec<String>, Vec<String>)]) -> TestResult {
 #[test]
 fn each_pattern_of_an_answer_matches_as_written() -> TestResult {
     let digest = "0a".repeat(32);
-    let cases: [(&str, Vec<String>, Vec<String>); 6] = [
+    let cases: [(&str, Vec<String>, Vec<String>); 7] = [
         (
             r"^(?!0{32})[0-9a-f]{32}$",
             vec![digest[..32].into()],
@@ -1610,6 +1610,11 @@ fn each_pattern_of_an_answer_matches_as_written() -> TestResult {
             r"^[a-z][a-z0-9-]{0,47}$",
             vec!["a".repeat(48)],
             vec!["a".repeat(49), "0".into()],
+        ),
+        (
+            r"^[0-9a-f]{1,64}$",
+            vec!["0".into(), "f".repeat(64)],
+            vec![String::new(), "0".repeat(65), "A".into(), "g".into()],
         ),
     ];
     assert_patterns(&cases)

@@ -51,6 +51,8 @@ fn every_rule_is_read_at_its_largest_value() {
         ("resident_reorder_window", 4),
         ("resident_free_text", 1),
         ("resident_adult_only", 1),
+        ("resident_speech_length_cap", 280),
+        ("resident_speech_retention_days", 30),
         ("resident_forwarded_inputs_max", 3837),
         ("resident_act_window", 16),
         ("resident_memory_max_entries", 256),
@@ -107,6 +109,8 @@ fn a_value_outside_its_range_is_refused() {
         ("resident_quiet_ticks", 257),
         ("resident_fade_ticks", 1_000_001),
         ("resident_tier_max", -1),
+        ("resident_speech_length_cap", -1),
+        ("resident_speech_retention_days", -1),
     ] {
         assert_eq!(
             admit(&[(name, count)]),
@@ -166,12 +170,42 @@ fn the_residents_fit_the_tier_and_the_input_bound() {
 }
 
 #[test]
+fn free_text_needs_its_delay_and_retention_in_a_room_for_adults() {
+    let on = [
+        ("resident_free_text", 1),
+        ("resident_render_delay", 1),
+        ("resident_speech_retention_days", 0),
+        ("resident_adult_only", 1),
+    ];
+    assert_eq!(admit(&on), Ok(Some(DEFAULTS)));
+    for absent in ["resident_render_delay", "resident_speech_retention_days"] {
+        let given: Vec<_> = on.into_iter().filter(|(name, _)| *name != absent).collect();
+        assert_eq!(
+            admit(&given),
+            Err(ResidentAdmissionError::RuleMissing),
+            "{absent}"
+        );
+    }
+    for changed in [&on[..3], &[on[0], on[1], on[2], ("resident_adult_only", 0)]] {
+        assert_eq!(admit(changed), Err(ResidentAdmissionError::RuleRange));
+    }
+    assert_eq!(admit(&[("resident_free_text", 0)]), Ok(Some(DEFAULTS)));
+    // A room without residents says nothing in free text.
+    assert_eq!(
+        admit(&[("resident_tier_max", 0), ("resident_free_text", 1)]),
+        Ok(None)
+    );
+}
+
+#[test]
 fn a_refusal_reads_as_its_reason_code() {
     let codes = [
         ResidentAdmissionError::RuleMissing,
         ResidentAdmissionError::RuleRange,
         ResidentAdmissionError::TierExceeded,
         ResidentAdmissionError::CatalogueTooLarge,
+        ResidentAdmissionError::DocumentInvalid,
+        ResidentAdmissionError::DocumentMissing,
     ]
     .map(|reason| reason.to_string());
     assert_eq!(
@@ -180,7 +214,9 @@ fn a_refusal_reads_as_its_reason_code() {
             "resident-rule-missing",
             "resident-rule-range",
             "resident-tier-exceeded",
-            "catalogue-too-large"
+            "catalogue-too-large",
+            "room-document-invalid",
+            "room-document-missing"
         ]
     );
 }

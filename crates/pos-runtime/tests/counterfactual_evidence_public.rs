@@ -1947,6 +1947,7 @@ fn room(registry: &PluginRegistry) -> TestResult<ScenarioRoomDescriptorV1> {
         governance_ref: entity(),
         privacy_export_ref: entity(),
         resident_key_backup: None,
+        model_residents: pos_runtime::RoomResidentsV1::default(),
     };
     Ok(ScenarioRoomDescriptorV1::admit_first(
         entity(),

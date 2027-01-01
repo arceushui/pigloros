@@ -1,5 +1,10 @@
 [
   {
+    "plugin_id": "agent",
+    "release_digest": "9529bf5e0dad3b2cc2631138f057896065e5cd887e1db5ac9575371bccaf2070",
+    "version": "0.1.0"
+  },
+  {
     "plugin_id": "gateway-world-actions",
     "release_digest": "988699bb5d887cb637e7c64990b000b08d285236b106681756225da87394e403",
     "version": "0.1.0"

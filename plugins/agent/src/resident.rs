@@ -7,6 +7,7 @@ use pos_core::ids::EntityId;
 use std::collections::BTreeSet;
 
 pub mod act;
+pub mod documents;
 pub mod rules;
 pub mod speech;
 pub mod step;

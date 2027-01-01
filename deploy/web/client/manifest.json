@@ -129,8 +129,8 @@
     },
     {
       "path": "views/author.js",
-      "size": 14865,
-      "blake3": "41c18dea47c5225ff040f1a85df719241741e6f8fd9090bad354e56ed4be188c"
+      "size": 15035,
+      "blake3": "9b2a6f64cdb614db26ad62d8c9b7cc8a42a45f0b9639623f2b08b65907a43f76"
     },
     {
       "path": "views/compare.js",

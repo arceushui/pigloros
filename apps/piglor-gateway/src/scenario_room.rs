@@ -5,25 +5,28 @@
 //! worker admits the operation as one immutable revision
 //! ([`crate::executor::scenario_room`]). The response is the
 //! `ScenarioRoomRevision` resource: the frozen envelope, the admitted
-//! descriptor and the committed Event receipt.
+//! descriptor and the committed Event receipt. A write may carry the room's
+//! documents, and a read returns each one's exact bytes.
 
 use axum::http::StatusCode;
 use std::sync::Arc;
 
 use pos_core::{AuthorityErrorV1, AuthorizationOutcomeV1, EntityId, EventId, Hash};
+use pos_plugin_agent::AgentPlugin;
 use pos_plugin_society::{SocietyArea, SocietyAreaPlugin};
 use pos_runtime::{
-    HostCatalogueEntryV1, RoomInitialConditionV1, RoomKeyBackupV1, RoomParticipantKindV1,
-    RoomParticipantV1, RoomPluginRefV1, RoomRuleV1, ScenarioRoomCatalogueV1,
-    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomInputV1,
+    HostCatalogueEntryV1, RoomDocumentDigestsV1, RoomDocumentKindV1, RoomInitialConditionV1,
+    RoomKeyBackupV1, RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1, RoomResidentsV1,
+    RoomRuleV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1, ScenarioRoomErrorV1,
+    ScenarioRoomInputV1,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 use crate::{
     executor::scenario_room::{
-        RoomAdmissionV1, RoomClaimV1, RoomOperationV1, RoomOutcomeV1, RoomStoreErrorV1,
-        StoredRoomRevisionV1,
+        RoomAdmissionV1, RoomClaimV1, RoomDocumentTextsV1, RoomOperationV1, RoomOutcomeV1,
+        RoomStoreErrorV1, StoredRoomRevisionV1,
     },
     problem::{ProblemCodeV1, ProblemV1},
     Gateway, GatewayAuthorization, GatewayError, GatewayOperationPermitV1, PendingAuthorityDenial,
@@ -110,6 +113,22 @@ impl From<RoomStoreErrorV1> for ProblemV1 {
                 StatusCode::TOO_MANY_REQUESTS,
                 "the room or request Timeline reached its Event ceiling (permanent)",
             ),
+            RoomStoreErrorV1::Resident(reason) => {
+                return Self::new(
+                    Code::AdmissionRejected,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    reason.to_string(),
+                )
+            }
+            RoomStoreErrorV1::InferenceUnavailable => {
+                return Self::new(
+                    Code::TemporarilyUnavailable,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "a room with model residents needs the inference service, \
+                     which cannot be reached",
+                )
+                .retryable()
+            }
             RoomStoreErrorV1::Store(error) => return Self::from(GatewayError::Store(error)),
             RoomStoreErrorV1::ModeUnavailable => {
                 return Self::new(
@@ -140,6 +159,13 @@ impl From<RoomAdmissionErrorV1> for ProblemV1 {
             }
             ScenarioRoomErrorV1::PluginNotBundled | ScenarioRoomErrorV1::RuleWithoutPlugin => {
                 (Code::AdmissionRejected, StatusCode::UNPROCESSABLE_ENTITY)
+            }
+            ScenarioRoomErrorV1::ResidentList => {
+                return Self::new(
+                    Code::AdmissionRejected,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "resident-list",
+                )
             }
             ScenarioRoomErrorV1::EntropyUnavailable | ScenarioRoomErrorV1::CorruptPayload => {
                 return Self::internal(StatusCode::INTERNAL_SERVER_ERROR)
@@ -181,12 +207,41 @@ struct WireInputV1 {
     privacy_export_ref: String,
     #[serde(default, deserialize_with = "sent")]
     resident_key_backup: Option<String>,
+    #[serde(default, deserialize_with = "sent")]
+    residents: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "sent")]
+    resident_goals: Option<String>,
+    #[serde(default, deserialize_with = "sent")]
+    resident_memory_codes: Option<String>,
+    #[serde(default, deserialize_with = "sent")]
+    speech_topics: Option<String>,
+    #[serde(default, deserialize_with = "sent")]
+    speech_templates: Option<String>,
+    #[serde(default, deserialize_with = "sent")]
+    documents: Option<WireDocumentsV1>,
 }
 
-/// A member that was sent must carry a string: `null` is not the same as
+/// The documents of a write request, each as a string. They are not part of
+/// the descriptor.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireDocumentsV1 {
+    #[serde(default, deserialize_with = "sent")]
+    resident_goals: Option<String>,
+    #[serde(default, deserialize_with = "sent")]
+    resident_memory_codes: Option<String>,
+    #[serde(default, deserialize_with = "sent")]
+    speech_topics: Option<String>,
+    #[serde(default, deserialize_with = "sent")]
+    speech_templates: Option<String>,
+}
+
+/// A member that was sent must carry its value: `null` is not the same as
 /// leaving the member out.
-fn sent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
+fn sent<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -252,7 +307,39 @@ pub(crate) fn digest_bytes(text: &str) -> Option<[u8; 32]> {
 }
 
 impl WireInputV1 {
-    fn into_input(self) -> Option<ScenarioRoomInputV1> {
+    /// The resident members of the descriptor and the documents sent with
+    /// them.
+    fn resident_members(&mut self) -> Option<(RoomResidentsV1, RoomDocumentTextsV1)> {
+        let listed = self
+            .residents
+            .take()
+            .map(|residents| {
+                residents
+                    .iter()
+                    .map(|resident| canonical_entity(resident))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .map_or(Some(None), |listed| listed.map(Some));
+        let documents = RoomDocumentDigestsV1::from_members([
+            self.resident_goals.as_deref(),
+            self.resident_memory_codes.as_deref(),
+            self.speech_topics.as_deref(),
+            self.speech_templates.as_deref(),
+        ]);
+        let sent = self.documents.take().unwrap_or_default();
+        let texts = RoomDocumentTextsV1::new([
+            sent.resident_goals,
+            sent.resident_memory_codes,
+            sent.speech_topics,
+            sent.speech_templates,
+        ]);
+        listed
+            .zip(documents)
+            .map(|(listed, documents)| (RoomResidentsV1 { listed, documents }, texts))
+    }
+
+    fn into_input(mut self) -> Option<(ScenarioRoomInputV1, RoomDocumentTextsV1)> {
+        let residents = self.resident_members();
         let participants = self
             .participants
             .iter()
@@ -279,12 +366,16 @@ impl WireInputV1 {
         digest_bytes(&self.scheduler_seed)
             .zip(refs)
             .zip(participants.zip(initial_conditions).zip(key_backup))
+            .zip(residents)
             .map(
                 |(
-                    (scheduler_seed, (governance_ref, privacy_export_ref)),
-                    ((participants, initial_conditions), resident_key_backup),
+                    (
+                        (scheduler_seed, (governance_ref, privacy_export_ref)),
+                        ((participants, initial_conditions), resident_key_backup),
+                    ),
+                    (model_residents, documents),
                 )| {
-                    ScenarioRoomInputV1 {
+                    let input = ScenarioRoomInputV1 {
                         schema_version: self.schema_version,
                         tick_duration_ms: self.tick_duration_ms,
                         max_ticks: self.max_ticks,
@@ -312,10 +403,20 @@ impl WireInputV1 {
                         governance_ref,
                         privacy_export_ref,
                         resident_key_backup,
-                    }
+                        model_residents,
+                    };
+                    (input, documents)
                 },
             )
     }
+}
+
+/// A document name path segment: one of the four, otherwise `404`.
+pub(crate) fn parse_document_name(name: &str) -> Result<RoomDocumentKindV1, ProblemV1> {
+    RoomDocumentKindV1::ALL
+        .into_iter()
+        .find(|kind| kind.name() == name)
+        .ok_or_else(|| ProblemV1::from(RoomStoreErrorV1::NotFound))
 }
 
 /// A room ID path segment: a canonical ULID, otherwise `400`.
@@ -340,9 +441,10 @@ pub(crate) fn personas(input: &ScenarioRoomInputV1) -> Vec<EntityId> {
         .collect()
 }
 
-/// A parsed create request: its input and its digest.
+/// A parsed create request: its input, its documents and its digest.
 pub(crate) struct ParsedRoomRequestV1 {
     pub(crate) input: ScenarioRoomInputV1,
+    documents: RoomDocumentTextsV1,
     parent_revision: u64,
     request_digest: [u8; 32],
 }
@@ -354,8 +456,9 @@ pub(crate) fn parse_create(body: &Value) -> Result<ParsedRoomRequestV1, RoomFail
     CreateScenarioRoomRequestV1::deserialize(body)
         .ok()
         .and_then(|request| request.descriptor.into_input())
-        .map(|input| ParsedRoomRequestV1 {
+        .map(|(input, documents)| ParsedRoomRequestV1 {
             input,
+            documents,
             parent_revision: 0,
             request_digest: request_digest("create", None, body),
         })
@@ -376,11 +479,14 @@ pub(crate) fn parse_derive(
                 .into_input()
                 .map(|input| (input, parent_revision))
         })
-        .map(|(input, parent_revision)| ParsedRoomRequestV1 {
-            input,
-            parent_revision,
-            request_digest: request_digest("derive", Some(room_id), body),
-        })
+        .map(
+            |((input, documents), parent_revision)| ParsedRoomRequestV1 {
+                input,
+                documents,
+                parent_revision,
+                request_digest: request_digest("derive", Some(room_id), body),
+            },
+        )
         .ok_or(RoomFailureV1::Invalid)
 }
 
@@ -596,6 +702,7 @@ impl Gateway {
         let operation = RoomOperationV1::Create {
             claim,
             input: Box::new(input.clone()),
+            documents: request.documents,
         };
         self.room_write(permit, &input, operation).await
     }
@@ -621,6 +728,7 @@ impl Gateway {
             room_id,
             parent_revision: request.parent_revision,
             input: Box::new(input.clone()),
+            documents: request.documents,
         };
         self.room_write(permit, &input, operation).await
     }
@@ -634,6 +742,21 @@ impl Gateway {
     ) -> Result<RoomOutcomeV1, RoomFailureV1> {
         self.room_operation(RoomOperationV1::Read { room_id, revision }, actor)
             .await
+    }
+
+    /// Read the document of `kind` of revision `revision` of `room_id`.
+    pub(crate) async fn read_scenario_room_document(
+        &self,
+        room_id: EntityId,
+        revision: u64,
+        kind: RoomDocumentKindV1,
+        actor: Option<EntityId>,
+    ) -> Result<Vec<u8>, RoomFailureV1> {
+        self.store
+            .scenario_room_document(room_id, revision, kind, actor)
+            .await
+            .map_err(|error| RoomFailureV1::Gateway(GatewayError::from(error)))?
+            .map_err(RoomFailureV1::Store)
     }
 }
 
@@ -699,72 +822,10 @@ fn mode_profile_json(stored: &StoredRoomRevisionV1) -> Value {
     })
 }
 
-/// The `ScenarioRoomDescriptor` of an admitted revision, built from its
-/// fields: the members, values and canonical list order of its
+/// The `ScenarioRoomDescriptor` of an admitted revision: the JSON of its
 /// `room.revision.v1` payload.
 fn descriptor_json(descriptor: &ScenarioRoomDescriptorV1) -> Value {
-    let input = descriptor.input();
-    let plugins: Vec<Value> = input
-        .plugins
-        .iter()
-        .map(|plugin| json!({"plugin_id": plugin.plugin_id, "version": plugin.version}))
-        .collect();
-    let rules: Vec<Value> = input
-        .rules
-        .iter()
-        .map(|rule| json!({"rule_id": rule.rule_id, "value_micro": rule.value_micro}))
-        .collect();
-    let participants: Vec<Value> = input
-        .participants
-        .iter()
-        .map(|participant| {
-            json!({
-                "entity_id": participant.entity_id.to_string(),
-                "kind": participant.kind.as_str(),
-            })
-        })
-        .collect();
-    let initial_conditions: Vec<Value> = input
-        .initial_conditions
-        .iter()
-        .map(|condition| {
-            json!({
-                "entity_id": condition.entity_id.to_string(),
-                "dimension": condition.dimension,
-                "value_micro": condition.value_micro,
-            })
-        })
-        .collect();
-    let body = json!({
-        "room_id": descriptor.room_id().to_string(),
-        "revision": descriptor.revision().get(),
-        "schema_version": input.schema_version,
-        "tick_duration_ms": input.tick_duration_ms,
-        "max_ticks": input.max_ticks,
-        "scheduler_seed": hex(&input.scheduler_seed),
-        "scheduler_policy": input.scheduler_policy,
-        "intervention_policy": input.intervention_policy,
-        "plugins": plugins,
-        "rules": rules,
-        "participants": participants,
-        "initial_conditions": initial_conditions,
-        "governance_ref": input.governance_ref.to_string(),
-        "privacy_export_ref": input.privacy_export_ref.to_string(),
-        "correlation_id": hex(descriptor.correlation_id().as_bytes()),
-        "plugin_composition_hash": hex(descriptor.plugin_composition_hash().as_bytes()),
-        "rule_set_hash": hex(descriptor.rule_set_hash().as_bytes()),
-        "descriptor_hash": hex(descriptor.descriptor_hash().as_bytes()),
-    });
-    with_key_backup(body, input.resident_key_backup)
-}
-
-/// `body` with the `resident_key_backup` member, which only a room that
-/// declines the backup has.
-fn with_key_backup(mut body: Value, key_backup: Option<RoomKeyBackupV1>) -> Value {
-    if let Some(key_backup) = key_backup {
-        body["resident_key_backup"] = Value::from(key_backup.as_str());
-    }
-    body
+    serde_json::from_slice(descriptor.payload()).unwrap_or_default()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -780,6 +841,9 @@ fn hex(bytes: &[u8]) -> String {
 /// this catalogue does not register or run a Plugin, so rooms work before an
 /// EPF1 is installed.
 pub(crate) fn room_catalogue() -> ScenarioRoomCatalogueV1 {
+    let agent = HostCatalogueEntryV1::<AgentPlugin>::agent()
+        .scenario_room_catalogue_v1(&())
+        .ok();
     let action = crate::FrozenGatewayActionConfiguration::resolve(std::iter::empty())
         .ok()
         .and_then(|frozen| {
@@ -792,7 +856,7 @@ pub(crate) fn room_catalogue() -> ScenarioRoomCatalogueV1 {
             .scenario_room_catalogue_v1(&area)
             .ok()
     });
-    std::iter::once(action).chain(areas).flatten().collect()
+    [agent, action].into_iter().chain(areas).flatten().collect()
 }
 
 /// The `provenance.digest` of one `ScenarioRoomRevision`.
