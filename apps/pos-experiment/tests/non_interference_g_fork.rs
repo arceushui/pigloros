@@ -212,6 +212,13 @@ fn every_g_fork_coordinate_executes_or_stays_typed_non_executed_and_matches_its_
     let work = tempfile::tempdir()?;
     let executed = execute_every_coordinate(work.path())?;
     assert_eq!(executed.len(), 12);
+    if let Ok(out) = std::env::var("NIA1_OUT") {
+        fs::create_dir_all(&out)?;
+        for ((variant, mode), execution) in &executed {
+            let path = format!("{out}/{}.nia1", case_id(*variant, *mode));
+            fs::write(path, execution.canonical_bytes())?;
+        }
+    }
 
     let checked_in = checked_in()?;
     for ((variant, mode), execution) in &executed {
