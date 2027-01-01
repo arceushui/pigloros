@@ -31,8 +31,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: owned, case: "20:2:20:1", ticks: 1500 }
-          - { name: unowned, case: "20:2:20:0", ticks: 1500 }
+          - { name: owned, case: "20:2:20:1", ticks: 5000 }
+          - { name: unowned, case: "20:2:20:0", ticks: 5000 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
