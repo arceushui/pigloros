@@ -61,6 +61,8 @@ function exports(ctx) {
       shown,
       stateLine(read.state),
       h("p", {}, `Replay claim: ${claim(read.replay_claim)}`),
+      (read.series.more || read.series.volume > 1) &&
+        h("p", {}, `Volume ${read.series.volume} of a series. Save export saves this volume and the ones after it.`),
       read.repro_manifest &&
         h(
           "p",
@@ -107,7 +109,7 @@ function exports(ctx) {
   const parts = [
     ["events", "Events of your Timelines", true],
     ["revisions", "Preference and OptionSpec revisions", true],
-    ["ensemble", "Requests and results of your Forks", false],
+    ["ensemble", "Requests and results of your Forks", true],
   ].map(([value, label, on]) => [value, label, box({ checked: on })]);
   const acknowledged = box();
   return h(

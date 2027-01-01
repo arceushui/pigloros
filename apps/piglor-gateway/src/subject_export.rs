@@ -9,7 +9,8 @@
 //! the stored consent re-check of a member read (P4), both with ADN1 denial
 //! evidence, the export seal of a new export, the signature of a served
 //! manifest, the store-wide single-flight build slot
-//! (`export_builds_in_flight`) and the typed outcomes. A request builds its
+//! (`export_builds_in_flight`) and the typed outcomes. One request builds one
+//! volume; a follow-on names the volume it continues. A request builds its
 //! export in short commands on the store worker
 //! ([`crate::executor::subject_export`]): a pin step, build steps and a final
 //! step. The permit of its decision is held across the pin step and, decided
@@ -34,7 +35,7 @@ use pos_core::{
 };
 use pos_runtime::{
     export_cut_digest_v1, export_idempotency_key_digest_v1, subject_export_claim_key_v1,
-    ErasureExecutionHostV1, ExportClaimV1, ExportIncludeV1, ExportMemberContentV1,
+    ErasureExecutionHostV1, ExportClaimV3, ExportIncludeV1, ExportMemberContentV1,
     ExportReplayReleaseV1, SubjectExportClassV1, SubjectExportLifecycleV1,
 };
 
@@ -64,17 +65,20 @@ pub enum SubjectExportFailureV1 {
     /// A failure every protected operation shares.
     ///
     /// An authority or consent denial (recorded as ADN1 evidence first), a
-    /// permit without a decision, a store command that never ran, a size
-    /// refusal at admission ([`GatewayError::ExportBuildTooLarge`]) or a
-    /// passed build deadline ([`GatewayError::EventReadTimeExceeded`]).
+    /// permit without a decision, a store command that never ran or a passed
+    /// build deadline ([`GatewayError::EventReadTimeExceeded`]).
     Gateway(GatewayError),
     /// Another export build holds the store-wide build slot (P33).
     BuildBusy,
     /// No such export or member, one the caller may not read, or a member
     /// whose Timeline the store hides for geographic evidence (`404`).
     NotFound,
-    /// The `Idempotency-Key` was used for a different request.
+    /// The `Idempotency-Key` was used for a different request, or the volume
+    /// to continue already has a successor.
     IdempotencyConflict,
+    /// The volume to continue is the last of its series, or includes other
+    /// classes.
+    InvalidContinuation,
     /// The Principal used its per-minute export claims until the window closes.
     QuotaExceeded {
         /// The time left in the current window.
@@ -102,7 +106,7 @@ impl From<GatewayError> for SubjectExportFailureV1 {
 
 /// The `202` admission of one Subject Export (ADR-142 P31).
 ///
-/// Every member is a function of the stored `EXQ2` and the presented key,
+/// Every member is a function of the stored `EXQ3` and the presented key,
 /// so an exact retry answers exactly these values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubjectExportReceiptV1 {
@@ -111,11 +115,11 @@ pub struct SubjectExportReceiptV1 {
     pub export_id: EventId,
     /// BLAKE3 of the presented `Idempotency-Key` bytes.
     pub idempotency_key_digest: [u8; 32],
-    /// `bound_inputs.cut`: the digest of `EXQ2` fields 9 and 10.
+    /// `bound_inputs.cut`: the digest of the cut the claim pins.
     pub cut: [u8; 32],
-    /// `bound_inputs.consent`: `EXQ2` field 6.
+    /// `bound_inputs.consent`: `EXQ3` field 6.
     pub consent: [u8; 32],
-    /// `bound_inputs.mode_profile`: `EXQ2` field 7.
+    /// `bound_inputs.mode_profile`: `EXQ3` field 7.
     pub mode_profile: [u8; 32],
 }
 
@@ -148,20 +152,35 @@ pub struct SubjectExportMemberItemV1 {
     pub hidden: bool,
 }
 
+/// The place of one export in its series of volumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubjectExportSeriesV1 {
+    /// The export ID of the first volume.
+    pub series_id: EventId,
+    /// The number of this volume, from 1.
+    pub volume: u64,
+    /// The export ID of the next volume, once one committed.
+    pub next_export_id: Option<EventId>,
+    /// Whether the series holds more than this volume and those before it.
+    pub more: bool,
+}
+
 /// One page of one Subject Export as `getExport` reads it (ADR-142 P35).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubjectExportPageV1 {
     /// The export ID.
     pub export_id: EventId,
     /// The stored claim, without the seal it names.
-    pub claim: ExportClaimV1,
+    pub claim: ExportClaimV3,
+    /// The place of the export in its series.
+    pub series: SubjectExportSeriesV1,
     /// The store's redaction generation (P37).
     pub generation: u64,
     /// The binding the claim's commit evidence records.
     pub mode_profile: GatewayModeBindingRecordV1,
     /// The `provenance.digest` of P38.
     pub provenance_digest: [u8; 32],
-    /// The digest and size of this read's `EXM2`.
+    /// The digest and size of this read's `EXM3`.
     pub manifest: ExportMemberContentV1,
     /// The export's claim.
     pub replay_claim: ErasureReplayClaimV1,
@@ -283,8 +302,10 @@ impl Gateway {
     /// Admit one `createExport` request under its decision's `permit`.
     ///
     /// This is ADR-142 section 7 from step 4 on; the route answers steps 1
-    /// to 3. The consent check comes first, then a read-only claim lookup:
-    /// an exact retry is answered from its stored `EXQ2` without a build
+    /// to 3. With `continue_from`, the request makes the volume after that
+    /// export of the same caller. The consent check comes first, then a
+    /// read-only claim lookup:
+    /// an exact retry is answered from its stored `EXQ3` without a build
     /// slot. A fresh request takes the store-wide build slot, pins its cut,
     /// releases the permit and builds its members in steps. The decision and
     /// the consent are taken again for the final command, which appends the
@@ -303,9 +324,11 @@ impl Gateway {
         permit: GatewayOperationPermitV1,
         idempotency_key: &str,
         include: ExportIncludeV1,
+        continue_from: Option<EventId>,
     ) -> Result<SubjectExportReceiptV1, SubjectExportFailureV1> {
         let abandoned = AtomicBool::new(false);
-        self.admit_subject_export_unless(permit, idempotency_key, include, &abandoned)
+        let request = (include, continue_from);
+        self.admit_subject_export_unless(permit, idempotency_key, request, &abandoned)
             .await
     }
 
@@ -315,7 +338,7 @@ impl Gateway {
         &self,
         permit: GatewayOperationPermitV1,
         idempotency_key: &str,
-        include: ExportIncludeV1,
+        (include, continue_from): (ExportIncludeV1, Option<EventId>),
         abandoned: &AtomicBool,
     ) -> Result<SubjectExportReceiptV1, SubjectExportFailureV1> {
         let (principal_id, actor) = export_acting(&permit)?;
@@ -325,6 +348,7 @@ impl Gateway {
             principal_id,
             actor,
             include,
+            continue_from,
             claim_key: subject_export_claim_key_v1(principal_id, actor, idempotency_key),
             consent_ref,
             consent_digest,
@@ -519,7 +543,7 @@ impl Gateway {
             .export_command(move |host| pin_new_export(host, &commit, &pinning, Instant::now()))
             .await?;
         let new = match pinned {
-            ExportPinV1::Retried(admitted) => return Ok(admitted),
+            ExportPinV1::Retried(admitted) => return Ok(*admitted),
             ExportPinV1::Build(new) => *new,
         };
         drop(permit);

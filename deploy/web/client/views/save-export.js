@@ -1,16 +1,21 @@
 // Saving an export: the signature of its list of contents as `signature.json`, and the bytes of
-// each member as `members/<index>.cbor`, in one archive.
+// each member as `members/<index>.cbor`, in one archive. A large history is a series of volumes,
+// each its own export and archive: one save goes on from the chosen volume to the last, making
+// the volumes that do not exist yet.
 
 import { h, replace } from "../dom.js";
 import { requests } from "../gateway.js";
 import { problemNode } from "../states.js";
 import { blake3Hex } from "../starter-worlds/blake3.js";
 import { zip } from "../zip.js";
+import { change } from "./shared.js";
 
-const MANIFEST_DOMAIN = new TextEncoder().encode("PiglorOS.GatewayExportManifest.v2\0");
+const MANIFEST_DOMAIN = new TextEncoder().encode("PiglorOS.GatewayExportManifest.v3\0");
 // What the Gateway answers for one member that has lost its bytes.
 const GONE = ["deleted", "not-found-or-unavailable"];
 const TRIES = 3;
+// The statuses that say the same request may succeed later.
+const LATER = [429, 503, 504];
 
 function download(blob, name) {
   const url = URL.createObjectURL(blob);
@@ -94,7 +99,8 @@ async function collect(ctx, id, left) {
     files.push(["signature.json", new TextEncoder().encode(JSON.stringify(signature))]);
   }
   const without = read.members.filter((member) => member.digest === null).map((member) => member.index);
-  return { files, missing, without, signed: Boolean(signature) };
+  const { series, include } = read.first;
+  return { files, missing, without, signed: Boolean(signature), series, include };
 }
 
 function report(name, { missing, without, signed }) {
@@ -113,34 +119,78 @@ function report(name, { missing, without, signed }) {
   ];
 }
 
-// Saves the export `id` and says in `notice` what was saved. Nothing is saved once `left` says
-// that the view was left or drawn again.
-export async function saveExport(ctx, id, notice, left) {
-  replace(notice, h("p", {}, "Reading the export…"));
+// The volume `id`, read again while its list of contents keeps changing.
+async function volume(ctx, id, left) {
   let found;
   for (let turn = 0; turn < TRIES; turn += 1) {
     found = await collect(ctx, id, left);
     // Also after the last bytes were read.
-    if (left()) {
-      return;
-    }
-    if (!found.changed) {
+    if (left() || !found.changed) {
       break;
     }
   }
-  if (found.files) {
-    const name = `export-${id}.zip`;
-    download(zip(found.files), name);
-    replace(notice, report(name, found));
-  } else if (found.answer) {
-    replace(notice, problemNode(found.answer));
-  } else {
-    let why = "The export did not match its list of contents, or kept changing.";
-    if (found.empty) {
-      why = "This export has no list of contents any more.";
-    } else if (found.contradicted) {
-      why = "The Gateway's answer about the export's signature contradicts itself.";
+  return found;
+}
+
+// Why the volume read as `found` was not saved.
+function failure(found, first) {
+  if (found.answer) {
+    return [problemNode(found.answer), LATER.includes(found.answer.status) && h("p", {}, "Try again later.")];
+  }
+  let why = "The export did not match its list of contents, or kept changing.";
+  if (found.empty) {
+    why = "This export has no list of contents any more.";
+  } else if (found.contradicted) {
+    why = "The Gateway's answer about the export's signature contradicts itself.";
+  }
+  const kept = first ? "Nothing was saved." : "This volume was not saved.";
+  return h("p", { class: "problem", role: "alert" }, `${why} ${kept}`);
+}
+
+// Saves the export `id` and every later volume of its series, and says in `notice` what was
+// saved. Nothing more is saved once `left` says that the view was left or drawn again.
+export async function saveExport(ctx, id, notice, left) {
+  const saved = h("div", {});
+  const status = h("div", {}, h("p", {}, "Reading the export…"));
+  replace(notice, saved, status);
+  let current = id;
+  for (let first = true; ; first = false) {
+    const found = await volume(ctx, current, left);
+    if (left()) {
+      return;
     }
-    replace(notice, h("p", { class: "problem", role: "alert" }, `${why} Nothing was saved.`));
+    if (!found.files) {
+      replace(status, failure(found, first), !first && goOn(current));
+      return;
+    }
+    const name = `export-${current}.zip`;
+    download(zip(found.files), name);
+    const { series, include } = found;
+    const one = series.volume === 1 && !series.more;
+    saved.append(h("div", {}, !one && h("p", {}, `Volume ${series.volume} of its series:`), report(name, found)));
+    if (!series.more) {
+      replace(status, !one && h("p", {}, "The series has no more volumes."));
+      return;
+    }
+    if (series.next_export_id !== null) {
+      current = series.next_export_id;
+      replace(status, h("p", {}, "Reading the next volume…"));
+      continue;
+    }
+    const made = h("div", {});
+    replace(status, made);
+    const receipt = await change(ctx, requests.createExport(include, current), "Make the next volume", made);
+    if (left()) {
+      return;
+    }
+    if (!receipt) {
+      status.append(goOn(current));
+      return;
+    }
+    current = receipt.request_id;
+    replace(status, h("p", {}, "Reading the next volume…"));
   }
 }
+
+const goOn = (id) =>
+  h("p", {}, `The series is not fully saved. To go on later, choose export ${id} and press Save export.`);

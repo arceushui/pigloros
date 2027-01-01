@@ -6380,6 +6380,33 @@ impl MemoryStore {
     }
 }
 
+const EXPORT_REQUEST_EVENT_TYPE: &str = "export.request.v1";
+const EXPORT_VOLUME_EVENT_TYPE: &str = "export.volume.v1";
+
+fn is_export_claim_event(event: &Event) -> bool {
+    [EXPORT_REQUEST_EVENT_TYPE, EXPORT_VOLUME_EVENT_TYPE].contains(&event.event_type.as_str())
+}
+
+impl MemoryStore {
+    /// The claim Event of `timeline` that `matches`, read by its ID.
+    fn read_located_export_claim(
+        &self,
+        timeline: TimelineId,
+        matches: impl Fn(&Event) -> bool,
+    ) -> Result<Option<Event>, CoreError> {
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            Ok(store.timelines.get(&timeline).and_then(|state| {
+                state
+                    .events
+                    .iter()
+                    .find(|event| matches(event))
+                    .map(|event| event.id)
+            }))
+        })
+        .and_then(|located| located.map_or(Ok(None), |id| self.read_event_by_id(timeline, id)))
+    }
+}
+
 impl EventStore for MemoryStore {
     fn commit_artifact_registration_batch(
         &mut self,
@@ -6934,6 +6961,7 @@ impl EventStore for MemoryStore {
         permit: &pos_core::HostTimelineReadPermitV1,
         owner: pos_core::EntityId,
         excluded: &[TimelineId],
+        from: Option<TimelineId>,
         maximum: usize,
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
         crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
@@ -6949,7 +6977,7 @@ impl EventStore for MemoryStore {
                 withheld: false,
             })
             .collect();
-        pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum)
+        pos_core::select_subject_timeline_scope(rows, owner, excluded, from, maximum)
             .into_iter()
             .map(|row| {
                 let fence = self.with_erasure_read_filter(
@@ -6961,6 +6989,44 @@ impl EventStore for MemoryStore {
                 crate::subject_scope_row_with_flags(row, fence, geographic)
             })
             .collect()
+    }
+
+    fn read_export_claim_by_entity(
+        &self,
+        timeline: TimelineId,
+        entity: pos_core::EntityId,
+    ) -> Result<Option<Event>, CoreError> {
+        self.read_located_export_claim(timeline, |event| {
+            event.entity == entity && is_export_claim_event(event)
+        })
+    }
+
+    fn read_export_claim_by_correlation(
+        &self,
+        timeline: TimelineId,
+        correlation: pos_core::CorrelationId,
+    ) -> Result<Option<Event>, CoreError> {
+        self.read_located_export_claim(timeline, |event| {
+            event.event_type.as_str() == EXPORT_VOLUME_EVENT_TYPE
+                && event.correlation_id == Some(correlation)
+        })
+    }
+
+    fn count_export_requests(
+        &self,
+        timeline: TimelineId,
+        maximum: usize,
+    ) -> Result<usize, CoreError> {
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            Ok(store.timelines.get(&timeline).map_or(0, |state| {
+                state
+                    .events
+                    .iter()
+                    .filter(|event| event.event_type.as_str() == EXPORT_REQUEST_EVENT_TYPE)
+                    .take(maximum.saturating_add(1))
+                    .count()
+            }))
+        })
     }
 
     fn root_timeline_count_bounded(&self, maximum: usize) -> Result<usize, CoreError> {
@@ -11931,7 +11997,7 @@ mod tests {
         gate.freeze_timeline_for_test(both);
         let permit = gate.host_timeline_read_permit();
         let rows = store
-            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], None, 10)
             .test_ok();
         let flags = rows
             .iter()
@@ -11964,7 +12030,7 @@ mod tests {
             .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
         let permit = gate.host_timeline_read_permit();
         let rows = store
-            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], None, 10)
             .test_ok();
         let withheld = rows
             .iter()
