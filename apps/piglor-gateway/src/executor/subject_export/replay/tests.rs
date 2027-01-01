@@ -296,7 +296,10 @@ fn built_new(
     }
     .ok_or("a fresh request builds")
     .must();
-    while !export_ok(new.build.step(host)).must() {}
+    while !export_ok(new.build.step(host)).must() {
+        new.build.hash_parts();
+    }
+    new.build.hash_parts();
     new
 }
 

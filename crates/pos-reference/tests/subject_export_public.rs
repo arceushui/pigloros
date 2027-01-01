@@ -491,7 +491,9 @@ fn an_inconsistent_manifest_fails() -> TestResult {
     let source_key = Value::Array(vec![uint(1), Value::Bytes(vec![1; 15]), uint(1)]);
     let reference = member_ref(2, &source_key)?;
     let mut saved = Saved::load()?;
-    saved.edit_row(3, 1, source_key)?.edit_row(3, 2, reference)?;
+    saved
+        .edit_row(3, 1, source_key)?
+        .edit_row(3, 2, reference)?;
     assert_eq!(saved.check()?, Err(Failure::Manifest), "revision ID");
     Ok(())
 }

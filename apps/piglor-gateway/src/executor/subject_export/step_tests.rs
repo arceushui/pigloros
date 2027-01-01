@@ -88,7 +88,10 @@ fn finish(
     admission: &ExportAdmissionV1,
     mut new: NewExportV1,
 ) -> ExportResult<AdmittedExportV1> {
-    while !new.build.step(host)? {}
+    while !new.build.step(host)? {
+        new.build.hash_parts();
+    }
+    new.build.hash_parts();
     finish_new_export(host, commit, admission, new, Instant::now())
 }
 
@@ -1261,7 +1264,10 @@ mod linux {
             ..sealing()
         };
         let mut new = pinned(&mut stage.host, &commit, &admission);
-        while !export_ok(new.build.step(&mut stage.host)).must() {}
+        while !export_ok(new.build.step(&mut stage.host)).must() {
+            new.build.hash_parts();
+        }
+        new.build.hash_parts();
         let new = export_ok(folded_new(&mut stage.host, new)).must();
         let admitted = export_ok(finish_new_export(
             &mut stage.host,
@@ -1718,7 +1724,10 @@ mod linux {
     ) -> ExportResult<FoldedRecords> {
         let commit = fresh_export_commit(stage.actor, key, EVENTS);
         let mut new = pinned(&mut stage.host, &commit, admission);
-        while !new.build.step(&mut stage.host)? {}
+        while !new.build.step(&mut stage.host)? {
+            new.build.hash_parts();
+        }
+        new.build.hash_parts();
         let mut fold = plan_export_fold(&mut new)?;
         let steps = fold_with(&mut stage.host, &mut fold, before)?;
         new.folded = Some(fold.into_folded());
@@ -1755,6 +1764,7 @@ mod linux {
         let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
         let mut new = pinned(&mut stage.host, &commit, admission);
         while !export_ok(new.build.step(&mut stage.host)).must() {}
+        new.build.hash_parts();
         let fold = export_ok(plan_export_fold(&mut new)).must();
         (new, fold)
     }

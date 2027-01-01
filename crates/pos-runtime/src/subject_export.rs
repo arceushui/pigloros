@@ -1030,7 +1030,7 @@ pub struct ExportEnsembleHeadV1 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportWrittenMemberV1 {
     /// The member digest of its bytes; `None` from a writer that was not told
-    /// the row count.
+    /// the row count, whose caller hashes the bytes itself.
     pub digest: Option<[u8; 32]>,
     /// The length of its bytes.
     pub byte_size: u64,

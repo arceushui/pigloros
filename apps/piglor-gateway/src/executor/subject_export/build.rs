@@ -26,11 +26,11 @@ use pos_core::{
 };
 use pos_runtime::{
     export_ensemble_row_len_v1, export_ensemble_rows_from_v1, export_event_read_cost_v1,
-    export_event_row_len_v1, export_event_rows_from_v1, ErasureExecutionHostV1, ExportDataSourceV1,
-    ExportEnsembleHeadV1, ExportEnsembleRowV1, ExportEventRowV1, ExportEventsHeadV1,
-    ExportForkPointV1, ExportManifestRowV1, ExportMemberContentV1, ExportMemberWriterV1,
-    ExportPositionV1, ExportReadBudgetV1, ExportReadErrorV1, ExportRevisionMemberV1,
-    OpenedDataHoldV1, SubjectExportMemberFactV1,
+    export_event_row_len_v1, export_event_rows_from_v1, export_member_digest_v1,
+    ErasureExecutionHostV1, ExportDataSourceV1, ExportEnsembleHeadV1, ExportEnsembleRowV1,
+    ExportEventRowV1, ExportEventsHeadV1, ExportForkPointV1, ExportManifestRowV1,
+    ExportMemberContentV1, ExportMemberWriterV1, ExportPositionV1, ExportReadBudgetV1,
+    ExportReadErrorV1, ExportRevisionMemberV1, OpenedDataHoldV1, SubjectExportMemberFactV1,
 };
 
 #[cfg(target_os = "linux")]
@@ -701,8 +701,6 @@ impl ExportBuildV1 {
         (first, own): (u64, OpenedEventsV1),
     ) -> BuildResult<()> {
         let written = writer.finish().ok().ok_or(ExportBuildErrorV1::Internal)?;
-        // Only the build of a claim does not know a part's row count. Such a
-        // part has no digest, which a claim does not list, and no bytes.
         let digest = written.digest.unwrap_or_default();
         let member = BuiltExportMemberV1 {
             row: ExportManifestRowV1 {
@@ -713,7 +711,8 @@ impl ExportBuildV1 {
                     byte_size: written.byte_size,
                 }),
             },
-            bytes: written.digest.and(written.bytes),
+            bytes: written.bytes,
+            unhashed: written.digest.is_none(),
             epoch: None,
             #[cfg(target_os = "linux")]
             read: Some(ExportMemberReadBackV1 {
@@ -803,6 +802,20 @@ impl ExportBuildV1 {
     fn push_member(&mut self, member: BuiltExportMemberV1) -> BuildResult<()> {
         charge_export_member(&mut self.total, member, &self.budget)
             .map(|member| self.members.push(member))
+    }
+
+    /// Hash the parts whose writer could not, off the store worker.
+    pub(crate) fn hash_parts(&mut self) {
+        // Only a build that splits leaves a part unhashed, and it keeps no bytes.
+        for member in self.members.iter_mut().filter(|member| member.unhashed) {
+            member
+                .bytes
+                .take()
+                .zip(member.row.content.as_mut())
+                .into_iter()
+                .for_each(|(bytes, content)| content.digest = export_member_digest_v1(&bytes));
+            member.unhashed = false;
+        }
     }
 
     /// Build the revisions that follow one another, on one port, so that

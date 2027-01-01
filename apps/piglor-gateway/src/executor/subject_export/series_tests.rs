@@ -443,6 +443,33 @@ fn the_head_of_the_row_list_counts_towards_a_part() {
     );
 }
 
+/// A claim's build does not know the row count of a part it starts, and
+/// hashes the part once it is written: the digest is the one of the bytes a
+/// read serves.
+#[test]
+fn a_split_part_of_a_claim_has_the_digest_of_the_bytes_a_read_serves() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 4);
+    let admission = export_admission_of(TWO_EVENT_PARTS);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let new = built(&mut host, &commit, &admission);
+    let claimed: Vec<_> = new
+        .build
+        .members()
+        .iter()
+        .map(|member| member.row.content.map(|content| content.digest))
+        .collect();
+    let now = Instant::now();
+    let export = export_ok(finish_new_export(&mut host, &commit, &admission, new, now)).must();
+    let served: Vec<_> = [1, 2]
+        .map(|index| member_bytes_of(&mut host, actor, export.export_id, index))
+        .into_iter()
+        .map(|read| Some(export_member_digest_v1(&export_ok(read).must())))
+        .collect();
+    assert_eq!(claimed, served);
+}
+
 /// The pin step lists at most one more item than a volume takes, so a cut
 /// that the Events fill pins no results root.
 #[test]
@@ -558,7 +585,10 @@ fn built(
     }
     .ok_or("a fresh request builds")
     .must();
-    while !export_ok(new.build.step(host)).must() {}
+    while !export_ok(new.build.step(host)).must() {
+        new.build.hash_parts();
+    }
+    new.build.hash_parts();
     new
 }
 
