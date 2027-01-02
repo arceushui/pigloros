@@ -89,8 +89,8 @@
     },
     {
       "path": "shareable-report.js",
-      "size": 28688,
-      "blake3": "6e7aaaeea202491e9f3fe3713c8b7179f9fab9499c901a613f2151b390588160"
+      "size": 29587,
+      "blake3": "d303bde34870e3306cd76946a0191abd80f7544703b0047ed56f2de229737f36"
     },
     {
       "path": "starter-worlds/bind.js",
@@ -144,8 +144,8 @@
     },
     {
       "path": "views/compare.js",
-      "size": 15146,
-      "blake3": "6b1a86173ac4a21d0097024758b1e7221fbcaee4268981209c3c6b8b8891dcc6"
+      "size": 15985,
+      "blake3": "c279ada374d44ac160bae37059978b818cf98ed8386859fab20fe99889d56f7e"
     },
     {
       "path": "views/finish.js",

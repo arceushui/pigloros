@@ -281,11 +281,19 @@ export function redactSnapshot(preview, ensemble, evidence, roomRevision, includ
   if (roomRevision?.descriptor) {
     const desc = Object.create(null);
     for (const k of [
+      "room_id",
+      "revision",
+      "schema_version",
       "title",
       "summary",
+      "tick_duration_ms",
+      "max_ticks",
+      "scheduler_seed",
+      "scheduler_policy",
       "plugins",
       "participants",
       "interventions",
+      "initial_conditions",
       "rules",
       "intervention_policy",
       "governance_ref",
@@ -346,6 +354,7 @@ export function redactSnapshot(preview, ensemble, evidence, roomRevision, includ
 
   const ev = Object.create(null);
   for (const k of [
+    "forks",
     "reactions",
     "causal_trace",
     "knowledge",
@@ -617,27 +626,37 @@ export async function encodeSrb1Bundle({ preview, ensemble, evidence, roomRevisi
     preview?.calibration?.replay_claim,
     evidence?.calibration?.replay_claim,
     evidence?.claims?.replay_claim,
+    ...(Array.isArray(evidence?.forks) ? evidence.forks.map((f) => f?.replay_claim) : []),
   ]) {
     replayClaim = Math.max(replayClaim, CLAIM_CODE.get(text) ?? 0);
   }
   if (erasedSignal || members.some((m) => m.state === 1)) {
     replayClaim = Math.max(replayClaim, 1);
   }
+  if (members.some((m) => m.state === 2)) {
+    replayClaim = Math.max(replayClaim, 2);
+  }
   if (members.some((m) => m.state === 3)) {
     replayClaim = Math.max(replayClaim, 3);
   }
 
+  const unc = evidence?.uncertainty;
+  const uncertaintyLabel =
+    unc?.status === "reported"
+      ? `${unc.method || "reported"} (n=${unc.ensemble_size ?? "?"}, spread=${unc.spread_micro ?? "?"})`
+      : unc?.summary || "not measured";
+
   const viewerHtml = await buildViewerHtml({
     bundle_id: bundle.text,
     preview_id: preview.id,
-    room_title: room_revision?.descriptor?.title || "Scenario Room",
+    room_title: room_revision?.descriptor?.title || room_revision?.descriptor?.room_id || "Scenario Room",
     room_summary: room_revision?.descriptor?.summary || "",
     mode_label: modeProfiles[0]?.mode_profile_id || "unknown",
     execution_profile_label:
       ep?.state === "installed" ? `Profile: ${ep.profile_id}` : `Profile: unavailable (${ep?.reason || "not-installed"})`,
     replay_claim_label: CLAIM_NAMES[replayClaim] || "exact",
     calibration_status_label: preview?.calibration?.status || "unavailable",
-    uncertainty_label: evidence?.uncertainty?.summary || "not measured",
+    uncertainty_label: uncertaintyLabel,
     interventions: room_revision?.descriptor?.interventions || [],
     knowledge_highlights: evidence?.knowledge || [],
     reactions: evidence?.reactions || [],
@@ -707,7 +726,7 @@ function previewDrifted(before, after) {
   return (before?.provenance?.digest ?? null) !== (after?.provenance?.digest ?? null);
 }
 
-async function fetchPaginatedTimeline(ctx, timelineId, atSeq, left) {
+async function fetchPaginatedTimeline(ctx, timelineId, atSeqLimit, left) {
   const collected = [];
   let fromSeq = 1;
   for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
@@ -717,18 +736,19 @@ async function fetchPaginatedTimeline(ctx, timelineId, atSeq, left) {
     }
     if (!ans.ok) {
       if ((ans.status === 403 || ans.status === 410) && ans.problem?.code === "deleted") {
-        return { events: null };
+        return { events: null, atSeq: atSeqLimit ?? 0 };
       }
       throw new Error(`Timeline read failed (${ans.status}).`);
     }
     for (const ev of ans.data.events || []) {
-      if (ev.seq <= atSeq) {
+      if (atSeqLimit === null || ev.seq <= atSeqLimit) {
         collected.push(ev);
       }
     }
     const next = ans.data.next_from_seq;
-    if (next === null || next === undefined || next > atSeq) {
-      return { events: collected };
+    if (next === null || next === undefined || (atSeqLimit !== null && next > atSeqLimit)) {
+      const derivedSeq = atSeqLimit ?? (collected.length > 0 ? collected.at(-1).seq : 0);
+      return { events: collected, atSeq: derivedSeq };
     }
     if (next <= fromSeq) {
       throw new Error("Timeline pagination stalled.");
@@ -772,7 +792,7 @@ export async function collectAndExportShareableReport(ctx, previewId, ensembleId
       timeline_id: ensAns.data.parent_cut.timeline_id,
       role: 0,
       roleLabel: "factual",
-      at_seq: ensAns.data.parent_cut.seq ?? 0,
+      at_seq_limit: ensAns.data.parent_cut.seq ?? 0,
     });
   }
   for (const fork of ensAns.data?.forks || []) {
@@ -784,17 +804,23 @@ export async function collectAndExportShareableReport(ctx, previewId, ensembleId
       timeline_id: fork.timeline_id,
       role: isAdv ? 2 : 1,
       roleLabel: isAdv ? "adversarial-fork" : "ordinary-fork",
-      at_seq: fork.recomputed_through_tick ?? ensAns.data.horizon_ticks ?? 0,
+      at_seq_limit: null,
     });
   }
 
   const timelines = [];
   for (const ref of refs) {
-    const res = await fetchPaginatedTimeline(ctx, ref.timeline_id, ref.at_seq, left);
+    const res = await fetchPaginatedTimeline(ctx, ref.timeline_id, ref.at_seq_limit, left);
     if (res.left) {
       return null;
     }
-    timelines.push({ ...ref, events: res.events });
+    timelines.push({
+      timeline_id: ref.timeline_id,
+      role: ref.role,
+      roleLabel: ref.roleLabel,
+      at_seq: res.atSeq,
+      events: res.events,
+    });
   }
 
   // Closing bracket: re-read authoring context + preview + evidence (Client Cache rule 3).

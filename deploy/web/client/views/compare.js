@@ -266,11 +266,30 @@ export function render(root, ctx) {
   }
 
   let activeEnsemble = null;
+  let activeRoomRevision = null;
   const exportNotice = h("div", { role: "status" });
   const exportPreview = h("div", { class: "hint" });
   const ackBox = h("input", { type: "checkbox" });
   const optKeyBox = h("input", { type: "checkbox" });
   let exporting = false;
+
+  const refreshExportPreview = () => {
+    if (!activeEnsemble) {
+      replace(exportPreview);
+      return;
+    }
+    const summary = buildRedactionPreview(activeRoomRevision, optKeyBox.checked);
+    const ulidLine =
+      summary.persistent_ulids.length > 0
+        ? `Persistent store ULIDs included: ${summary.persistent_ulids.join(", ")}.`
+        : "Persistent store ULIDs in Scenario Room participants and governance/privacy refs remain linkable across shared reports.";
+    replace(
+      exportPreview,
+      h("p", {}, `Comparison ${activeEnsemble.id} ready. ${ulidLine}`),
+      h("p", {}, `Omitted by default: ${summary.omitted_categories.join(", ")}.`),
+    );
+  };
+  optKeyBox.addEventListener("change", refreshExportPreview);
 
   async function load() {
     const current = turn();
@@ -278,7 +297,8 @@ export function render(root, ctx) {
     clear();
     replace(shown);
     activeEnsemble = null;
-    replace(exportPreview);
+    activeRoomRevision = null;
+    refreshExportPreview();
     if (thing?.id !== seen) {
       seen = thing?.id;
       slider.value = "1";
@@ -291,15 +311,15 @@ export function render(root, ctx) {
       return;
     }
     activeEnsemble = ensemble;
-    const summary = buildRedactionPreview(null, optKeyBox.checked);
-    replace(
-      exportPreview,
-      h(
-        "p",
-        {},
-        `Comparison ${ensemble.id} ready. Persistent store ULIDs in Scenario Room participants and governance/privacy refs remain linkable across shared reports; omitted: ${summary.omitted_categories.join(", ")}.`,
-      ),
-    );
+    const prevAns = await ctx.read(requests.preview(ensemble.preview_id));
+    if (current() && prevAns.ok && prevAns.data?.inputs?.scenario_room) {
+      const ref = prevAns.data.inputs.scenario_room;
+      const roomAns = await ctx.read(requests.room(ref.id, ref.revision));
+      if (current() && roomAns.ok) {
+        activeRoomRevision = roomAns.data;
+      }
+    }
+    refreshExportPreview();
     replace(shown, ensembleNode(ensemble));
     await showValues(ensemble, current);
   }
