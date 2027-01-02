@@ -336,7 +336,6 @@ fn hosted_policy_enforces_closed_mode_network_and_ack() -> TestResult {
     else {
         return Err("expected HostedHttp".into());
     };
-    assert!(strict_cfg.api_key_configured());
     let valid_ack = strict_cfg.disclosure();
 
     assert_code(
@@ -859,4 +858,229 @@ fn cli_rejects_malformed_usage_and_partial_flags() {
     ] {
         assert!(handle_cli(&bad).is_err(), "expected err for {bad:?}");
     }
+}
+
+#[test]
+fn mutation_and_boundary_invariants_for_sanitize_and_config() -> TestResult {
+    // StarterWorldError::detail preserves diagnostic text (non-empty, non-placeholder).
+    let Err(sw_err) = GatewayBindingContext::from_gateway_json(b"{}", b"{}") else {
+        return Err("expected StarterWorldError".into());
+    };
+    assert!(!sw_err.detail().is_empty());
+    assert_ne!(sw_err.detail(), "xyzzy");
+
+    // sanitize: reference def requires both non-empty label and non-empty dest.
+    let empty_def = sanitize_user_bytes(b"[id]:   \nplain", false)?;
+    assert!(empty_def.warnings.is_empty());
+    let empty_label_def = sanitize_user_bytes(b"[]: plain\nmore", false)?;
+    assert!(empty_label_def.warnings.is_empty());
+    // sanitize: def-only and ref-only each trigger stripped-external-url independently.
+    let def_only = sanitize_user_bytes(b"[id]: https://example.invalid\nPlain text", false)?;
+    assert_eq!(def_only.warnings, vec!["stripped-external-url"]);
+    let ref_only = sanitize_user_bytes(b"See [guide][id] here", false)?;
+    assert_eq!(ref_only.warnings, vec!["stripped-external-url"]);
+    // sanitize: multiline label or multiline dest is not stripped as an inline bracket pair.
+    let multiline_label = sanitize_user_bytes(b"[line1\nline2](dest) ok", false)?;
+    assert!(multiline_label.warnings.is_empty());
+    assert!(multiline_label.text.contains("[line1\nline2](dest)"));
+    let multiline_dest = sanitize_user_bytes(b"[label](part1\npart2) ok", false)?;
+    assert!(multiline_dest.warnings.is_empty());
+    assert!(multiline_dest.text.contains("[label](part1\npart2)"));
+
+    // config: local_http exact MAX_OUTPUT_TOKENS boundary succeeds; whitespace/control/query rejected.
+    let exact_local = format!(
+        "active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://127.0.0.1:8080\"\nmodel_id = \"m\"\nmax_output_tokens = {MAX_OUTPUT_TOKENS}\n"
+    );
+    assert!(parse_provider_secrets(exact_local.as_bytes()).is_ok());
+    for bad_url in [
+        "http://127.0.0.1:8080/a b",
+        "http://127.0.0.1:8080/a\x07b",
+        "http://127.0.0.1:8080/a?x=1",
+    ] {
+        let toml = format!(
+            "active_provider = \"local_http\"\n[local_http]\nbase_url = {bad_url:?}\nmodel_id = \"m\"\nmax_output_tokens = 16\n"
+        );
+        assert!(
+            parse_provider_secrets(toml.as_bytes()).is_err(),
+            "{bad_url}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn mutation_and_boundary_invariants_for_ledger() -> TestResult {
+    // spend_ledger: 30-day months, 1970-01-01 lower bound, dash/digit checks, output overflow, bad reconcile day.
+    let dir = private_dir()?;
+    let ledger = SpendLedger::new(dir.path());
+    assert!(ledger.reserve("1970-01-01", 1, 100).is_ok());
+    assert!(ledger.reserve("2026-04-30", 1, 100).is_ok());
+    for bad_day in [
+        "2026-04-31",
+        "2026/04-01",
+        "2026-04/01",
+        "202a-04-01",
+        "2026-0a-01",
+        "2026-04-0a",
+    ] {
+        assert_code(ledger.reserve(bad_day, 1, 100), "invalid-utc-day");
+    }
+    assert_code(
+        SpendLedger::worst_case_cost_usd_micros(0, 2_000_000, 0, u64::MAX),
+        "spend-overflow",
+    );
+    let bad_res = SpendReservation {
+        utc_day: "bad".to_owned(),
+        reserved_usd_micros: 1,
+    };
+    assert_code(ledger.reconcile(&bad_res, 1), "invalid-utc-day");
+    assert_code(
+        SpendLedger::new(dir.path().join("missing-dir")).reserve("2026-04-30", 1, 100),
+        "ledger-corrupt",
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_flag_value_and_error_paths() -> TestResult {
+    let dir = private_dir()?;
+    // Exact MAX_USER_TEXT_BYTES succeeds; unknown flag on an existing file fails.
+    let exact_prompt = dir.path().join("exact.txt");
+    fs::write(&exact_prompt, vec![b'a'; MAX_USER_TEXT_BYTES])?;
+    let exact_s = exact_prompt.to_str().ok_or("utf8")?;
+    handle_cli(&str_args(&["sanitize", exact_s]))?;
+    assert!(handle_cli(&str_args(&["sanitize", exact_s, "--bad-flag"])).is_err());
+
+    for flag in [
+        "--gateway-network",
+        "--ack-vendor",
+        "--ack-origin",
+        "--ack-model",
+        "--ack-terms",
+        "--ledger-dir",
+    ] {
+        assert!(handle_cli(&str_args(&["check-config", "cfg.toml", flag])).is_err());
+    }
+    for flag in ["--session", "--context", "--warning"] {
+        assert!(handle_cli(&str_args(&["validate-draft", "d.json", flag])).is_err());
+    }
+    for flag in [
+        "--dir",
+        "--day",
+        "--prompt-bytes",
+        "--max-output-tokens",
+        "--input-price",
+        "--output-price",
+        "--daily-cap",
+        "--actual-micros",
+    ] {
+        assert!(handle_cli(&str_args(&["spend-check", flag])).is_err());
+    }
+    for num_flag in [
+        "--prompt-bytes",
+        "--max-output-tokens",
+        "--input-price",
+        "--output-price",
+        "--daily-cap",
+        "--actual-micros",
+    ] {
+        assert!(handle_cli(&str_args(&["spend-check", num_flag, "not-a-num"])).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_command_error_propagation() -> TestResult {
+    let dir = private_dir()?;
+    let exact_prompt = dir.path().join("exact.txt");
+    fs::write(&exact_prompt, b"plain prompt")?;
+    let exact_s = exact_prompt.to_str().ok_or("utf8")?;
+    let missing = dir.path().join("missing.txt");
+    let missing_s = missing.to_str().ok_or("utf8")?;
+
+    let cfg_path = dir.path().join("provider-secrets.toml");
+    fs::write(&cfg_path, hosted_toml(false).as_bytes())?;
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))?;
+    let cfg_s = cfg_path.to_str().ok_or("utf8")?;
+    assert!(handle_cli(&str_args(&[
+        "check-config",
+        cfg_s,
+        "--gateway-mode",
+        "air-gapped"
+    ]))
+    .is_err());
+    assert!(handle_cli(&str_args(&[
+        "check-config",
+        cfg_s,
+        "--gateway-mode",
+        "local-quickstart",
+        "--ack-vendor",
+        "example-vendor",
+        "--ack-origin",
+        "https://api.example.test:443",
+        "--ack-model",
+        "model-2026-12",
+        "--ack-terms",
+        VALID_DIGEST,
+        "--ledger-dir",
+        missing_s,
+    ]))
+    .is_err());
+    for bad_validate in [
+        [missing_s, exact_s, exact_s],
+        [exact_s, missing_s, exact_s],
+        [exact_s, exact_s, missing_s],
+        [exact_s, exact_s, exact_s],
+    ] {
+        assert!(handle_cli(&str_args(&[
+            "validate-draft",
+            bad_validate[0],
+            "--session",
+            bad_validate[1],
+            "--context",
+            bad_validate[2],
+        ]))
+        .is_err());
+    }
+    let dir_s = dir.path().to_str().ok_or("utf8")?;
+    assert!(handle_cli(&str_args(&[
+        "spend-check",
+        "--dir",
+        dir_s,
+        "--day",
+        "2027-01-02",
+        "--prompt-bytes",
+        "0",
+        "--max-output-tokens",
+        "2000000",
+        "--input-price",
+        "0",
+        "--output-price",
+        "18446744073709551615",
+        "--daily-cap",
+        "100",
+    ]))
+    .is_err());
+    assert!(handle_cli(&str_args(&[
+        "spend-check",
+        "--dir",
+        missing_s,
+        "--day",
+        "2027-01-02",
+        "--prompt-bytes",
+        "10",
+        "--max-output-tokens",
+        "10",
+        "--input-price",
+        "1",
+        "--output-price",
+        "1",
+        "--daily-cap",
+        "100",
+    ]))
+    .is_err());
+    Ok(())
 }

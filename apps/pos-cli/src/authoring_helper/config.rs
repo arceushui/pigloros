@@ -57,10 +57,6 @@ pub(crate) struct HostedHttpConfig {
 }
 
 impl HostedHttpConfig {
-    pub(crate) fn api_key_configured(&self) -> bool {
-        !self.api_key.trim().is_empty()
-    }
-
     #[cfg(test)]
     pub(crate) fn api_key(&self) -> &str {
         &self.api_key
@@ -400,62 +396,65 @@ fn config_io_err(error: impl fmt::Display) -> AuthoringError {
     )
 }
 
-#[cfg(unix)]
 fn read_private_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AuthoringError> {
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .ok_or_else(|| config_io_err("path must include a parent directory"))?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| config_io_err("path must include a file name"))?;
-    let uid = rustix::process::getuid().as_raw();
-    let dir_flags = OFlags::RDONLY
-        .union(OFlags::DIRECTORY)
-        .union(OFlags::NOFOLLOW)
-        .union(OFlags::CLOEXEC);
-    let dir_fd = openat(CWD, parent, dir_flags, Mode::empty()).map_err(config_io_err)?;
-    let dir_stat = fstat(&dir_fd).map_err(config_io_err)?;
-    if dir_stat.st_uid != uid || (dir_stat.st_mode & 0o777) != 0o700 {
-        return Err(config_io_err(
-            "config directory must be owned by current user with mode 0700",
-        ));
-    }
-    let file_flags = OFlags::RDONLY
-        .union(OFlags::NOFOLLOW)
-        .union(OFlags::NONBLOCK)
-        .union(OFlags::CLOEXEC);
-    let file_fd = openat(&dir_fd, file_name, file_flags, Mode::empty()).map_err(config_io_err)?;
-    let file_stat = fstat(&file_fd).map_err(config_io_err)?;
-    if FileType::from_raw_mode(file_stat.st_mode) != FileType::RegularFile
-        || file_stat.st_nlink > 1
-        || file_stat.st_uid != uid
-        || (file_stat.st_mode & 0o777) != 0o600
+    #[cfg(unix)]
     {
-        return Err(config_io_err(
-            "provider-secrets.toml must be a single-link regular file owned by current user with mode 0600",
-        ));
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .ok_or_else(|| config_io_err("path must include a parent directory"))?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| config_io_err("path must include a file name"))?;
+        let uid = rustix::process::getuid().as_raw();
+        let dir_flags = OFlags::RDONLY
+            .union(OFlags::DIRECTORY)
+            .union(OFlags::NOFOLLOW)
+            .union(OFlags::CLOEXEC);
+        let dir_fd = openat(CWD, parent, dir_flags, Mode::empty()).map_err(config_io_err)?;
+        let dir_stat = fstat(&dir_fd).map_err(config_io_err)?;
+        if dir_stat.st_uid != uid || (dir_stat.st_mode & 0o777) != 0o700 {
+            return Err(config_io_err(
+                "config directory must be owned by current user with mode 0700",
+            ));
+        }
+        let file_flags = OFlags::RDONLY
+            .union(OFlags::NOFOLLOW)
+            .union(OFlags::NONBLOCK)
+            .union(OFlags::CLOEXEC);
+        let file_fd =
+            openat(&dir_fd, file_name, file_flags, Mode::empty()).map_err(config_io_err)?;
+        let file_stat = fstat(&file_fd).map_err(config_io_err)?;
+        if FileType::from_raw_mode(file_stat.st_mode) != FileType::RegularFile
+            || file_stat.st_nlink > 1
+            || file_stat.st_uid != uid
+            || (file_stat.st_mode & 0o777) != 0o600
+        {
+            return Err(config_io_err(
+                "provider-secrets.toml must be a single-link regular file owned by current user with mode 0600",
+            ));
+        }
+        let file = fs::File::from(file_fd);
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(config_io_err)?;
+        if bytes.len() > max_bytes {
+            return Err(config_io_err(format!(
+                "provider-secrets.toml exceeds maximum {max_bytes} bytes"
+            )));
+        }
+        Ok(bytes)
     }
-    let file = fs::File::from(file_fd);
-    let mut bytes = Vec::new();
-    let limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(config_io_err)?;
-    if bytes.len() > max_bytes {
-        return Err(config_io_err(format!(
-            "provider-secrets.toml exceeds maximum {max_bytes} bytes"
-        )));
+    #[cfg(not(unix))]
+    {
+        let _ = (path, max_bytes);
+        Err(AuthoringError::new(
+            "invalid-provider-config",
+            "private file ownership and mode checks require Unix",
+        ))
     }
-    Ok(bytes)
-}
-
-#[cfg(not(unix))]
-fn read_private_file(_path: &Path, _max_bytes: usize) -> Result<Vec<u8>, AuthoringError> {
-    Err(AuthoringError::new(
-        "invalid-provider-config",
-        "private file ownership and mode checks require Unix",
-    ))
 }

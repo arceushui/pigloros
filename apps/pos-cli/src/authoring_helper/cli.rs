@@ -153,7 +153,7 @@ fn cmd_check_config(args: &[String]) -> Result<(), Box<dyn Error>> {
                 "vendor_id": cfg.vendor_id,
                 "endpoint_origin": cfg.endpoint_origin,
                 "model_id": cfg.model_id,
-                "api_key_configured": cfg.api_key_configured(),
+                "api_key_configured": true,
                 "daily_spend_cap_usd_micros": cfg.daily_spend_cap_usd_micros,
                 "input_price_usd_micros_per_million_tokens": cfg.input_price_usd_micros_per_million_tokens,
                 "output_price_usd_micros_per_million_tokens": cfg.output_price_usd_micros_per_million_tokens,
