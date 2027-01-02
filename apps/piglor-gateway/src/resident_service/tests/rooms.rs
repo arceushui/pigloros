@@ -552,3 +552,121 @@ async fn pending_rows_of_a_room_are_finished_while_serving() -> TestResult {
     stopped?;
     Ok(())
 }
+
+/// A permission has one memory key, so another memory under it is given none.
+#[tokio::test]
+async fn a_permission_that_has_a_key_is_given_no_other() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        let (one, other) = (actor()?, other_actor()?);
+        serving
+            .sealed(&[remembered(1, one)], "first", "quokka")
+            .await?;
+        let second = serving.seal(&[remembered(1, other)], "second", "").await;
+        assert_eq!(second.map(|_| ()), Err(ResidentRoomKeyErrorV1::Unavailable));
+        assert_eq!(serving.room_keys(1).await?.len(), 1);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// While the key file can't be written no key is handed out, neither one that
+/// was just assigned nor one that would be kept out of the copy.
+#[tokio::test]
+async fn a_key_file_that_cannot_be_written_hands_out_no_key() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        serving.sealed(&[speech(9)], "ready", "").await?;
+        let unavailable = Err(ResidentRoomKeyErrorV1::Unavailable);
+
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+        let assigned = serving.seal(&[speech(1)], "said", "").await;
+        assert_eq!(assigned.map(|_| ()), unavailable);
+        let kept = serving
+            .gateway
+            .seal_resident_record(
+                vec![speech(2)],
+                true,
+                RECORD,
+                b"kept".to_vec(),
+                Zeroizing::default(),
+            )
+            .await;
+        assert_eq!(kept.map(|_| ()), unavailable);
+
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+        serving.sealed(&[speech(1)], "said", "quokka").await?;
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A store that stops answering gives no key and ends none.
+#[tokio::test]
+async fn a_store_that_does_not_answer_gives_and_ends_no_key() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        serving.sealed(&[speech(1)], "said", "quokka").await?;
+        let key_id = serving.room_keys(1).await?.remove(0).key_id;
+        let person = actor()?;
+        let erasure = unlogged(1, person, ResidentErasureClassV1::PrivateSubjectData)?;
+        let end = ResidentRoomKeyEndV1::Erasure {
+            request: erasure.identity.request,
+            keys: vec![key_id],
+        };
+
+        host.sql("DROP TABLE resident_records")?;
+        let unavailable = Err(ResidentRoomKeyErrorV1::Unavailable);
+        let sealed = serving.seal(&[speech(1)], "late", "").await;
+        assert_eq!(sealed.map(|_| ()), unavailable);
+        let taken = keys_of(&serving.gateway)?
+            .assign_or_take(&serving.gateway.store, person)
+            .await;
+        assert_eq!(taken, None);
+        assert_eq!(
+            serving.end(1).await,
+            Err(ResidentRoomKeyErrorV1::Unavailable)
+        );
+        assert_eq!(
+            serving.gateway.end_resident_room_keys(end).await,
+            Err(ResidentRoomKeyErrorV1::Unavailable)
+        );
+        assert!(host.holds(key_id)?);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A destruction that the store doesn't record stays pending, to be finished
+/// at a later look.
+#[tokio::test]
+async fn a_destruction_that_the_store_does_not_record_stays_pending() -> TestResult {
+    let host = Host::new()?;
+    let key_id = {
+        let serving = host.serve()?;
+        serving.sealed(&[speech(1)], "said", "quokka").await?;
+        let key_id = serving.room_keys(1).await?.remove(0).key_id;
+        serving.stop().await.map(|()| key_id)
+    };
+    let key_id = key_id?;
+    let (mut bound, source) = host.bound_source()?;
+    let keys = source.hold(&mut bound)?.ok_or("no resident keys")?;
+    let room = entity(1);
+    in_host_store(&mut bound, |rows| rows.end_resident_room_retention(room))?;
+    host.sql(
+        "CREATE TRIGGER refuse BEFORE UPDATE ON resident_records
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )?;
+
+    assert_eq!(keys.settle(&mut bound), None);
+    assert!(!host.holds(key_id)?);
+    let row = in_host_store(&mut bound, |rows| rows.resident_key(key_id))?.ok_or("no row")?;
+    assert_eq!(row.state, ResidentKeyStateV1::DestructionPending);
+    Ok(())
+}
