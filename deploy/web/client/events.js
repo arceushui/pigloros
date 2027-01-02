@@ -17,6 +17,10 @@ export function eventRow(event) {
   return { seq: event.seq, type: event.event_type, entity: event.entity };
 }
 
+export function eventPayloadHex(event) {
+  return typeof event?.payload_hex === "string" ? event.payload_hex : "";
+}
+
 // The simulated actions of a factual Timeline. Each is one Tick of it.
 export function actionRows(events) {
   return events.filter((event) => event.event_type === "world.action.v1").map(eventRow);
