@@ -41,6 +41,8 @@ pub mod rules;
 mod saved_export;
 #[path = "web_client/series_export.rs"]
 mod series_export;
+#[path = "web_client/shareable_report.rs"]
+mod shareable_report;
 #[path = "web_client/sources.rs"]
 mod sources;
 #[path = "web_client/starter_worlds.rs"]

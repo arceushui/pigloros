@@ -2,6 +2,11 @@
 
 import { append, field, form, h, replace } from "../dom.js";
 import { requests } from "../gateway.js";
+import {
+  EXTERNAL_COPY_DISCLOSURE,
+  buildRedactionPreview,
+  collectAndExportShareableReport,
+} from "../shareable-report.js";
 import { AREAS, actionRows, forkTicks, worldFrame } from "../events.js";
 import { mount } from "../viewport/world-viewport.js";
 import { REPLAY_CLAIMS, badge, failureNode, problemNode, stateLine, withheldNode, words } from "../states.js";
@@ -260,11 +265,20 @@ export function render(root, ctx) {
     }
   }
 
+  let activeEnsemble = null;
+  const exportNotice = h("div", { role: "status" });
+  const exportPreview = h("div", { class: "hint" });
+  const ackBox = h("input", { type: "checkbox" });
+  const optKeyBox = h("input", { type: "checkbox" });
+  let exporting = false;
+
   async function load() {
     const current = turn();
     const thing = chosenThing(ctx, "ensemble", chooser);
     clear();
     replace(shown);
+    activeEnsemble = null;
+    replace(exportPreview);
     if (thing?.id !== seen) {
       seen = thing?.id;
       slider.value = "1";
@@ -276,6 +290,16 @@ export function render(root, ctx) {
     if (!ensemble || !current()) {
       return;
     }
+    activeEnsemble = ensemble;
+    const summary = buildRedactionPreview(null, optKeyBox.checked);
+    replace(
+      exportPreview,
+      h(
+        "p",
+        {},
+        `Comparison ${ensemble.id} ready. Persistent store ULIDs in Scenario Room participants and governance/privacy refs remain linkable across shared reports; omitted: ${summary.omitted_categories.join(", ")}.`,
+      ),
+    );
     replace(shown, ensembleNode(ensemble));
     await showValues(ensemble, current);
   }
@@ -342,6 +366,61 @@ export function render(root, ctx) {
     inputs.map((each) => each.element),
   );
 
+  const downloadZip = (blob, name) => {
+    const url = URL.createObjectURL(blob);
+    const link = h("a", { href: url, download: name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const runShareExport = async () => {
+    if (exporting) {
+      return;
+    }
+    if (!activeEnsemble) {
+      replace(exportNotice, h("p", { class: "problem", role: "alert" }, "Load a comparison first."));
+      return;
+    }
+    if (!ackBox.checked) {
+      replace(
+        exportNotice,
+        h(
+          "p",
+          { class: "problem", role: "alert" },
+          `Acknowledge the external-copy disclosure (${EXTERNAL_COPY_DISCLOSURE}) before exporting.`,
+        ),
+      );
+      return;
+    }
+    exporting = true;
+    replace(exportNotice, h("p", {}, "Building shareable Fork Comparison Report…"));
+    try {
+      const result = await collectAndExportShareableReport(
+        ctx,
+        activeEnsemble.preview_id,
+        activeEnsemble.id,
+        optKeyBox.checked,
+        () => left,
+      );
+      if (!result || left) {
+        return;
+      }
+      downloadZip(result.blob, result.fileName);
+      replace(
+        exportNotice,
+        h("p", {}, `Saved ${result.fileName}. Share both digests out-of-band for offline verification:`),
+        h("p", {}, `evidence_closure_digest: ${result.evidenceClosureDigest}`),
+        h("p", {}, `viewer_digest: ${result.viewerDigest}`),
+      );
+    } catch (err) {
+      replace(exportNotice, h("p", { class: "problem", role: "alert" }, String(err.message || err)));
+    } finally {
+      exporting = false;
+    }
+  };
+
   append(
     root,
     h("h2", { tabindex: "-1" }, "Compare"),
@@ -357,6 +436,31 @@ export function render(root, ctx) {
       notes,
       sides,
       table,
+    ),
+    h(
+      "section",
+      { class: "shareable-report" },
+      h("h3", {}, "Shareable Fork Comparison Report (SRB1)"),
+      h(
+        "p",
+        { class: "hint" },
+        "Exports only this Decision Preview, Scenario Room revision, Factual Timeline, and Forks with private Preferences, unblinded digests, and default option keys omitted.",
+      ),
+      exportPreview,
+      h(
+        "label",
+        { class: "disclosure" },
+        ackBox,
+        ` I understand exported copies leave PiglorOS erasure control (${EXTERNAL_COPY_DISCLOSURE}).`,
+      ),
+      h(
+        "label",
+        {},
+        optKeyBox,
+        " Include original option keys and labels (default replaces with option-0, option-1, …).",
+      ),
+      h("button", { type: "button", onclick: runShareExport }, "Export Shareable Report (.zip)"),
+      exportNotice,
     ),
   );
 }
