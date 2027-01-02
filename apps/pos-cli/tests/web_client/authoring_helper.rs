@@ -215,10 +215,10 @@ async fn forward_gateway(state: &MockAuthoringState, mut request: Request) -> Re
     };
     *request.uri_mut() = uri;
     request.headers_mut().remove(header::HOST);
-    match state.http.request(request).await {
-        Ok(response) => response.into_response(),
-        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
-    }
+    state.http.request(request).await.map_or_else(
+        |_| StatusCode::BAD_GATEWAY.into_response(),
+        IntoResponse::into_response,
+    )
 }
 
 async fn handle_authoring(state: &MockAuthoringState, request: Request) -> Response {
