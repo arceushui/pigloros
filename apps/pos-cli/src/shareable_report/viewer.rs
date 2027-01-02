@@ -12,6 +12,8 @@ pub(crate) const MAX_VIEWER_TICKS_PER_TIMELINE: usize = 200;
 pub(crate) struct ViewerTimeline {
     pub(crate) timeline_id: String,
     pub(crate) role: &'static str,
+    pub(crate) label: Option<String>,
+    pub(crate) replicate_index: Option<u64>,
     pub(crate) at_seq: u64,
     pub(crate) state: u64,
     pub(crate) events: Vec<ViewerEvent>,
@@ -115,6 +117,8 @@ fn build_viewer_json(input: &ViewerInput) -> JsonValue {
             json!({
                 "timeline_id": tl.timeline_id,
                 "role": tl.role,
+                "label": tl.label,
+                "replicate_index": tl.replicate_index,
                 "at_seq": tl.at_seq,
                 "state": tl.state,
                 "total_events": total,
@@ -392,7 +396,7 @@ var series=new Map();\
 for(var idx=0;idx<tls.length;idx++){\
 var tl=tls[idx];\
 var card=document.createElement('div');card.className='tl-card';\
-var h=document.createElement('h3');h.textContent=String(tl.role||'')+' ('+String(tl.timeline_id||'')+')';card.appendChild(h);\
+var h=document.createElement('h3');var hdr=String(tl.role||'');if(tl.label){hdr+=': '+String(tl.label);}if(tl.replicate_index!=null){hdr+=' [rep '+String(tl.replicate_index)+']';}h.textContent=hdr+' ('+String(tl.timeline_id||'')+')';card.appendChild(h);\
 var pts=[];var rows=Array.isArray(tl.events)?tl.events:[];\
 for(var j=0;j<rows.length;j++){var r=rows[j];if(!Number.isFinite(r.seq)||r.seq>cut){continue;}\
 var rowEl=document.createElement('div');rowEl.className='event-row';\

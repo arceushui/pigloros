@@ -10,6 +10,11 @@ use super::cbor::ReportError;
 /// Canonical external-copy disclosure token required before writing any bundle.
 pub(crate) const EXTERNAL_COPY_DISCLOSURE: &str = "copies-outside-pigloros-cannot-be-recalled";
 
+/// Disclosure notice explaining persistent ULID linkability across exports.
+pub(crate) const PERSISTENT_ULID_LINKABILITY_NOTICE: &str =
+    "Included persistent ULIDs (preview_id, timeline_ids, entity_ids, and governance/privacy refs) \
+     are stable identifiers from the local store and can be linked across separate exports.";
+
 /// User export options controlling opt-in option key/label inclusion.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RedactOptions {
@@ -23,6 +28,8 @@ pub(crate) struct RedactOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RedactionPreview {
     pub(crate) external_copy_disclosure: &'static str,
+    pub(crate) persistent_ulid_linkability_notice: &'static str,
+    pub(crate) included_fields: Vec<&'static str>,
     pub(crate) persistent_ulids: Vec<String>,
     pub(crate) omitted_categories: Vec<&'static str>,
 }
@@ -48,17 +55,29 @@ pub(crate) fn build_redaction_preview(
             }
         }
     }
+    let mut included_fields = vec![
+        "room_revision.descriptor",
+        "decision_preview.metadata",
+        "decision_preview.recommendation",
+        "ensemble.cuts_and_forks",
+        "preview_evidence.allowlisted_views",
+        "timelines.redacted_events",
+    ];
     let mut omitted = vec![
         "unrelated-timelines",
         "private-preferences-and-blind-fields",
         "unblinded-preference-and-option-spec-digests",
         "credentials-host-paths-and-hidden-cot",
     ];
-    if !options.include_option_keys {
+    if options.include_option_keys {
+        included_fields.push("decision_preview.recommendation.option_keys");
+    } else {
         omitted.push("option-keys-and-option-spec-labels");
     }
     RedactionPreview {
         external_copy_disclosure: EXTERNAL_COPY_DISCLOSURE,
+        persistent_ulid_linkability_notice: PERSISTENT_ULID_LINKABILITY_NOTICE,
+        included_fields,
         persistent_ulids,
         omitted_categories: omitted,
     }
@@ -83,6 +102,15 @@ pub(crate) fn redact_room_revision(raw: &JsonValue) -> JsonValue {
 fn redact_room_descriptor(raw: &JsonValue) -> JsonValue {
     let mut out = Map::new();
     for key in [
+        "room_id",
+        "revision",
+        "schema_version",
+        "tick_duration_ms",
+        "max_ticks",
+        "initial_conditions",
+        "descriptor_hash",
+        "rule_set_hash",
+        "plugin_composition_hash",
         "title",
         "summary",
         "plugins",
@@ -101,6 +129,7 @@ fn redact_room_descriptor(raw: &JsonValue) -> JsonValue {
 }
 
 /// Allowlist-redact the combined preview, ensemble, and evidence projection.
+#[must_use]
 pub(crate) fn redact_preview_and_ensemble(
     preview: &JsonValue,
     ensemble: &JsonValue,
@@ -240,11 +269,15 @@ fn redact_ensemble(raw: &JsonValue) -> JsonValue {
         "state",
         "parent_cut",
         "horizon_ticks",
+        "tier",
+        "people_after_cut",
+        "counterfactual_claim",
         "forks",
         "replicates",
         "replay_claim",
         "execution_profile",
         "mode_profile",
+        "mode_profiles",
         "world_body_measures",
     ] {
         if let Some(val) = raw.get(key) {
@@ -257,6 +290,9 @@ fn redact_ensemble(raw: &JsonValue) -> JsonValue {
 fn redact_evidence(raw: &JsonValue) -> JsonValue {
     let mut out = Map::new();
     for key in [
+        "preview_id",
+        "ensemble_id",
+        "forks",
         "reactions",
         "causal_trace",
         "knowledge",
@@ -264,6 +300,8 @@ fn redact_evidence(raw: &JsonValue) -> JsonValue {
         "uncertainty",
         "calibration",
         "claims",
+        "plugins",
+        "plugin_metadata",
         "speech_highlights",
         "availability",
     ] {

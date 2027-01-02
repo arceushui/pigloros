@@ -170,8 +170,20 @@ fn sample_ensemble(event_count: usize) -> JsonValue {
         "parent_cut": { "timeline_id": FACTUAL_TL, "seq": at_seq },
         "horizon_ticks": at_seq,
         "forks": [
-            { "timeline_id": FORK_TL, "condition": "ordinary", "recomputed_through_tick": at_seq },
-            { "timeline_id": ADV_TL, "condition": "adversarial", "recomputed_through_tick": at_seq }
+            {
+                "timeline_id": FORK_TL,
+                "condition": "ordinary",
+                "label": "zoning-reform",
+                "replicate_index": 0,
+                "recomputed_through_tick": at_seq
+            },
+            {
+                "timeline_id": ADV_TL,
+                "condition": "adversarial",
+                "label": "stress-case",
+                "replicate_index": 1,
+                "recomputed_through_tick": at_seq
+            }
         ],
         "replay_claim": "exact"
     })
@@ -198,7 +210,12 @@ async fn spawn_mock_gateway(cfg: MockGatewayConfig) -> TestResult<SocketAddr> {
                 } else {
                     7
                 };
-                async move { (StatusCode::OK, json!({ "redaction_generation": gen_val }).to_string()) }
+                async move {
+                    (
+                        StatusCode::OK,
+                        json!({ "redaction_generation": gen_val }).to_string(),
+                    )
+                }
             }),
         )
         .route(
@@ -215,7 +232,9 @@ async fn spawn_mock_gateway(cfg: MockGatewayConfig) -> TestResult<SocketAddr> {
         )
         .route(
             &format!("/v1/scenario-rooms/{ROOM_ID}/revisions/1"),
-            get(move || async move { (StatusCode::OK, sample_room_revision(xss_title).to_string()) }),
+            get(move || async move {
+                (StatusCode::OK, sample_room_revision(xss_title).to_string())
+            }),
         )
         .route(
             &format!("/v1/ensembles/{ENSEMBLE_ID}"),
@@ -319,6 +338,12 @@ async fn dry_run_preview_and_missing_disclosure_gate() -> TestResult {
     assert!(ok);
     let preview: JsonValue = serde_json::from_str(&stdout)?;
     assert_eq!(preview["external_copy_disclosure"], json!(DISCLOSURE));
+    assert!(preview["persistent_ulid_linkability_notice"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(preview["included_fields"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty()));
     assert!(preview["persistent_ulids"].to_string().contains(GOV_REF));
 
     let (ok2, _, stderr2) = run_pos(&[
