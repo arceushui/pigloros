@@ -221,7 +221,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertTrue(any(reason in error for error in errors), (step, errors))
 
     def test_rejects_other_ways_to_install(self) -> None:
-        action = "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83"
+        action = "taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908"
 
         def install(tool: str, **inputs: str) -> dict:
             return {"uses": action, "with": {"tool": tool, **inputs}}
