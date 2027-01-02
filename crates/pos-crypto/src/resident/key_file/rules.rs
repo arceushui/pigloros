@@ -11,15 +11,26 @@ use super::{
 use crate::resident::{ascending, require, ResidentErrorV1};
 
 pub(super) fn check_shared(shared: &ResidentSharedPartV1) -> Result<(), ResidentErrorV1> {
-    check_keys(shared.holder, &shared.keys)?;
-    require(
-        shared.keys.len() <= MAX_RESIDENT_KEYS
-            && shared.dropped_through < shared.number
-            && ascending(shared.log.iter().map(codec::log_order)),
-    )?;
+    check_keys(shared.holder, &shared.keys)
+        .and_then(|()| require(shared.keys.len() <= MAX_RESIDENT_KEYS))
+        .and_then(|()| {
+            let numbers = (shared.dropped_through, shared.number);
+            check_log(shared.holder, numbers, &shared.log)
+        })
+}
+
+/// The rules of a holder's log, in a file that has dropped the entries through
+/// the first of `numbers` and whose own number is the second.
+pub(in crate::resident) fn check_log(
+    holder: ResidentHolderV1,
+    numbers: (u64, u64),
+    log: &[ResidentLogEntryV1],
+) -> Result<(), ResidentErrorV1> {
+    let (dropped_through, number) = numbers;
+    require(dropped_through < number && ascending(log.iter().map(codec::log_order)))?;
     let mut erasures = BTreeMap::new();
-    for entry in &shared.log {
-        check_entry(shared, entry)?;
+    for entry in log {
+        check_entry(holder, numbers, entry)?;
         if let ResidentDeletionV1::Erasure {
             erasure_id, class, ..
         } = &entry.deletion
@@ -46,12 +57,12 @@ fn check_keys(
 }
 
 fn check_entry(
-    shared: &ResidentSharedPartV1,
+    holder: ResidentHolderV1,
+    (dropped_through, number): (u64, u64),
     entry: &ResidentLogEntryV1,
 ) -> Result<(), ResidentErrorV1> {
-    let gateway = shared.holder == ResidentHolderV1::Gateway;
-    let dropped = shared.dropped_through;
-    require(dropped < entry.number && entry.number <= shared.number)?;
+    let gateway = holder == ResidentHolderV1::Gateway;
+    require(dropped_through < entry.number && entry.number <= number)?;
     match &entry.deletion {
         ResidentDeletionV1::PermissionEnded { .. } => require(gateway),
         ResidentDeletionV1::RetentionEnded { key_ids, .. } => {

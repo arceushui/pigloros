@@ -1,0 +1,38 @@
+[package]
+name = "piglor-inference"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The host inference service, which holds the provenance keys of rooms with model residents"
+
+[[bin]]
+name = "piglor-inference"
+path = "src/main.rs"
+
+[lib]
+name = "piglor_inference"
+path = "src/lib.rs"
+
+# The service is for Linux only. Its Gateway listens to nothing new: this
+# program has the socket and the Gateway connects.
+[target.'cfg(target_os = "linux")'.dependencies]
+pos-core = { path = "../../crates/pos-core" }
+pos-crypto = { path = "../../crates/pos-crypto" }
+pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader" }
+pos-resident-keys = { path = "../../crates/pos-resident-keys" }
+rustix = { workspace = true, features = ["net", "process"] }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The tests build their own credential directories.
+pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader", features = [
+  "hand-built-credentials",
+] }
+tempfile = { workspace = true }
+ulid = { workspace = true }
+
+[lints]
+workspace = true

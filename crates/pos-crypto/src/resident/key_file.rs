@@ -20,6 +20,13 @@ use super::{
     encoded, entropy, expected, holder_of, measured, read_magic, Cbor, Out, ResidentErrorV1,
 };
 
+pub(super) use codec::{
+    read_deletion, read_entry, read_ids, read_optional, read_pair, read_ulid,
+    read_unnumbered_entry, write_deletion, write_ids, write_log, write_optional, write_pair,
+    write_unnumbered_entry,
+};
+pub(super) use rules::check_log;
+
 /// The longest key file that a reader accepts.
 pub const MAX_RESIDENT_KEY_FILE_BYTES: usize = 67_108_864;
 /// The most keys that one file holds, those kept out of the copy included.
@@ -320,7 +327,7 @@ fn write_sealed_prefix(
 
 /// The bytes of a log entry without its number, which starting again changes.
 pub(super) fn unnumbered_entry(entry: &ResidentLogEntryV1) -> Zeroizing<Vec<u8>> {
-    encoded(|out| codec::write_unnumbered_entry(out, entry))
+    encoded(|out| codec::write_unnumbered_entry(out, entry.time, &entry.deletion))
 }
 
 /// The `RKS1` bytes of a shared part that has already been checked.

@@ -1,8 +1,11 @@
 //! Byte formats that the keys of model residents rest on: the encrypted
 //! record, the key file, its sealed recovery copy and the texts an operator
 //! types by hand.
+//!
+//! Also the messages between the inference service and the Gateway.
 
 pub mod authorization;
+pub mod channel;
 pub mod copy;
 pub mod key_file;
 pub mod keys;

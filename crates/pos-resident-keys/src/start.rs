@@ -85,13 +85,27 @@ pub struct ResidentRegistryActionV1 {
     pub log_entry: Option<Hash>,
 }
 
+/// What a start writes into the key file, and which file the check accepted.
+///
+/// It needs nothing else of the plan, so a holder in another process can make
+/// it again from these fields. A holder whose file has another id or number
+/// refuses it.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ResidentFilePlanV1 {
+    pub file_id: [u8; 16],
+    pub number: u64,
+    pub actions: ResidentFileActionsV1,
+}
+
 /// What a start does, in three steps.
 ///
 /// The holder's `begin_start` takes the plan and writes [`Self::file`]; then
 /// the store applies [`Self::store`] of the plan that it returns and the
-/// Gateway the rest; then the holder's `finish_start`.
+/// Gateway the rest; then the holder's `finish_start`. A holder in another
+/// process takes [`Self::file`] alone with its `begin_file_start`, and what is
+/// then left to do is [`Self::without_kept_keys`].
 pub struct ResidentStartPlanV1 {
-    pub file: ResidentFileActionsV1,
+    pub file: ResidentFilePlanV1,
     pub store: ResidentStartActionsV1,
     pub with_registry: Vec<ResidentRegistryActionV1>,
     pub revoke: Vec<ResidentRevocationV1>,
@@ -100,8 +114,31 @@ pub struct ResidentStartPlanV1 {
     pub askable: Vec<ErasureReferenceV1>,
     /// The noted erasures that have been repeated: the store ends their notes.
     pub repeated: Vec<ErasureReferenceV1>,
-    /// The file id and number that the check accepted.
-    pub(crate) accepted: ([u8; 16], u64),
+}
+
+impl ResidentStartPlanV1 {
+    /// The plan without what it does to the rows of `kept`, the keys that stay
+    /// in the key file because their log entries don't fit. Those rows stay
+    /// `destruction-pending`.
+    #[must_use]
+    pub fn without_kept_keys(mut self, kept: &[[u8; 16]]) -> Self {
+        let kept: BTreeSet<&[u8; 16]> = kept.iter().collect();
+        self.store.destroyed.retain(|id| !kept.contains(id));
+        self.with_registry
+            .retain(|action| !kept.contains(&action.key_id));
+        self
+    }
+}
+
+/// The debug form shows the number and no id.
+impl fmt::Debug for ResidentFilePlanV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentFilePlanV1")
+            .field("number", &self.number)
+            .field("actions", &self.actions)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for ResidentRevocationV1 {
@@ -545,8 +582,11 @@ impl<'a> Check<'a> {
         let (revoke, withdrawn) = self.permissions(&log);
         let times = self.facts.log.iter().map(|fact| fact.entry.time);
         ResidentStartPlanV1 {
-            accepted: (self.facts.file_id, self.facts.number),
-            file: self.file_actions(&log, &named, &rows.with_registry),
+            file: ResidentFilePlanV1 {
+                file_id: self.facts.file_id,
+                number: self.facts.number,
+                actions: self.file_actions(&log, &named, &rows.with_registry),
+            },
             store: ResidentStartActionsV1 {
                 holder,
                 highest_time: times.max().unwrap_or(WallTime::from_micros(0)),
