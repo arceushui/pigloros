@@ -372,9 +372,9 @@ fn strs(items: &[&str]) -> Vec<String> {
 }
 
 fn sample_snapshot(
-    exec_profile: JsonValue,
+    exec_profile: &JsonValue,
     redacted_event: bool,
-    uncertainty: JsonValue,
+    uncertainty: &JsonValue,
 ) -> FetchedPreviewSnapshot {
     let mp = json!({
         "mode_profile_id": "local",
@@ -769,7 +769,7 @@ fn export_snapshot_covers_installed_profile_redacted_state_and_errors(
         "ensemble_size": 8,
         "spread_micro": 125
     });
-    let snap = sample_snapshot(installed_ep, true, reported_unc);
+    let snap = sample_snapshot(&installed_ep, true, &reported_unc);
     let summary = export_snapshot(&snap, tmp.path(), false, true, RedactOptions::default())
         .map_err(|e| format!("{}: {}", e.code, e.detail))?;
     assert_eq!(summary["replay_claim"], json!(1));
@@ -793,9 +793,9 @@ fn export_snapshot_covers_installed_profile_redacted_state_and_errors(
 
     // Calibration erased & withheld deleted & evidence.forks replay_claim.
     let mut erased_snap = sample_snapshot(
-        json!({ "state": "unavailable", "reason": "not-installed" }),
+        &json!({ "state": "unavailable", "reason": "not-installed" }),
         false,
-        json!({ "status": "reported" }),
+        &json!({ "status": "reported" }),
     );
     erased_snap.preview["calibration"] = json!({ "status": "unavailable", "reason": "erased" });
     erased_snap.preview["availability"] = json!({
@@ -837,9 +837,9 @@ fn export_snapshot_rejects_invalid_profiles_and_duplicate_timelines() {
         return;
     };
     let base = sample_snapshot(
-        json!({ "state": "unavailable" }),
+        &json!({ "state": "unavailable" }),
         false,
-        json!({ "status": "unavailable" }),
+        &json!({ "status": "unavailable" }),
     );
 
     // Invalid execution profiles.
