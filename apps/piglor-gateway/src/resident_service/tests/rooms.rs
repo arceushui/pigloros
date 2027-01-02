@@ -1,0 +1,460 @@
+//! The keys of what is said and remembered in a room, and their end.
+
+use pos_core::ResidentGrantRefV1;
+use pos_crypto::resident::record::SealedResidentRecordV1;
+
+use super::*;
+use crate::resident_service::{ResidentRoomKeyEndV1, ResidentRoomKeyErrorV1};
+
+/// A record type that no reader gives a meaning.
+const RECORD: u16 = 7;
+
+fn entity(number: u8) -> EntityId {
+    EntityId::from_ulid(Ulid::from_bytes([number; 16]))
+}
+
+fn speech(room: u8) -> ResidentKeyAssignmentV1 {
+    ResidentKeyAssignmentV1::RoomSpeech { room: entity(room) }
+}
+
+fn said_by(room: u8, person: EntityId) -> ResidentKeyAssignmentV1 {
+    ResidentKeyAssignmentV1::PersonSpeech {
+        room: entity(room),
+        person,
+    }
+}
+
+fn remembered(room: u8, person: EntityId) -> ResidentKeyAssignmentV1 {
+    ResidentKeyAssignmentV1::Memory {
+        room: entity(room),
+        person,
+        grant: ResidentGrantRefV1 {
+            timeline: TimelineId::from_ulid(Ulid::from_bytes([room; 16])),
+            event: EventId::from_ulid(Ulid::from_bytes([room; 16])),
+        },
+        grant_digest: Hash::from_bytes([room; 32]),
+    }
+}
+
+impl Serving {
+    /// Seal `words` as the record `id`, once a key can be given.
+    async fn sealed(
+        &self,
+        keys: &[ResidentKeyAssignmentV1],
+        id: &str,
+        words: &str,
+    ) -> TestResult<SealedResidentRecordV1> {
+        let deadline = Instant::now() + Duration::from_mins(1);
+        loop {
+            match self.seal(keys, id, words).await {
+                Ok(sealed) => return Ok(sealed),
+                Err(error) if Instant::now() > deadline => return Err(error.into()),
+                Err(_) => {}
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    }
+
+    async fn seal(
+        &self,
+        keys: &[ResidentKeyAssignmentV1],
+        id: &str,
+        words: &str,
+    ) -> Result<SealedResidentRecordV1, ResidentRoomKeyErrorV1> {
+        self.gateway
+            .seal_resident_record(
+                keys.to_vec(),
+                false,
+                RECORD,
+                id.into(),
+                Zeroizing::new(words.into()),
+            )
+            .await
+    }
+
+    async fn open(
+        &self,
+        room: u8,
+        id: &str,
+        record: &[u8],
+    ) -> Result<String, ResidentRoomKeyErrorV1> {
+        self.gateway
+            .open_resident_record(entity(room), RECORD, id.into(), record.to_vec())
+            .await
+            .map(|opened| String::from_utf8_lossy(&opened.plaintext).into_owned())
+    }
+
+    /// The rows of the active keys of a room.
+    async fn room_keys(&self, room: u8) -> TestResult<Vec<ResidentKeyRowV1>> {
+        let rows = in_executor(&self.gateway.store, |rows| {
+            rows.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)
+        })
+        .await
+        .ok_or("no rows")?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.assignment.room() == Some(entity(room)))
+            .collect())
+    }
+
+    /// The request of the one frozen erasure.
+    async fn frozen_request(&self) -> TestResult<ErasureReferenceV1> {
+        let query = ResidentStartQueryV1 {
+            holder: ResidentHolderV1::Gateway,
+            log_grants: Vec::new(),
+            principal_grant: None,
+        };
+        let facts = in_executor(&self.gateway.store, move |rows| {
+            rows.resident_start_facts(&query)
+        })
+        .await
+        .ok_or("no facts")?;
+        let erasure = facts.erasures.first().ok_or("no erasure")?;
+        Ok(erasure.identity.request)
+    }
+
+    async fn end(&self, room: u8) -> Result<(), ResidentRoomKeyErrorV1> {
+        let end = ResidentRoomKeyEndV1::Retention { room: entity(room) };
+        self.gateway.end_resident_room_keys(end).await
+    }
+}
+
+/// The key ids that a record names.
+fn keys_in(record: &[u8]) -> TestResult<Vec<[u8; 16]>> {
+    Ok(pos_crypto::resident::record::resident_record_keys_v1(record)?.1)
+}
+
+#[tokio::test]
+async fn records_are_sealed_under_one_key_for_each_use_of_a_room() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        let (one, other) = (actor()?, other_actor()?);
+        // Two first uses at once leave one key.
+        serving.sealed(&[speech(9)], "ready", "").await?;
+        let (first, second) = tokio::join!(
+            serving.seal(&[speech(1)], "first", "quokka"),
+            serving.seal(&[speech(1)], "second", "numbat")
+        );
+        let (first, second) = (first?.bytes, second?.bytes);
+        assert_eq!(keys_in(&first)?, keys_in(&second)?);
+        assert_eq!(serving.room_keys(1).await?.len(), 1);
+        assert_eq!(serving.open(1, "first", &first).await?, "quokka");
+        assert_eq!(serving.open(1, "second", &second).await?, "numbat");
+
+        let both = [said_by(1, one), said_by(1, other)];
+        let heard = serving.sealed(&both, "heard", "bilby").await?.bytes;
+        assert_eq!(keys_in(&heard)?.len(), 2);
+        assert_eq!(serving.open(1, "heard", &heard).await?, "bilby");
+        let memory = serving
+            .sealed(&[remembered(1, one)], "memory", "dingo")
+            .await?
+            .bytes;
+        assert_eq!(serving.open(1, "memory", &memory).await?, "dingo");
+        assert_eq!(serving.room_keys(1).await?.len(), 4);
+        for row in serving.room_keys(1).await? {
+            assert!(!row.kept_out_of_copy);
+        }
+
+        let refused = Err(ResidentRoomKeyErrorV1::Refused);
+        assert_eq!(serving.open(2, "first", &first).await, refused);
+        assert_eq!(serving.open(1, "second", &first).await, refused);
+        let mut changed = first.clone();
+        *changed.last_mut().ok_or("empty record")? ^= 1;
+        let damaged = Err(ResidentRoomKeyErrorV1::Damaged);
+        assert_eq!(serving.open(1, "first", &changed).await, damaged);
+        assert_eq!(serving.open(1, "first", b"no record").await, damaged);
+        // A record under a key that the store has no row of.
+        let key_id = *keys_in(&first)?.first().ok_or("no key id")?;
+        let mut unknown = first.clone();
+        let at = unknown
+            .windows(key_id.len())
+            .position(|bytes| bytes == key_id)
+            .ok_or("no key id")?;
+        unknown[at] ^= 1;
+        assert_eq!(
+            serving.open(1, "first", &unknown).await,
+            Err(ResidentRoomKeyErrorV1::Unavailable)
+        );
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_that_are_not_of_one_record_are_refused() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        serving.sealed(&[speech(9)], "ready", "").await?;
+        let person = actor()?;
+        let provenance = ResidentKeyAssignmentV1::Provenance { room: entity(1) };
+        let data = ResidentKeyAssignmentV1::PersonData { person, epoch: 1 };
+        for keys in [
+            vec![],
+            vec![said_by(1, person), said_by(2, person)],
+            vec![said_by(1, person), speech(1)],
+            vec![provenance],
+            vec![data],
+            // A record of the room's speech has one key.
+            vec![speech(3), speech(3)],
+        ] {
+            assert_eq!(
+                serving.seal(&keys, "refused", "").await.map(|_| ()),
+                Err(ResidentRoomKeyErrorV1::Refused),
+                "{keys:?}"
+            );
+        }
+        assert_eq!(serving.room_keys(1).await?, []);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A room without a backup has keys that the copy never holds.
+#[tokio::test]
+async fn a_room_without_a_backup_keeps_its_keys_out_of_the_copy() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        serving.sealed(&[speech(9)], "ready", "").await?;
+        serving
+            .gateway
+            .seal_resident_record(
+                vec![speech(1)],
+                true,
+                RECORD,
+                b"kept".to_vec(),
+                Zeroizing::new(b"quokka".to_vec()),
+            )
+            .await?;
+        let row = serving.room_keys(1).await?.remove(0);
+        assert!(row.kept_out_of_copy);
+        assert!(!host.holds(row.key_id)?);
+        let kept = host.key_file()?.host.kept_out_keys;
+        assert!(kept.iter().any(|entry| entry.key.id() == row.key_id));
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A held subject is given no key for their words or memories, also where
+/// they have one. The room's own speech goes on.
+#[tokio::test]
+async fn a_held_subject_is_sealed_nothing() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let person = actor()?;
+    serving
+        .sealed(&[said_by(1, person)], "before", "quokka")
+        .await?;
+    let Serving {
+        gateway,
+        driver,
+        app,
+    } = serving;
+    driver.stop().await;
+    // Nothing drives the request now, so it stays open.
+    let stopped = {
+        let serving = Serving {
+            driver: LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default()),
+            gateway,
+            app,
+        };
+        serving.erase("private-subject-data").await?;
+        for keys in [said_by(1, person), said_by(2, person)] {
+            assert_eq!(
+                serving.seal(&[keys], "after", "").await.map(|_| ()),
+                Err(ResidentRoomKeyErrorV1::Unavailable)
+            );
+        }
+        assert_eq!(serving.room_keys(2).await?, []);
+        serving.sealed(&[speech(1)], "room", "").await?;
+        serving
+            .sealed(&[said_by(1, other_actor()?)], "other", "")
+            .await?;
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// The end of a room's retention deletes its keys under one log entry, and no
+/// key is given to it again.
+#[tokio::test]
+async fn an_ended_room_keeps_no_key() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        let record = serving.sealed(&[speech(1)], "said", "quokka").await?.bytes;
+        let both = [said_by(1, actor()?), said_by(1, other_actor()?)];
+        serving.sealed(&both, "heard", "").await?;
+        let kept = serving.sealed(&[speech(2)], "kept", "numbat").await?.bytes;
+        let ids: Vec<[u8; 16]> = serving
+            .room_keys(1)
+            .await?
+            .iter()
+            .map(|row| row.key_id)
+            .collect();
+        assert_eq!(ids.len(), 3);
+
+        serving.end(1).await?;
+        for key_id in &ids {
+            assert!(!host.holds(*key_id)?);
+            assert_eq!(
+                serving.row_state(*key_id).await,
+                Some(ResidentKeyStateV1::Destroyed)
+            );
+        }
+        let told: Vec<usize> = host
+            .key_file()?
+            .shared
+            .log
+            .iter()
+            .filter_map(|entry| match &entry.deletion {
+                ResidentDeletionV1::RetentionEnded { room, key_ids } if *room == entity(1) => {
+                    Some(key_ids.len())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [3]);
+        let destroyed = Err(ResidentRoomKeyErrorV1::Destroyed);
+        assert_eq!(serving.open(1, "said", &record).await, destroyed);
+        assert_eq!(
+            serving.seal(&[speech(1)], "late", "").await.map(|_| ()),
+            Err(ResidentRoomKeyErrorV1::Destroyed)
+        );
+        assert_eq!(serving.open(2, "kept", &kept).await?, "numbat");
+        // Ending it again changes nothing.
+        serving.end(1).await?;
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A frozen erasure takes the keys of its subject that it is asked to, and no
+/// other.
+#[tokio::test]
+async fn an_erasure_takes_the_named_keys_of_its_subject() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        let person = actor()?;
+        let record = serving
+            .sealed(&[said_by(1, person)], "said", "quokka")
+            .await?
+            .bytes;
+        serving.sealed(&[speech(1)], "room", "").await?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        let request = serving.frozen_request().await?;
+        let rows = serving.room_keys(1).await?;
+        let (theirs, rooms): (Vec<_>, Vec<_>) = rows
+            .iter()
+            .partition(|row| row.assignment.person() == Some(person));
+        let theirs: Vec<[u8; 16]> = theirs.iter().map(|row| row.key_id).collect();
+        let rooms: Vec<[u8; 16]> = rooms.iter().map(|row| row.key_id).collect();
+        let take = |keys| ResidentRoomKeyEndV1::Erasure { request, keys };
+
+        assert_eq!(
+            serving.gateway.end_resident_room_keys(take(rooms)).await,
+            Err(ResidentRoomKeyErrorV1::Refused)
+        );
+        serving
+            .gateway
+            .end_resident_room_keys(take(theirs.clone()))
+            .await?;
+        assert!(!host.holds(theirs[0])?);
+        assert_eq!(
+            serving.open(1, "said", &record).await,
+            Err(ResidentRoomKeyErrorV1::Destroyed)
+        );
+        assert!(host.key_file()?.shared.log.iter().any(|entry| matches!(
+            &entry.deletion,
+            ResidentDeletionV1::Erasure { key_ids, .. } if *key_ids == theirs
+        )));
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A log without room leaves the keys pending: nothing is sealed or opened
+/// under them, and the key file keeps them.
+#[tokio::test]
+async fn a_full_log_leaves_a_rooms_keys_pending() -> TestResult {
+    let host = Host::new()?;
+    let record = {
+        let serving = host.serve()?;
+        let keys = [said_by(1, actor()?)];
+        let record = serving.sealed(&keys, "said", "quokka").await?.bytes;
+        serving.stop().await.map(|()| record)
+    };
+    let record = record?;
+    let key_id = *keys_in(&record)?.first().ok_or("no key id")?;
+    host.log(ResidentDeletionV1::RetentionEnded {
+        room: actor()?,
+        key_ids: (1..=3_500_000_u32)
+            .map(|index| u128::from(index).to_be_bytes())
+            .collect(),
+    })?;
+    let stopped = {
+        let serving = host.serve()?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        let end = ResidentRoomKeyEndV1::Erasure {
+            request: serving.frozen_request().await?,
+            keys: vec![key_id],
+        };
+        let pending = ResidentRoomKeyErrorV1::BeingDestroyed;
+        assert_eq!(
+            serving.gateway.end_resident_room_keys(end).await,
+            Err(pending)
+        );
+        assert_eq!(serving.open(1, "said", &record).await, Err(pending));
+        assert_eq!(
+            serving
+                .seal(&[said_by(1, actor()?)], "late", "")
+                .await
+                .map(|_| ()),
+            Err(pending)
+        );
+        assert!(host.holds(key_id)?);
+        host.status_with("Keys that an erasure can't delete: 1, since")
+            .await?;
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// Rows that a stopped run left pending are finished while the Gateway serves.
+#[tokio::test]
+async fn pending_rows_of_a_room_are_finished_while_serving() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        serving.sealed(&[speech(1)], "said", "quokka").await?;
+        let key_id = serving.room_keys(1).await?.remove(0).key_id;
+        // What a run commits before it writes the key file.
+        let room = entity(1);
+        in_executor(&serving.gateway.store, move |rows| {
+            rows.end_resident_room_retention(room)
+        })
+        .await
+        .ok_or("no ending")?;
+        eventually!(
+            "the row stayed pending",
+            serving.row_state(key_id).await == Some(ResidentKeyStateV1::Destroyed)
+        );
+        assert!(!host.holds(key_id)?);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}

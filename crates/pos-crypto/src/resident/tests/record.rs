@@ -1,8 +1,8 @@
 use super::{array, hex, repeat, resident_key, swap, to_bytes, to_value, uint, TestResult};
 use crate::resident::keys::ResidentKeyV1;
 use crate::resident::record::{
-    content_key, info, open_resident_record_v1, seal_resident_record_v1, seal_with_entropy,
-    seal_with_salt, ResidentRecordContextV1, MAX_RESIDENT_RECORD_BYTES,
+    content_key, info, open_resident_record_v1, resident_record_keys_v1, seal_resident_record_v1,
+    seal_with_entropy, seal_with_salt, ResidentRecordContextV1, MAX_RESIDENT_RECORD_BYTES,
 };
 use crate::resident::ResidentErrorV1;
 use ciborium::Value;
@@ -207,6 +207,26 @@ fn a_record_that_breaks_a_rule_is_not_read() -> TestResult {
     trailing.push(0);
     let read = open_resident_record_v1(&trailing, context(role), &keys).map(|_| ());
     assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding));
+    Ok(())
+}
+
+#[test]
+fn a_record_names_its_role_and_keys() -> TestResult {
+    let ids = vec![[0x11; 16], [0x22; 16], [0x33; 16]];
+    assert_eq!(
+        resident_record_keys_v1(&hex(THREE_KEY_RECORD)),
+        Ok((ResidentRoleV1::PersonSpeech, ids))
+    );
+    let mut trailing = hex(THREE_KEY_RECORD);
+    trailing.push(0);
+    assert_eq!(
+        resident_record_keys_v1(&trailing),
+        Err(ResidentErrorV1::InvalidEncoding)
+    );
+    assert_eq!(
+        resident_record_keys_v1(&vec![0; MAX_RESIDENT_RECORD_BYTES + 1]),
+        Err(ResidentErrorV1::BoundsExceeded)
+    );
     Ok(())
 }
 

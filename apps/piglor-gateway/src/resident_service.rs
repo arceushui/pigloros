@@ -13,6 +13,7 @@
 pub mod gate;
 pub mod inference;
 pub mod keys;
+pub mod rooms;
 pub mod start;
 pub mod task;
 #[cfg(test)]
@@ -47,6 +48,7 @@ pub(crate) use gate::{close_while_repeating, RepeatGateV1};
 pub(crate) use inference::{keep_inference_keys, InferenceKeysV1, InferencePlacesV1};
 pub use inference::{NoProvenanceKeyV1, ProvenanceClosedV1, ProvenanceStateV1};
 pub use keys::ResidentPersonKeyErrorV1;
+pub use rooms::{ResidentRoomKeyEndV1, ResidentRoomKeyErrorV1};
 pub(crate) use start::{notes_a_key_file, ResidentSourceV1};
 pub use start::{prepare_resident_serve, ResidentServeErrorV1};
 pub(crate) use task::{keep_resident_keys, ResidentPlaceRunnerV1};
@@ -302,6 +304,33 @@ impl RunningV1 {
                 let why = removal_error(error);
                 self.refuse(removal.key_id, time, why);
                 Err(why)
+            }
+        }
+    }
+
+    /// Write the key file without `key_ids` and with the entry of their end.
+    /// False if the file refused, which leaves the keys in it.
+    fn delete(
+        &mut self,
+        deletion: ResidentDeletionV1,
+        time: WallTime,
+        key_ids: &[[u8; 16]],
+        now: WallTime,
+    ) -> bool {
+        match self.holder.destroy(deletion, time, now) {
+            Ok(note) => {
+                key_ids.iter().for_each(|key_id| {
+                    self.refused.remove(key_id);
+                });
+                self.notes.extend(note);
+                true
+            }
+            Err(error) => {
+                let why = removal_error(error);
+                key_ids
+                    .iter()
+                    .for_each(|key_id| self.refuse(*key_id, time, why));
+                false
             }
         }
     }

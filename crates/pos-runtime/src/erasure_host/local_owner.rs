@@ -55,8 +55,9 @@ use pos_core::{
     LocalErasureGatewayRevisionsV1, LocalErasureNegativeResultV1, LocalErasureOwnerResultV1,
     LocalErasureRedactionV1, LocalErasureReplicaPurgeV1, LocalOwnerEffectV1,
     LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyStateV1, ResidentPersonKeyRemovalV1,
-    TimelineId, EXPORT_SEALS_PER_SUBJECT_MAX_V1, GATEWAY_REVISION_ERASURE_MAX_V1,
+    ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentPersonKeyRemovalV1, TimelineId,
+    EXPORT_SEALS_PER_SUBJECT_MAX_V1, GATEWAY_REVISION_ERASURE_MAX_V1,
 };
 
 use super::{
@@ -326,6 +327,69 @@ impl ErasureCommandSenderV1<'_> {
                 assigned
                     .map(drop)
                     .map_err(|_| ErasureHostErrorV1::AdapterFailure)
+            })
+    }
+
+    /// The row of the key that `assignment` names, if it has one that is not
+    /// destroyed, unless an erasure holds the subject whose words or memories
+    /// it is for. An active row is told ahead of a pending one.
+    ///
+    /// # Errors
+    /// As [`Self::active_resident_person_key`].
+    pub fn resident_room_key(
+        &mut self,
+        assignment: ResidentKeyAssignmentV1,
+    ) -> Result<Option<ResidentKeyRowV1>, ErasureHostErrorV1> {
+        assignment
+            .person()
+            .map_or(Ok(()), |person| self.refuse_held_subject(person))
+            .and_then(|()| {
+                self.with_resident_key_store(|store| {
+                    let holder = assignment.holder();
+                    let active = store.resident_keys(holder, ResidentKeyStateV1::Active)?;
+                    let pending =
+                        store.resident_keys(holder, ResidentKeyStateV1::DestructionPending)?;
+                    Ok::<_, ResidentKeyStoreErrorV1>(
+                        active
+                            .into_iter()
+                            .chain(pending)
+                            .find(|row| row.assignment == assignment),
+                    )
+                })
+            })
+            .and_then(|read| read.map_err(|_| ErasureHostErrorV1::AdapterFailure))
+    }
+
+    /// Assign the key `key_id` of a room, unless an erasure holds the subject
+    /// whose words or memories it is for.
+    ///
+    /// As [`Self::assign_resident_person_key`], one command reads the store's
+    /// highest time, asks about the subject and assigns. The inner error is
+    /// the store's refusal.
+    ///
+    /// # Errors
+    /// [`ErasureHostErrorV1::Conflict`] while an erasure holds the subject,
+    /// [`ErasureHostErrorV1::AdapterFailure`] when the store can't be read,
+    /// the payload-free error of an authority view that cannot be built, and
+    /// the errors of [`Self::with_resident_key_store`].
+    pub fn assign_resident_room_key(
+        &mut self,
+        key_id: [u8; 16],
+        assignment: ResidentKeyAssignmentV1,
+        kept_out_of_copy: bool,
+    ) -> Result<Result<(), ResidentKeyStoreErrorV1>, ErasureHostErrorV1> {
+        self.with_resident_key_store(|store| store.resident_highest_time())
+            .and_then(|read| read.map_err(|_| ErasureHostErrorV1::AdapterFailure))
+            .and_then(|highest| {
+                assignment
+                    .person()
+                    .map_or(Ok(()), |person| self.refuse_held_subject(person))
+                    .map(|()| highest)
+            })
+            .and_then(|highest| {
+                self.with_resident_key_store(|store| {
+                    store.assign_resident_key(key_id, assignment, kept_out_of_copy, highest)
+                })
             })
     }
 

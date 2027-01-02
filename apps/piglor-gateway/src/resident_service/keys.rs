@@ -6,9 +6,8 @@ use std::sync::Arc;
 use pos_core::fork_authentication::principal_digest_v1;
 use pos_core::{
     local_erasure_id_v1, EntityId, ErasureReferenceV1, ErasureScopeV1, Hash,
-    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyRowV1, ResidentKeyStateV1, ResidentRoleV1, ResidentStartFactsV1,
-    ResidentStartQueryV1, WallTime,
+    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
+    ResidentKeyStateV1, ResidentRoleV1, ResidentStartFactsV1, WallTime,
 };
 use pos_crypto::resident::key_file::ResidentDeletionV1;
 use pos_resident_keys::ResidentKeyErrorV1;
@@ -207,20 +206,8 @@ impl ResidentKeysV1 {
     }
 
     /// Write the log entry of each frozen erasure that has none and takes no
-    /// person key with it. A store that doesn't answer is asked again at the
-    /// next wake.
-    pub(super) async fn log_keyless_erasures(self: &Arc<Self>, store: &StoreExecutor) {
-        let query = ResidentStartQueryV1 {
-            holder: ResidentHolderV1::Gateway,
-            log_grants: Vec::new(),
-            principal_grant: None,
-        };
-        let facts = in_executor(store, move |rows| rows.resident_start_facts(&query)).await;
-        if let Some(facts) = facts {
-            self.on_file(move |keys| keys.log_keyless(&facts)).await;
-        }
-    }
-
+    /// person key with it.
+    ///
     /// An entry that the log has already, which waits for its copy, isn't
     /// written again. A log without room is tried again only after another
     /// write of the key file.

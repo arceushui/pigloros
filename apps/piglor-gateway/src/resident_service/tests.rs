@@ -28,7 +28,7 @@ use pos_core::{
     ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
     ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
     ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1, ResidentStartFactsV1,
-    ResidentStoredErasureV1, TimelineId, WallTime,
+    ResidentStartQueryV1, ResidentStoredErasureV1, TimelineId, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::authorization::resident_log_entry_authorization;
@@ -113,6 +113,7 @@ macro_rules! eventually {
 
 mod consents;
 mod inference;
+mod rooms;
 
 fn private(parent: Option<&str>) -> TestResult<TempDir> {
     let directory = match parent {

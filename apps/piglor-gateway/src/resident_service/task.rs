@@ -154,9 +154,16 @@ pub(super) const fn refusal_of(
 }
 
 impl ResidentKeysV1 {
+    /// [`Self::settle`] as one command. A store that doesn't answer is asked
+    /// again at the next wake.
+    async fn settle_deletions(self: &Arc<Self>, store: &StoreExecutor) {
+        let keys = Arc::clone(self);
+        store.run_on_host(move |host| keys.settle(host)).await.ok();
+    }
+
     async fn look_after(self: &Arc<Self>, store: &StoreExecutor, worker: &Notify) {
         self.tidy(store).await;
-        self.log_keyless_erasures(store).await;
+        self.settle_deletions(store).await;
         self.note_files(store).await;
         self.end_repeats(store, worker).await;
         self.read_admissions(store).await;
