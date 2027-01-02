@@ -212,7 +212,7 @@ EXPECTED_BUILD_JOB = {
         EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP,
         {"run": "rm -f rust-toolchain.toml"},
         {
-            "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+            "uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
             "with": {"toolchain": "nightly-2026-07-01", "components": "rust-src"},
         },
         {
@@ -328,7 +328,7 @@ EXPECTED_SETUP_STEPS = [
     EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP,
     {"run": "rm -f rust-toolchain.toml"},
     {
-        "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+        "uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
         "with": {"toolchain": "nightly-2026-07-01"},
     },
     {
