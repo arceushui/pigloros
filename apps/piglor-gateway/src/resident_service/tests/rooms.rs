@@ -48,8 +48,8 @@ impl Serving {
         loop {
             match self.seal(keys, id, words).await {
                 Ok(sealed) => return Ok(sealed),
-                Err(error) if Instant::now() > deadline => return Err(error.into()),
-                Err(_) => {}
+                Err(ResidentRoomKeyErrorV1::Unavailable) if Instant::now() <= deadline => {}
+                Err(error) => return Err(error.into()),
             }
             tokio::time::sleep(TICK).await;
         }
@@ -198,8 +198,9 @@ async fn keys_that_are_not_of_one_record_are_refused() -> TestResult {
             vec![said_by(1, person), speech(1)],
             vec![provenance],
             vec![data],
-            // A record of the room's speech has one key.
+            // A record of the room's speech has one key, and no key twice.
             vec![speech(3), speech(3)],
+            vec![said_by(3, person), said_by(3, person)],
         ] {
             assert_eq!(
                 serving.seal(&keys, "refused", "").await.map(|_| ()),
@@ -207,7 +208,9 @@ async fn keys_that_are_not_of_one_record_are_refused() -> TestResult {
                 "{keys:?}"
             );
         }
+        // A refused record leaves no key behind.
         assert_eq!(serving.room_keys(1).await?, []);
+        assert_eq!(serving.room_keys(3).await?, []);
         serving.stop().await
     };
     stopped?;
@@ -668,5 +671,122 @@ async fn a_destruction_that_the_store_does_not_record_stays_pending() -> TestRes
     assert!(!host.holds(key_id)?);
     let row = in_host_store(&mut bound, |rows| rows.resident_key(key_id))?.ok_or("no row")?;
     assert_eq!(row.state, ResidentKeyStateV1::DestructionPending);
+    Ok(())
+}
+
+/// An older database put back doesn't bring a destroyed key back, so nothing
+/// under it can be read.
+#[tokio::test]
+async fn a_database_put_back_opens_nothing_under_a_destroyed_key() -> TestResult {
+    let host = Host::new()?;
+    let record = {
+        let serving = host.serve()?;
+        let record = serving.sealed(&[speech(1)], "said", "quokka").await?.bytes;
+        serving.stop().await.map(|()| record)
+    };
+    let record = record?;
+    let backup = host.back_up_database()?;
+    let ended = {
+        let serving = host.serve()?;
+        serving.end(1).await?;
+        serving.stop().await
+    };
+    ended?;
+    host.put_back(&backup)?;
+    let stopped = {
+        let serving = host.serve()?;
+        assert_eq!(
+            serving.open(1, "said", &record).await,
+            Err(ResidentRoomKeyErrorV1::Destroyed)
+        );
+        serving.stop().await
+    };
+    stopped?;
+    let key_id = *keys_in(&record)?.first().ok_or("no key id")?;
+    assert!(!host.holds(key_id)?);
+    Ok(())
+}
+
+/// A run that stopped after it committed the pending rows leaves them to the
+/// next one.
+#[tokio::test]
+async fn a_restart_finishes_the_keys_that_a_stopped_run_left_pending() -> TestResult {
+    let host = Host::new()?;
+    let key_id = {
+        let serving = host.serve()?;
+        serving.sealed(&[speech(1)], "said", "quokka").await?;
+        let key_id = serving.room_keys(1).await?.remove(0).key_id;
+        serving.stop().await.map(|()| key_id)
+    };
+    let key_id = key_id?;
+    let mut store = host.store()?;
+    store.end_resident_room_retention(entity(1))?;
+    drop(store);
+    assert!(host.holds(key_id)?);
+    let stopped = {
+        let serving = host.serve()?;
+        eventually!(
+            "the row stayed pending",
+            serving.row_state(key_id).await == Some(ResidentKeyStateV1::Destroyed)
+        );
+        assert!(!host.holds(key_id)?);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// Records are sealed, opened and ended while the second place is away.
+#[tokio::test]
+async fn a_town_runs_on_while_the_second_place_is_away() -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let record = {
+        let serving = host.serve()?;
+        let record = serving.sealed(&[speech(1)], "said", "quokka").await?.bytes;
+        eventually!("the copy stayed behind the key file", host.copied()?);
+        serving.stop().await.map(|()| record)
+    };
+    let record = record?;
+    let stopped = {
+        let serving = host.serve_with(lose_every_job())?;
+        assert_eq!(serving.open(1, "said", &record).await?, "quokka");
+        let later = serving.sealed(&[speech(2)], "later", "numbat").await?.bytes;
+        assert_eq!(serving.open(2, "later", &later).await?, "numbat");
+        serving.end(1).await?;
+        assert_eq!(
+            serving.open(1, "said", &record).await,
+            Err(ResidentRoomKeyErrorV1::Destroyed)
+        );
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A key restored from the copy writes new records, and the same words under
+/// it don't give the same bytes.
+#[tokio::test]
+async fn a_restored_key_writes_new_records() -> TestResult {
+    let host = Host::new()?;
+    let private_key = host.back_up()?;
+    let record = {
+        let serving = host.serve()?;
+        let record = serving.sealed(&[speech(1)], "said", "quokka").await?.bytes;
+        eventually!("the copy stayed behind the key file", host.copied()?);
+        serving.stop().await.map(|()| record)
+    };
+    let record = record?;
+    host.restore(private_key)?;
+    let stopped = {
+        let serving = host.serve()?;
+        assert_eq!(serving.open(1, "said", &record).await?, "quokka");
+        let again = serving.sealed(&[speech(1)], "said", "quokka").await?.bytes;
+        assert_eq!(keys_in(&again)?, keys_in(&record)?);
+        assert_ne!(again, record);
+        assert_eq!(serving.open(1, "said", &again).await?, "quokka");
+        serving.stop().await
+    };
+    stopped?;
     Ok(())
 }

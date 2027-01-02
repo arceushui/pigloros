@@ -1099,6 +1099,14 @@ async fn a_full_log_is_not_asked_again_before_the_next_write() -> TestResult {
     fs::write(&status, "kept")?;
     keys.log_keyless(&facts);
     assert!(status.exists());
+
+    // As after another write of the key file: it is tried again, which
+    // removes the status first.
+    let mut running = keys.lock();
+    running.log_full_at = Some(running.holder.writes() + 1);
+    drop(running);
+    keys.log_keyless(&facts);
+    assert!(!status.exists());
     Ok(())
 }
 

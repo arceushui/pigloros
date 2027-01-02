@@ -551,8 +551,9 @@ async fn drive(
             break;
         };
         let (deferred, unfinished) = wake_once(&store, &driver).await;
-        // The request that woke the driver is frozen now. Its log entry is
-        // written when the key file is looked after.
+        // A request that this wake froze has its log entry written when the
+        // key file is looked after. One that is frozen later waits for the
+        // next look.
         if let Some(keys) = keys.as_ref().filter(|_| admitted) {
             keys.nudge();
         }

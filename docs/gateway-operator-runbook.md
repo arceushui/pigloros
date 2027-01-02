@@ -242,9 +242,12 @@ Write the old digest and the backup's name on the [record sheet](#record-sheet).
 
 A restore replaces the whole database. **Everything written after the backup is lost.**
 
-First record the erasures made since the Gateway last started. On a host with resident keys, a start
-writes them into the key file, and the Gateway asks again only for what is written there. If it
-still starts, restart it and wait for the answer:
+First make sure that the erasures made since the Gateway last started are recorded. On a host with
+resident keys, the Gateway writes each one into the key file while it serves, and asks again only for
+what is written there. A start writes any that are left because the Gateway stopped first. If the log
+is full, a start can't write them either: the journal then says `the deletion log is full`, and
+`/health` answers all the same. Go by your record sheet for those. If it still starts, restart it and
+wait for the answer:
 
 ```bash
 systemctl restart piglor-gateway
@@ -259,8 +262,8 @@ nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.ser
   curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
-`restart` succeeds also when the start check refuses the Gateway. If `/health` doesn't answer, those
-erasures are not recorded and the Gateway won't ask for them: go by your record sheet.
+`restart` succeeds also when the start check refuses the Gateway. If `/health` doesn't answer, the
+erasures that were left are not recorded and the Gateway won't ask for them: go by your record sheet.
 
 ```bash
 systemctl stop piglor-gateway

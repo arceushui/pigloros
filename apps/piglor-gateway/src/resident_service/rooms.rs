@@ -45,8 +45,8 @@ pub enum ResidentRoomKeyErrorV1 {
 
 /// What ends keys of a room.
 ///
-/// The end of a permission is not among them, since the log can't tell of it
-/// yet.
+/// The end of a permission is not among them, since this service writes no log
+/// entry for it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResidentRoomKeyEndV1 {
     /// The whole retention of the room is over.
@@ -68,6 +68,9 @@ impl Gateway {
     ///
     /// A caller that stores the record holds the authority commit fence until
     /// it has, so that no key ends in between.
+    ///
+    /// A memory's record is sealed with a drawn salt like any other, so a
+    /// Replay doesn't make the same bytes. Nothing stores one this way.
     ///
     /// # Errors
     /// Returns [`ResidentRoomKeyErrorV1`] for keys that don't belong to one
@@ -182,15 +185,18 @@ async fn on_rows<T: Send + 'static>(
 }
 
 /// Whether the keys are of one record: the Gateway's, of one room and one
-/// role.
+/// role, each named once, and one alone for the room's speech. Asked before
+/// any key is assigned, so that a refused record leaves none behind.
 fn of_one_record(keys: &[ResidentKeyAssignmentV1]) -> bool {
     keys.first().is_some_and(|first| {
-        keys.iter().all(|key| {
-            key.holder() == ResidentHolderV1::Gateway
-                && key.role() != ResidentRoleV1::PersonData
-                && key.role() == first.role()
-                && key.room() == first.room()
-        })
+        (first.role() != ResidentRoleV1::RoomSpeech || keys.len() == 1)
+            && keys.iter().enumerate().all(|(at, key)| {
+                key.holder() == ResidentHolderV1::Gateway
+                    && key.role() != ResidentRoleV1::PersonData
+                    && key.role() == first.role()
+                    && key.room() == first.room()
+                    && !keys[..at].contains(key)
+            })
     })
 }
 
@@ -385,11 +391,11 @@ impl ResidentKeysV1 {
                 (keys.clone(), begun)
             }
         };
-        // Whatever keeps content under these keys flushes it here, before a
-        // key goes.
-        self.settle(host)
-            .ok_or(ResidentRoomKeyErrorV1::Unavailable)?;
+        // Nothing keeps content under these keys. What comes to do so has to
+        // flush it here, before a key goes.
+        let settled = self.settle(host);
         self.wake.notify_one();
+        settled.ok_or(ResidentRoomKeyErrorV1::Unavailable)?;
         begun?;
         // The provenance key of the room, if it has one, is the inference
         // service's to delete.
