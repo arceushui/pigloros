@@ -28,7 +28,7 @@
   const control = (words, within) => () =>
     [...(scope(within)?.querySelectorAll("label") ?? [])]
       .filter((label) => clean(label.querySelector(".label, span")?.textContent ?? "") === words)
-      .map((label) => label.querySelector("input, select"))
+      .map((label) => label.querySelector("input, select, textarea"))
       .find((each) => each && shown(each));
 
   // What the page asked for, and how many of the answers it has read to their end.
@@ -44,15 +44,24 @@
     });
   };
   // The bytes of an export member are read without being read as text.
+  // Local File uploads (File extends Blob) are not network responses and must not alter `answered`.
   const readBytes = Blob.prototype.arrayBuffer;
   Blob.prototype.arrayBuffer = function () {
-    return readBytes.call(this).finally(() => {
+    const promise = readBytes.call(this);
+    if (this instanceof File) {
+      return promise;
+    }
+    return promise.finally(() => {
       answered += 1;
     });
   };
   const readText = Blob.prototype.text;
   Blob.prototype.text = function () {
-    return readText.call(this).finally(() => {
+    const promise = readText.call(this);
+    if (this instanceof File) {
+      return promise;
+    }
+    return promise.finally(() => {
       answered += 1;
     });
   };
