@@ -436,7 +436,7 @@ fn read_private_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Authoring
             "provider-secrets.toml must be a single-link regular file owned by current user with mode 0600",
         ));
     }
-    let mut file = fs::File::from(file_fd);
+    let file = fs::File::from(file_fd);
     let mut bytes = Vec::new();
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)

@@ -5,11 +5,11 @@
 //! file-locked daily spend accounting, and closed `DraftBundleV1` validation.
 //! It holds no Gateway mutating client code and never writes to any Timeline.
 
-pub(crate) mod cli;
-pub(crate) mod config;
-pub(crate) mod sanitize;
-pub(crate) mod spend_ledger;
-pub(crate) mod validate;
+pub mod cli;
+pub mod config;
+pub mod sanitize;
+pub mod spend_ledger;
+pub mod validate;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

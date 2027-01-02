@@ -6,11 +6,11 @@
 //! `starter-template` provenance. This module performs zero network calls and
 //! holds no mutating Gateway HTTP client code.
 
-pub(crate) mod bind;
-pub(crate) mod cbor;
+pub mod bind;
+pub mod cbor;
 mod cli;
-pub(crate) mod draft_bundle;
-pub(crate) mod template;
+pub mod draft_bundle;
+pub mod template;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

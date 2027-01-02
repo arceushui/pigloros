@@ -208,13 +208,13 @@ impl SpendLedger {
 
 fn ceil_per_million(units: u64, price_per_million: u64) -> Result<u64, AuthoringError> {
     let product = u128::from(units) * u128::from(price_per_million);
-    let rounded = (product + (TOKENS_PER_MILLION - 1)) / TOKENS_PER_MILLION;
+    let rounded = product.div_ceil(TOKENS_PER_MILLION);
     u64::try_from(rounded)
         .map_err(|_| AuthoringError::new("spend-overflow", "spend cost exceeds u64 range"))
 }
 
 const fn is_leap_year(year: u32) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
 }
 
 const fn days_in_month(year: u32, month: u32) -> u32 {
@@ -361,7 +361,7 @@ fn read_ledger_file(locked: &LockedLedgerDir) -> Result<Option<SpendLedgerState>
         Err(error) => return Err(ledger_io_err(error)),
     };
     verify_private_regular_file(&file_fd, locked.uid, "spend ledger file")?;
-    let mut file = fs::File::from(file_fd);
+    let file = fs::File::from(file_fd);
     let mut bytes = Vec::new();
     let limit = u64::try_from(MAX_LEDGER_BYTES)
         .unwrap_or(u64::MAX)
