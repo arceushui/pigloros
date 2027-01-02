@@ -1,7 +1,10 @@
 //! Fail-closed `provider-secrets.toml` configuration loader and hosted
 //! authoring disclosure / Air-Gapped refusal policy checks.
 
-use std::{fmt, fs, io::Read as _, path::Path};
+use std::{fmt, path::Path};
+
+#[cfg(unix)]
+use std::{fs, io::Read as _};
 
 #[cfg(unix)]
 use rustix::fs::{fstat, openat, FileType, Mode, OFlags, CWD};
@@ -54,6 +57,7 @@ pub(crate) struct HostedHttpConfig {
 }
 
 impl HostedHttpConfig {
+    #[cfg(test)]
     pub(crate) fn api_key(&self) -> &str {
         &self.api_key
     }
@@ -80,6 +84,14 @@ impl fmt::Debug for HostedHttpConfig {
             .field(
                 "daily_spend_cap_usd_micros",
                 &self.daily_spend_cap_usd_micros,
+            )
+            .field(
+                "input_price_usd_micros_per_million_tokens",
+                &self.input_price_usd_micros_per_million_tokens,
+            )
+            .field(
+                "output_price_usd_micros_per_million_tokens",
+                &self.output_price_usd_micros_per_million_tokens,
             )
             .field("max_output_tokens", &self.max_output_tokens)
             .field(
@@ -277,58 +289,96 @@ fn validate_hosted_http(raw: RawHostedHttp) -> Result<HostedHttpConfig, Authorin
     })
 }
 
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|value| value > 0)
+}
+
 fn is_loopback_http_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
-    if rest.chars().any(char::is_whitespace) || rest.contains('@') {
+    if rest
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '@' | '\\' | '?' | '#'))
+    {
         return false;
     }
-    let host_port = rest.split('/').next().unwrap_or("");
-    host_port == "127.0.0.1"
-        || host_port.starts_with("127.0.0.1:")
-        || host_port == "localhost"
-        || host_port.starts_with("localhost:")
-        || host_port == "[::1]"
-        || host_port.starts_with("[::1]:")
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        return after_v6.is_empty() || after_v6.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    matches!(host, "127.0.0.1" | "localhost") && port.is_none_or(is_valid_port)
 }
 
 fn is_https_origin(origin: &str) -> bool {
-    let Some(host_port) = origin.strip_prefix("https://") else {
+    let Some(authority) = origin.strip_prefix("https://") else {
         return false;
     };
-    !host_port.is_empty()
-        && !host_port
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '@' | '\\'))
+    if authority.is_empty()
+        || authority.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '?' | '#' | '@' | '\\')
+        })
+    {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    !host.is_empty() && !host.contains(':') && port.is_none_or(is_valid_port)
 }
 
-/// Enforce Gateway mode, network-policy, and per-session disclosure rules
-/// before any outbound `hosted_http` call.
+/// Enforce closed Gateway mode, network-policy, and per-session disclosure
+/// rules before any outbound `hosted_http` call.
 ///
 /// # Errors
-/// Returns `air-gapped-hosted-refused`, `gateway-network-denied`, or
-/// `disclosure-ack-required`.
+/// Returns `air-gapped-hosted-refused`, `unsupported-gateway-mode`,
+/// `gateway-network-denied`, or `disclosure-ack-required`.
 pub(crate) fn check_hosted_policy(
     config: &HostedHttpConfig,
     gateway_mode: &str,
     gateway_network: &str,
     ack: Option<&HostedDisclosureAck>,
 ) -> Result<(), AuthoringError> {
-    if gateway_mode == "air-gapped" {
-        return Err(AuthoringError::new(
-            "air-gapped-hosted-refused",
-            "hosted_http authoring is unconditionally refused in Air-Gapped mode",
-        ));
+    match gateway_mode {
+        "air-gapped" => {
+            return Err(AuthoringError::new(
+                "air-gapped-hosted-refused",
+                "hosted_http authoring is unconditionally refused in Air-Gapped mode",
+            ));
+        }
+        "local" | "local-quickstart" => {}
+        other => {
+            return Err(AuthoringError::new(
+                "unsupported-gateway-mode",
+                format!("hosted_http authoring is not permitted for Gateway mode {other:?}"),
+            ));
+        }
     }
-    if gateway_network == "denied"
-        && gateway_mode != "local-quickstart"
-        && !config.allow_hosted_authoring_when_gateway_network_denied
-    {
-        return Err(AuthoringError::new(
-            "gateway-network-denied",
-            "hosted_http requires allow_hosted_authoring_when_gateway_network_denied = true when Gateway network is denied",
-        ));
+    match gateway_network {
+        "denied" => {
+            if gateway_mode != "local-quickstart"
+                && !config.allow_hosted_authoring_when_gateway_network_denied
+            {
+                return Err(AuthoringError::new(
+                    "gateway-network-denied",
+                    "hosted_http requires allow_hosted_authoring_when_gateway_network_denied = true when Gateway network is denied",
+                ));
+            }
+        }
+        "capability-granted" | "allowed" => {}
+        other => {
+            return Err(AuthoringError::new(
+                "gateway-network-denied",
+                format!("hosted_http authoring is refused for Gateway network posture {other:?}"),
+            ));
+        }
     }
     let expected = config.disclosure();
     if ack != Some(&expected) {

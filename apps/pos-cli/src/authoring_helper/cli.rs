@@ -133,9 +133,14 @@ fn parse_check_config_args(args: &[String]) -> Result<CheckConfigArgs<'_>, Box<d
 fn cmd_check_config(args: &[String]) -> Result<(), Box<dyn Error>> {
     let parsed = parse_check_config_args(args)?;
     let secrets = load_provider_secrets(Path::new(parsed.path))?;
-    let provider_label = match &secrets.active_provider {
-        ActiveProvider::None => "none",
-        ActiveProvider::LocalHttp(_) => "local_http",
+    let summary = match &secrets.active_provider {
+        ActiveProvider::None => json!({ "active_provider": "none" }),
+        ActiveProvider::LocalHttp(cfg) => json!({
+            "active_provider": "local_http",
+            "base_url": cfg.base_url,
+            "model_id": cfg.model_id,
+            "max_output_tokens": cfg.max_output_tokens,
+        }),
         ActiveProvider::HostedHttp(cfg) => {
             check_hosted_policy(
                 cfg,
@@ -143,8 +148,16 @@ fn cmd_check_config(args: &[String]) -> Result<(), Box<dyn Error>> {
                 parsed.gateway_network,
                 parsed.ack.as_ref(),
             )?;
-            let _key_present = !cfg.api_key().is_empty();
-            "hosted_http"
+            json!({
+                "active_provider": "hosted_http",
+                "vendor_id": cfg.vendor_id,
+                "endpoint_origin": cfg.endpoint_origin,
+                "model_id": cfg.model_id,
+                "daily_spend_cap_usd_micros": cfg.daily_spend_cap_usd_micros,
+                "input_price_usd_micros_per_million_tokens": cfg.input_price_usd_micros_per_million_tokens,
+                "output_price_usd_micros_per_million_tokens": cfg.output_price_usd_micros_per_million_tokens,
+                "max_output_tokens": cfg.max_output_tokens,
+            })
         }
     };
     let ledger_state = match parsed.ledger_dir {
@@ -154,7 +167,7 @@ fn cmd_check_config(args: &[String]) -> Result<(), Box<dyn Error>> {
     output_stdout!(
         "{}",
         json!({
-            "active_provider": provider_label,
+            "provider": summary,
             "ledger_utc_day": ledger_state.map(|state| state.utc_day),
         })
     );

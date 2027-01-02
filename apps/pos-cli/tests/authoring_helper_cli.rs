@@ -11,8 +11,10 @@ use serde_json::Value as JsonValue;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+#[cfg(unix)]
 const SESSION_LOCAL_EXAMPLE: &str =
     include_str!("../../../contracts/gateway/v1/examples/session-local.json");
+#[cfg(unix)]
 const CONTEXT_LOCAL_EXAMPLE: &str =
     include_str!("../../../contracts/gateway/v1/examples/authoring-context-local.json");
 
@@ -73,7 +75,7 @@ fn pos_authoring_helper_check_config_and_spend_check_work_offline() -> TestResul
         String::from_utf8_lossy(&check.stderr)
     );
     let parsed: JsonValue = serde_json::from_slice(&check.stdout)?;
-    assert_eq!(parsed["active_provider"], "none");
+    assert_eq!(parsed["provider"]["active_provider"], "none");
 
     let spend = run_pos(&[
         "authoring-helper",
@@ -104,11 +106,19 @@ fn pos_authoring_helper_check_config_and_spend_check_work_offline() -> TestResul
     assert_eq!(spend_json["spent_usd_micros"], 300);
     assert_eq!(spend_json["reserved_usd_micros"], 0);
 
+    let session_env: JsonValue = serde_json::from_str(SESSION_LOCAL_EXAMPLE)?;
+    let context_env: JsonValue = serde_json::from_str(CONTEXT_LOCAL_EXAMPLE)?;
     let session_path = dir.path().join("session.json");
     let context_path = dir.path().join("context.json");
     let bad_draft_path = dir.path().join("bad-draft.json");
-    fs::write(&session_path, SESSION_LOCAL_EXAMPLE)?;
-    fs::write(&context_path, CONTEXT_LOCAL_EXAMPLE)?;
+    fs::write(
+        &session_path,
+        serde_json::to_vec(&session_env["response"]["body"])?,
+    )?;
+    fs::write(
+        &context_path,
+        serde_json::to_vec(&context_env["response"]["body"])?,
+    )?;
     fs::write(&bad_draft_path, b"{\"schema_version\": 1.0}")?;
 
     let validate = run_pos(&[

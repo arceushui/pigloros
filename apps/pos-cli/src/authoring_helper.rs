@@ -40,6 +40,7 @@ impl AuthoringError {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn code(&self) -> &'static str {
         self.code
     }

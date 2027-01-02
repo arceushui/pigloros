@@ -55,6 +55,12 @@ pub(crate) fn parse_and_validate_nl_draft(
             "nl-draft response must set template_digest to null",
         ));
     }
+    if !object.get("warnings").is_some_and(JsonValue::is_array) {
+        return Err(AuthoringError::new(
+            "schema-validation-failed",
+            "nl-draft response must include a warnings array",
+        ));
+    }
     // Never propagate untrusted model-authored prose in `warnings`.
     let warnings = sanitizer_warnings
         .iter()

@@ -5,24 +5,30 @@
 //! and client disconnects without resetting spend, and fails closed on corrupt
 //! files, oversized files, or backwards UTC date regression.
 
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
 use std::{
     fs,
     io::{Read as _, Write as _},
-    path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
-use rustix::fs::{flock, fstat, openat, FileType, FlockOperation, Mode, OFlags, CWD};
+use rustix::fs::{flock, fstat, openat, renameat, FileType, FlockOperation, Mode, OFlags, CWD};
 use serde::{Deserialize, Serialize};
 
 use super::AuthoringError;
 
 /// Maximum byte size accepted for `authoring-spend-ledger.json` (64 KiB).
+#[cfg(unix)]
 pub(crate) const MAX_LEDGER_BYTES: usize = 65_536;
 
 const LEDGER_SCHEMA_VERSION: u32 = 1;
+#[cfg(unix)]
 const LOCK_FILE_NAME: &str = "authoring-spend-ledger.lock";
+#[cfg(unix)]
 const LEDGER_FILE_NAME: &str = "authoring-spend-ledger.json";
+#[cfg(unix)]
 const TEMP_FILE_NAME: &str = "authoring-spend-ledger.json.tmp";
 const TOKENS_PER_MILLION: u128 = 1_000_000;
 
@@ -157,8 +163,19 @@ impl SpendLedger {
             }
             let new_reserved = existing
                 .reserved_usd_micros
-                .saturating_sub(reservation.reserved_usd_micros);
-            let new_spent = existing.spent_usd_micros.saturating_add(actual_usd_micros);
+                .checked_sub(reservation.reserved_usd_micros)
+                .ok_or_else(|| {
+                    AuthoringError::new(
+                        "ledger-corrupt",
+                        "reconciliation underflowed reserved spend",
+                    )
+                })?;
+            let new_spent = existing
+                .spent_usd_micros
+                .checked_add(actual_usd_micros)
+                .ok_or_else(|| {
+                    AuthoringError::new("ledger-corrupt", "reconciliation overflowed spent total")
+                })?;
             let updated = SpendLedgerState {
                 reserved_usd_micros: new_reserved,
                 spent_usd_micros: new_spent,
@@ -173,18 +190,18 @@ impl SpendLedger {
     /// # Errors
     /// Returns `ledger-corrupt` on permission, link, size, or JSON failures.
     pub(crate) fn read_state(&self) -> Result<Option<SpendLedgerState>, AuthoringError> {
-        let _lock = acquire_exclusive_lock(&self.dir)?;
-        read_ledger_file(&self.dir)
+        let dir_handle = open_locked_dir(&self.dir)?;
+        read_ledger_file(&dir_handle)
     }
 
     fn with_locked_state<T>(
         &self,
         update: impl FnOnce(Option<SpendLedgerState>) -> Result<(SpendLedgerState, T), AuthoringError>,
     ) -> Result<T, AuthoringError> {
-        let _lock = acquire_exclusive_lock(&self.dir)?;
-        let current = read_ledger_file(&self.dir)?;
+        let dir_handle = open_locked_dir(&self.dir)?;
+        let current = read_ledger_file(&dir_handle)?;
         let (next, output) = update(current)?;
-        write_ledger_atomic(&self.dir, &next)?;
+        write_ledger_atomic(&dir_handle, &next)?;
         Ok(output)
     }
 }
@@ -194,6 +211,25 @@ fn ceil_per_million(units: u64, price_per_million: u64) -> Result<u64, Authoring
     let rounded = (product + (TOKENS_PER_MILLION - 1)) / TOKENS_PER_MILLION;
     u64::try_from(rounded)
         .map_err(|_| AuthoringError::new("spend-overflow", "spend cost exceeds u64 range"))
+}
+
+fn is_leap_year(year: u32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn validate_utc_day(day: &str) -> Result<(), AuthoringError> {
@@ -210,12 +246,14 @@ fn validate_utc_day(day: &str) -> Result<(), AuthoringError> {
             format!("UTC day must use YYYY-MM-DD format: {day}"),
         ));
     }
+    let year: u32 = day[..4].parse().unwrap_or(0);
     let month: u32 = day[5..7].parse().unwrap_or(0);
     let dom: u32 = day[8..10].parse().unwrap_or(0);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&dom) {
+    let max_day = days_in_month(year, month);
+    if year < 1970 || max_day == 0 || dom == 0 || dom > max_day {
         return Err(AuthoringError::new(
             "invalid-utc-day",
-            format!("UTC day has out-of-range month or day: {day}"),
+            format!("UTC day is not a valid Gregorian date: {day}"),
         ));
     }
     Ok(())
@@ -246,74 +284,83 @@ fn advance_day(
 }
 
 #[cfg(unix)]
+struct LockedLedgerDir {
+    dir_file: fs::File,
+    _lock_file: fs::File,
+    uid: u32,
+}
+
+#[cfg(unix)]
 fn ledger_io_err(error: impl std::fmt::Display) -> AuthoringError {
     AuthoringError::new("ledger-corrupt", format!("spend ledger I/O error: {error}"))
 }
 
 #[cfg(unix)]
-fn open_private_dir(dir: &Path) -> Result<fs::File, AuthoringError> {
+fn verify_private_regular_file(
+    file: &rustix::fd::OwnedFd,
+    uid: u32,
+    label: &str,
+) -> Result<(), AuthoringError> {
+    let stat = fstat(file).map_err(ledger_io_err)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || stat.st_nlink > 1
+        || stat.st_uid != uid
+        || (stat.st_mode & 0o777) != 0o600
+    {
+        return Err(ledger_io_err(format!(
+            "{label} must be a single-link regular file owned by current user with mode 0600"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_locked_dir(dir: &Path) -> Result<LockedLedgerDir, AuthoringError> {
     let uid = rustix::process::getuid().as_raw();
-    let flags = OFlags::RDONLY
+    let dir_flags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
-    let fd = openat(CWD, dir, flags, Mode::empty()).map_err(ledger_io_err)?;
-    let stat = fstat(&fd).map_err(ledger_io_err)?;
-    if stat.st_uid != uid || (stat.st_mode & 0o777) != 0o700 {
+    let dir_fd = openat(CWD, dir, dir_flags, Mode::empty()).map_err(ledger_io_err)?;
+    let dir_stat = fstat(&dir_fd).map_err(ledger_io_err)?;
+    if dir_stat.st_uid != uid || (dir_stat.st_mode & 0o777) != 0o700 {
         return Err(ledger_io_err(
             "spend ledger directory must be owned by current user with mode 0700",
         ));
     }
-    Ok(fs::File::from(fd))
-}
-
-#[cfg(unix)]
-fn acquire_exclusive_lock(dir: &Path) -> Result<fs::File, AuthoringError> {
-    let dir_file = open_private_dir(dir)?;
-    let uid = rustix::process::getuid().as_raw();
-    let flags = OFlags::RDWR
+    let dir_file = fs::File::from(dir_fd);
+    let lock_flags = OFlags::RDWR
         .union(OFlags::CREATE)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
-    let mode = Mode::from_raw_mode(0o600);
-    let lock_fd = openat(&dir_file, LOCK_FILE_NAME, flags, mode).map_err(ledger_io_err)?;
-    let stat = fstat(&lock_fd).map_err(ledger_io_err)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_nlink > 1
-        || stat.st_uid != uid
-        || (stat.st_mode & 0o777) != 0o600
-    {
-        return Err(ledger_io_err(
-            "spend ledger lock file must be a single-link regular file with mode 0600",
-        ));
-    }
+    let lock_fd = openat(
+        &dir_file,
+        LOCK_FILE_NAME,
+        lock_flags,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(ledger_io_err)?;
+    verify_private_regular_file(&lock_fd, uid, "spend ledger lock file")?;
     flock(&lock_fd, FlockOperation::LockExclusive).map_err(ledger_io_err)?;
-    Ok(fs::File::from(lock_fd))
+    Ok(LockedLedgerDir {
+        dir_file,
+        _lock_file: fs::File::from(lock_fd),
+        uid,
+    })
 }
 
 #[cfg(unix)]
-fn read_ledger_file(dir: &Path) -> Result<Option<SpendLedgerState>, AuthoringError> {
-    let dir_file = open_private_dir(dir)?;
-    let uid = rustix::process::getuid().as_raw();
+fn read_ledger_file(locked: &LockedLedgerDir) -> Result<Option<SpendLedgerState>, AuthoringError> {
     let flags = OFlags::RDONLY
         .union(OFlags::NOFOLLOW)
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
-    let file_fd = match openat(&dir_file, LEDGER_FILE_NAME, flags, Mode::empty()) {
+    let file_fd = match openat(&locked.dir_file, LEDGER_FILE_NAME, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(error) => return Err(ledger_io_err(error)),
     };
-    let stat = fstat(&file_fd).map_err(ledger_io_err)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_nlink > 1
-        || stat.st_uid != uid
-        || (stat.st_mode & 0o777) != 0o600
-    {
-        return Err(ledger_io_err(
-            "spend ledger file must be a single-link regular file with mode 0600",
-        ));
-    }
+    verify_private_regular_file(&file_fd, locked.uid, "spend ledger file")?;
     let mut file = fs::File::from(file_fd);
     let mut bytes = Vec::new();
     let limit = u64::try_from(MAX_LEDGER_BYTES)
@@ -339,27 +386,44 @@ fn read_ledger_file(dir: &Path) -> Result<Option<SpendLedgerState>, AuthoringErr
 }
 
 #[cfg(unix)]
-fn write_ledger_atomic(dir: &Path, state: &SpendLedgerState) -> Result<(), AuthoringError> {
-    let dir_file = open_private_dir(dir)?;
+fn write_ledger_atomic(
+    locked: &LockedLedgerDir,
+    state: &SpendLedgerState,
+) -> Result<(), AuthoringError> {
     let flags = OFlags::WRONLY
         .union(OFlags::CREATE)
         .union(OFlags::TRUNC)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
-    let mode = Mode::from_raw_mode(0o600);
-    let temp_fd = openat(&dir_file, TEMP_FILE_NAME, flags, mode).map_err(ledger_io_err)?;
+    let temp_fd = openat(
+        &locked.dir_file,
+        TEMP_FILE_NAME,
+        flags,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(ledger_io_err)?;
+    verify_private_regular_file(&temp_fd, locked.uid, "spend ledger temp file")?;
     let mut temp_file = fs::File::from(temp_fd);
-    let payload = serde_json::to_vec(state).unwrap_or_default();
+    let payload = serde_json::to_vec(state).map_err(ledger_io_err)?;
     temp_file.write_all(&payload).map_err(ledger_io_err)?;
     temp_file.sync_all().map_err(ledger_io_err)?;
     drop(temp_file);
-    fs::rename(dir.join(TEMP_FILE_NAME), dir.join(LEDGER_FILE_NAME)).map_err(ledger_io_err)?;
-    dir_file.sync_all().map_err(ledger_io_err)?;
+    renameat(
+        &locked.dir_file,
+        TEMP_FILE_NAME,
+        &locked.dir_file,
+        LEDGER_FILE_NAME,
+    )
+    .map_err(ledger_io_err)?;
+    locked.dir_file.sync_all().map_err(ledger_io_err)?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn acquire_exclusive_lock(_dir: &Path) -> Result<(), AuthoringError> {
+struct LockedLedgerDir;
+
+#[cfg(not(unix))]
+fn open_locked_dir(_dir: &Path) -> Result<LockedLedgerDir, AuthoringError> {
     Err(AuthoringError::new(
         "ledger-corrupt",
         "file-locked spend ledger requires Unix",
@@ -367,7 +431,7 @@ fn acquire_exclusive_lock(_dir: &Path) -> Result<(), AuthoringError> {
 }
 
 #[cfg(not(unix))]
-fn read_ledger_file(_dir: &Path) -> Result<Option<SpendLedgerState>, AuthoringError> {
+fn read_ledger_file(_locked: &LockedLedgerDir) -> Result<Option<SpendLedgerState>, AuthoringError> {
     Err(AuthoringError::new(
         "ledger-corrupt",
         "file-locked spend ledger requires Unix",
@@ -375,7 +439,10 @@ fn read_ledger_file(_dir: &Path) -> Result<Option<SpendLedgerState>, AuthoringEr
 }
 
 #[cfg(not(unix))]
-fn write_ledger_atomic(_dir: &Path, _state: &SpendLedgerState) -> Result<(), AuthoringError> {
+fn write_ledger_atomic(
+    _locked: &LockedLedgerDir,
+    _state: &SpendLedgerState,
+) -> Result<(), AuthoringError> {
     Err(AuthoringError::new(
         "ledger-corrupt",
         "file-locked spend ledger requires Unix",

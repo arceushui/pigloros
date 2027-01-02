@@ -1,20 +1,28 @@
-use std::{error::Error, fs, path::Path};
+use std::error::Error;
 
 #[cfg(unix)]
-use std::os::unix::fs::{symlink, PermissionsExt as _};
+use std::{
+    fs,
+    os::unix::fs::{symlink, PermissionsExt as _},
+    path::Path,
+};
 
 use serde_json::{json, Value as JsonValue};
 
 use crate::starter_worlds::bind::GatewayBindingContext;
 
+#[cfg(unix)]
+use super::{
+    config::load_provider_secrets,
+    spend_ledger::{SpendLedger, SpendReservation, MAX_LEDGER_BYTES},
+};
 use super::{
     config::{
-        check_hosted_policy, load_provider_secrets, parse_provider_secrets, ActiveProvider,
-        HostedDisclosureAck, MAX_OUTPUT_TOKENS, MAX_PROVIDER_SECRETS_BYTES,
+        check_hosted_policy, parse_provider_secrets, ActiveProvider, HostedDisclosureAck,
+        MAX_OUTPUT_TOKENS, MAX_PROVIDER_SECRETS_BYTES,
     },
     handle_cli,
     sanitize::{sanitize_user_bytes, MAX_USER_TEXT_BYTES},
-    spend_ledger::{SpendLedger, SpendReservation, MAX_LEDGER_BYTES},
     validate::{parse_and_validate_nl_draft, MAX_MODEL_OUTPUT_BYTES},
     AuthoringError,
 };
@@ -26,6 +34,7 @@ const SESSION_LOCAL_EXAMPLE: &str =
 const CONTEXT_LOCAL_EXAMPLE: &str =
     include_str!("../../../../contracts/gateway/v1/examples/authoring-context-local.json");
 const VALID_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SAMPLE_CONSENT: &str = "01JC0GATEWAYW90C0NSENT0001";
 
 fn assert_code<T>(result: Result<T, AuthoringError>, expected: &'static str) {
     assert!(result.is_err(), "expected error code {expected}, got Ok");
@@ -33,6 +42,19 @@ fn assert_code<T>(result: Result<T, AuthoringError>, expected: &'static str) {
         assert_eq!(error.code(), expected, "unexpected error: {error}");
         assert!(error.to_string().starts_with(expected));
     }
+}
+
+fn sample_gateway_bodies() -> TestResult<(JsonValue, JsonValue)> {
+    let session_env: JsonValue = serde_json::from_str(SESSION_LOCAL_EXAMPLE)?;
+    let context_env: JsonValue = serde_json::from_str(CONTEXT_LOCAL_EXAMPLE)?;
+    let mut session = session_env["response"]["body"].clone();
+    session["consents"] = json!([{
+        "consent_ref": SAMPLE_CONSENT,
+        "state": "granted",
+        "export_permitted": true
+    }]);
+    let context = context_env["response"]["body"].clone();
+    Ok((session, context))
 }
 
 #[cfg(unix)]
@@ -92,6 +114,8 @@ fn sanitizer_enforces_size_binary_utf8_unicode_and_html_bounds() -> TestResult {
         "hello </p>",
         "hello <!-- comment -->",
         "hello <?xml version='1.0'?>",
+        "<<https://evil.example>svg onload=alert(1)>",
+        "<[svg](https://evil.example) onload=alert(1)>",
     ] {
         assert_code(
             sanitize_user_bytes(html.as_bytes(), false),
@@ -99,9 +123,9 @@ fn sanitizer_enforces_size_binary_utf8_unicode_and_html_bounds() -> TestResult {
         );
     }
 
-    // Plain comparison operators and unclosed brackets are preserved.
-    let math = sanitize_user_bytes(b"if x < 5 and y > 2 [draft note", false)?;
-    assert_eq!(math.text, "if x < 5 and y > 2 [draft note");
+    // Plain comparison operators, trailing `<`, and unclosed brackets are preserved.
+    let math = sanitize_user_bytes(b"if x < 5 and y > 2 [draft note <", false)?;
+    assert_eq!(math.text, "if x < 5 and y > 2 [draft note <");
     assert!(math.warnings.is_empty());
     Ok(())
 }
@@ -137,12 +161,16 @@ fn sanitizer_neutralizes_all_url_forms_and_supports_strict_mode() -> TestResult 
             "url-disallowed",
         );
     }
-    // URL-only input becomes empty after stripping.
     assert_code(
         sanitize_user_bytes(b"https://evil.example/only", false),
         "empty-input",
     );
-    // Non-link bracket text is kept without warning.
+    // Unclosed link dest, multiline label, unclosed autolink, and non-link brackets.
+    let edge = sanitize_user_bytes(
+        b"Compare [a](unclosed and [x\ny](z) and <https://evil.example/no-end ok",
+        false,
+    )?;
+    assert_eq!(edge.warnings, vec!["stripped-external-url"]);
     let non_link = sanitize_user_bytes(b"Compare [option A] vs [option B]\n(notes)", false)?;
     assert_eq!(non_link.text, "Compare [option A] vs [option B]\n(notes)");
     assert!(non_link.warnings.is_empty());
@@ -155,7 +183,7 @@ fn hosted_toml(allow_denied: bool) -> String {
 
 [hosted_http]
 vendor_id = "example-vendor"
-endpoint_origin = "https://api.example.test"
+endpoint_origin = "https://api.example.test:443"
 model_id = "model-2026-12"
 api_key = "sk-super-secret-value"
 vendor_terms_digest = "{VALID_DIGEST}"
@@ -218,7 +246,14 @@ fn provider_secrets_parser_validates_all_provider_modes_and_bounds() -> TestResu
         b"active_provider = \"hosted_http\"",
         b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"https://127.0.0.1\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
         b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://example.com\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
+        b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://localhost.evil.com\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
+        b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://localhost:evil.com\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
+        b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://localhost:\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
+        b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://localhost:0\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
+        b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://localhost:99999\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
+        b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://[::1]:bad\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
         b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://user@127.0.0.1\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
+        b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://127.0.0.1:8000 /v1\"\nmodel_id = \"m\"\nmax_output_tokens = 1\n",
         b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://127.0.0.1\"\nmodel_id = \" \"\nmax_output_tokens = 1\n",
         b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://127.0.0.1\"\nmodel_id = \"m\"\nmax_output_tokens = 0\n",
         b"active_provider = \"local_http\"\n[local_http]\nbase_url = \"http://127.0.0.1\"\nmodel_id = \"m\"\nmax_output_tokens = 32769\n",
@@ -233,9 +268,35 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
     let base = hosted_toml(false);
     for (from, to) in [
         ("example-vendor", " "),
-        ("https://api.example.test", "http://api.example.test"),
-        ("https://api.example.test", "https://api.example.test/v1"),
-        ("https://api.example.test", "https://"),
+        ("model-2026-12", " "),
+        ("sk-super-secret-value", " "),
+        ("https://api.example.test:443", "http://api.example.test"),
+        (
+            "https://api.example.test:443",
+            "https://api.example.test/v1",
+        ),
+        (
+            "https://api.example.test:443",
+            "https://api.example.test?a=1",
+        ),
+        ("https://api.example.test:443", "https://api.example.test#f"),
+        (
+            "https://api.example.test:443",
+            "https://user@api.example.test",
+        ),
+        (
+            "https://api.example.test:443",
+            "https://api.example.test\\x",
+        ),
+        ("https://api.example.test:443", "https://api.example.test "),
+        ("https://api.example.test:443", "https://:443"),
+        (
+            "https://api.example.test:443",
+            "https://api.example.test:bad",
+        ),
+        ("https://api.example.test:443", "https://api.example.test:0"),
+        ("https://api.example.test:443", "https://a:1:2"),
+        ("https://api.example.test:443", "https://"),
         (VALID_DIGEST, "not-hex"),
         (
             "daily_spend_cap_usd_micros = 5000000",
@@ -263,24 +324,31 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
     };
     let valid_ack = strict_cfg.disclosure();
 
-    // Air-Gapped unconditionally refuses even with opt-in and matching ack.
     assert_code(
         check_hosted_policy(&opt_in_cfg, "air-gapped", "absent", Some(&valid_ack)),
         "air-gapped-hosted-refused",
     );
-    // Local with network denied requires explicit opt-in.
+    assert_code(
+        check_hosted_policy(&opt_in_cfg, "unknown-mode", "allowed", Some(&valid_ack)),
+        "unsupported-gateway-mode",
+    );
     assert_code(
         check_hosted_policy(&strict_cfg, "local", "denied", Some(&valid_ack)),
         "gateway-network-denied",
     );
+    assert_code(
+        check_hosted_policy(&opt_in_cfg, "local", "absent", Some(&valid_ack)),
+        "gateway-network-denied",
+    );
     assert!(check_hosted_policy(&opt_in_cfg, "local", "denied", Some(&valid_ack)).is_ok());
-    // Quickstart allows hosted_http with matching ack even when Gateway network is denied.
     assert!(
         check_hosted_policy(&strict_cfg, "local-quickstart", "denied", Some(&valid_ack)).is_ok()
     );
+    assert!(
+        check_hosted_policy(&strict_cfg, "local", "capability-granted", Some(&valid_ack)).is_ok()
+    );
     assert!(check_hosted_policy(&strict_cfg, "local", "allowed", Some(&valid_ack)).is_ok());
 
-    // Missing or mismatched ack fails closed.
     assert_code(
         check_hosted_policy(&strict_cfg, "local", "allowed", None),
         "disclosure-ack-required",
@@ -374,33 +442,34 @@ fn spend_ledger_reserves_reconciles_rolls_over_and_survives_disconnect() -> Test
     let ledger = SpendLedger::new(dir.path());
     assert!(ledger.read_state()?.is_none());
 
-    let r1 = ledger.reserve("2027-01-02", 600, 1_000)?;
-    // Simulate disconnect/restart by dropping and re-opening ledger without reconciling r1.
+    let r1 = ledger.reserve("2027-12-31", 600, 1_000)?;
     let reopened = SpendLedger::new(dir.path());
     let state = reopened.read_state()?.ok_or("missing persisted state")?;
     assert_eq!(state.reserved_usd_micros, 600);
     assert_eq!(state.spent_usd_micros, 0);
 
-    // 401 exceeds cap (600 + 401 = 1001 > 1000); exact 400 succeeds.
     assert_code(
-        reopened.reserve("2027-01-02", 401, 1_000),
+        reopened.reserve("2027-12-31", 401, 1_000),
         "daily-spend-cap-exceeded",
     );
     assert_code(
-        reopened.reserve("2027-01-02", u64::MAX, u64::MAX),
+        reopened.reserve("2027-12-31", u64::MAX, u64::MAX),
         "daily-spend-cap-exceeded",
     );
-    let r2 = reopened.reserve("2027-01-02", 400, 1_000)?;
+    let r2 = reopened.reserve("2027-12-31", 400, 1_000)?;
 
-    // Reconcile r1 with lower actual spend (250), freeing 350 micros.
     let after = reopened.reconcile(&r1, 250)?;
     assert_eq!(after.spent_usd_micros, 250);
     assert_eq!(after.reserved_usd_micros, 400);
-    let _r3 = reopened.reserve("2027-01-02", 350, 1_000)?;
+    // Double reconciliation underflows reserved spend and fails closed.
+    assert_code(reopened.reconcile(&r1, 10), "ledger-corrupt");
+    // Spent overflow fails closed.
+    assert_code(reopened.reconcile(&r2, u64::MAX), "ledger-corrupt");
+    let _r3 = reopened.reserve("2027-12-31", 350, 1_000)?;
 
     // Backwards UTC clock jump fails closed without resetting spend.
     assert_code(
-        reopened.reserve("2027-01-01", 10, 1_000),
+        reopened.reserve("2027-12-30", 10, 1_000),
         "ledger-clock-regression",
     );
     assert_eq!(
@@ -411,8 +480,8 @@ fn spend_ledger_reserves_reconciles_rolls_over_and_survives_disconnect() -> Test
         250
     );
 
-    // Next UTC day cleanly rolls over to 0; reconciling old-day reservation fails closed.
-    let _next = reopened.reserve("2027-01-03", 100, 1_000)?;
+    // Leap day rolls over cleanly; reconciling old-day reservation fails closed.
+    let _leap = reopened.reserve("2028-02-29", 100, 1_000)?;
     assert_code(reopened.reconcile(&r2, 50), "ledger-clock-regression");
     Ok(())
 }
@@ -424,9 +493,13 @@ fn spend_ledger_fails_closed_on_corruption_bad_days_and_bad_permissions() -> Tes
     let ledger = SpendLedger::new(dir.path());
 
     for bad_day in [
-        "2027-13-01",
+        "1969-12-31",
         "2027-00-01",
+        "2027-13-01",
+        "2027-01-00",
         "2027-01-32",
+        "2027-02-29",
+        "2027-04-31",
         "2027-1-1",
         "abcd-01-01",
     ] {
@@ -449,10 +522,23 @@ fn spend_ledger_fails_closed_on_corruption_bad_days_and_bad_permissions() -> Tes
     )?;
     assert_code(ledger.read_state(), "ledger-corrupt");
 
-    let mut exact = br#"{"schema_version":1,"utc_day":"2027-01-02","spent_usd_micros":1,"reserved_usd_micros":0}"#.to_vec();
+    let valid_state = br#"{"schema_version":1,"utc_day":"2027-01-02","spent_usd_micros":1,"reserved_usd_micros":0}"#;
+    let mut exact = valid_state.to_vec();
     exact.resize(MAX_LEDGER_BYTES, b' ');
     write_mode(&ledger_path, &exact, 0o600)?;
     assert_eq!(ledger.read_state()?.ok_or("missing")?.spent_usd_micros, 1);
+
+    // Pre-existing 0644 temp file fails closed before rename.
+    let tmp_path = dir.path().join("authoring-spend-ledger.json.tmp");
+    write_mode(&tmp_path, b"{}", 0o644)?;
+    assert_code(ledger.reserve("2027-01-02", 1, 100), "ledger-corrupt");
+    fs::remove_file(&tmp_path)?;
+
+    // Hardlinked ledger file fails closed.
+    let ledger_hl = dir.path().join("ledger-hardlink.json");
+    fs::hard_link(&ledger_path, &ledger_hl)?;
+    assert_code(ledger.read_state(), "ledger-corrupt");
+    fs::remove_file(&ledger_hl)?;
 
     exact.push(b' ');
     write_mode(&ledger_path, &exact, 0o600)?;
@@ -467,6 +553,12 @@ fn spend_ledger_fails_closed_on_corruption_bad_days_and_bad_permissions() -> Tes
     fs::remove_file(&ledger_path)?;
 
     let lock_path = dir.path().join("authoring-spend-ledger.lock");
+    write_mode(&lock_path, b"", 0o600)?;
+    let lock_hl = dir.path().join("lock-hardlink");
+    fs::hard_link(&lock_path, &lock_hl)?;
+    assert_code(ledger.read_state(), "ledger-corrupt");
+    fs::remove_file(&lock_hl)?;
+
     write_mode(&lock_path, b"", 0o644)?;
     assert_code(ledger.read_state(), "ledger-corrupt");
     fs::remove_file(&lock_path)?;
@@ -477,17 +569,12 @@ fn spend_ledger_fails_closed_on_corruption_bad_days_and_bad_permissions() -> Tes
 }
 
 fn valid_nl_draft_value() -> TestResult<JsonValue> {
-    let session: JsonValue = serde_json::from_str(SESSION_LOCAL_EXAMPLE)?;
-    let context: JsonValue = serde_json::from_str(CONTEXT_LOCAL_EXAMPLE)?;
+    let (session, context) = sample_gateway_bodies()?;
     let actor = session["principal"]["entity_ids"][0]
         .as_str()
         .ok_or("missing actor")?;
-    let consent = session["consents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|entry| entry["state"].as_str() == Some("granted"))
-        .and_then(|entry| entry["consent_ref"].as_str())
+    let consent = session["consents"][0]["consent_ref"]
+        .as_str()
         .ok_or("missing granted consent")?;
     let gov = context["governance_record_id"]
         .as_str()
@@ -533,9 +620,10 @@ fn valid_nl_draft_value() -> TestResult<JsonValue> {
 #[test]
 fn nl_draft_validator_enforces_strict_json_bounds_provenance_and_sanitized_warnings() -> TestResult
 {
+    let (session, context) = sample_gateway_bodies()?;
     let ctx = GatewayBindingContext::from_gateway_json(
-        SESSION_LOCAL_EXAMPLE.as_bytes(),
-        CONTEXT_LOCAL_EXAMPLE.as_bytes(),
+        &serde_json::to_vec(&session)?,
+        &serde_json::to_vec(&context)?,
     )?;
     let valid = valid_nl_draft_value()?;
     let mut exact = serde_json::to_vec(&valid)?;
@@ -549,7 +637,6 @@ fn nl_draft_validator_enforces_strict_json_bounds_provenance_and_sanitized_warni
         parse_and_validate_nl_draft(&exact, &ctx, &[]),
         "model-output-too-large",
     );
-
     assert_code(
         parse_and_validate_nl_draft(b"{\"schema_version\": 1.0}", &ctx, &[]),
         "invalid-json",
@@ -570,6 +657,13 @@ fn nl_draft_validator_enforces_strict_json_bounds_provenance_and_sanitized_warni
     non_null_digest["template_digest"] = json!(VALID_DIGEST);
     assert_code(
         parse_and_validate_nl_draft(&serde_json::to_vec(&non_null_digest)?, &ctx, &[]),
+        "schema-validation-failed",
+    );
+
+    let mut non_array_warnings = valid.clone();
+    non_array_warnings["warnings"] = json!(123);
+    assert_code(
+        parse_and_validate_nl_draft(&serde_json::to_vec(&non_array_warnings)?, &ctx, &[]),
         "schema-validation-failed",
     );
 
@@ -627,6 +721,8 @@ fn cli_handles_sanitize_and_check_config() -> TestResult {
 
     handle_cli(&str_args(&["check-config", none_s]))?;
     handle_cli(&str_args(&["check-config", local_s, "--ledger-dir", dir_s]))?;
+    // Seed a ledger entry so check-config exercises the Some(state) branch too.
+    let _res = SpendLedger::new(dir.path()).reserve("2027-01-02", 1, 100)?;
     handle_cli(&str_args(&[
         "check-config",
         hosted_s,
@@ -637,7 +733,7 @@ fn cli_handles_sanitize_and_check_config() -> TestResult {
         "--ack-vendor",
         "example-vendor",
         "--ack-origin",
-        "https://api.example.test",
+        "https://api.example.test:443",
         "--ack-model",
         "model-2026-12",
         "--ack-terms",
@@ -652,12 +748,13 @@ fn cli_handles_sanitize_and_check_config() -> TestResult {
 #[test]
 fn cli_handles_validate_draft_and_spend_check() -> TestResult {
     let dir = private_dir()?;
+    let (session, context) = sample_gateway_bodies()?;
     let draft_path = dir.path().join("draft.json");
     let session_path = dir.path().join("session.json");
     let context_path = dir.path().join("context.json");
     fs::write(&draft_path, serde_json::to_vec(&valid_nl_draft_value()?)?)?;
-    fs::write(&session_path, SESSION_LOCAL_EXAMPLE)?;
-    fs::write(&context_path, CONTEXT_LOCAL_EXAMPLE)?;
+    fs::write(&session_path, serde_json::to_vec(&session)?)?;
+    fs::write(&context_path, serde_json::to_vec(&context)?)?;
 
     let draft_s = draft_path.to_str().ok_or("utf8")?;
     let sess_s = session_path.to_str().ok_or("utf8")?;

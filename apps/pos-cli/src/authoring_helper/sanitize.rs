@@ -28,9 +28,10 @@ pub(crate) struct SanitizedInput {
 /// Sanitize raw user prompt or uploaded document bytes.
 ///
 /// Rejects oversized, empty, binary, non-UTF-8, invisible/bidi Unicode, and
-/// raw HTML/SVG inputs. Neutralizes inline Markdown links, reference-style
-/// links, Markdown images, angle-bracket autolinks, and bare URLs; when
-/// `strict_no_urls` is `true`, any matched URL fails closed with
+/// raw HTML/SVG inputs (both before and after link/URL stripping so stripped
+/// tokens cannot reconstruct HTML tags). Neutralizes inline Markdown links,
+/// reference-style links, Markdown images, angle-bracket autolinks, and bare
+/// URLs; when `strict_no_urls` is `true`, any matched URL fails closed with
 /// `url-disallowed`.
 ///
 /// # Errors
@@ -70,6 +71,8 @@ pub(crate) fn sanitize_user_bytes(
             "external URLs and links are disallowed when strict_no_urls is enabled",
         ));
     }
+    // Re-check after stripping so link/autolink removal cannot reconstruct raw HTML/SVG.
+    check_raw_html(&cleaned)?;
     if cleaned.trim().is_empty() {
         return Err(AuthoringError::new(
             "empty-input",
@@ -114,22 +117,20 @@ fn starts_with_scheme(text: &str) -> bool {
 }
 
 fn check_raw_html(text: &str) -> Result<(), AuthoringError> {
-    for (index, &byte) in text.as_bytes().iter().enumerate() {
-        if byte == b'<' {
-            let rest = &text[index + 1..];
-            if !starts_with_scheme(rest) {
-                if let Some(first) = rest.as_bytes().first().copied() {
-                    let tag_start =
-                        first.is_ascii_alphabetic() || matches!(first, b'/' | b'!' | b'?');
-                    if tag_start && rest.contains('>') {
-                        return Err(AuthoringError::new(
-                            "html-disallowed",
-                            "raw HTML tags and inline SVG are not accepted",
-                        ));
-                    }
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once('<') {
+        if !starts_with_scheme(after) {
+            if let Some(first) = after.as_bytes().first().copied() {
+                let tag_start = first.is_ascii_alphabetic() || matches!(first, b'/' | b'!' | b'?');
+                if tag_start && after.contains('>') {
+                    return Err(AuthoringError::new(
+                        "html-disallowed",
+                        "raw HTML tags and inline SVG are not accepted",
+                    ));
                 }
             }
         }
+        rest = after;
     }
     Ok(())
 }
@@ -168,29 +169,24 @@ fn strip_bracket_pairs(text: &str, open_dest: char, close_dest: char) -> (String
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut stripped = false;
-    while let Some(pos) = rest.find('[') {
-        let is_image = pos > 0 && rest.as_bytes()[pos - 1] == b'!';
-        let prefix_end = if is_image { pos - 1 } else { pos };
-        let after_open = &rest[pos + 1..];
-        let Some(close_label) = after_open.find(']') else {
+    while let Some((before, after_open)) = rest.split_once('[') {
+        let Some((label, after_label)) = after_open.split_once(']') else {
             out.push_str(rest);
             return (out, stripped);
         };
-        let label = &after_open[..close_label];
-        let after_label = &after_open[close_label + 1..];
         if let Some(after_dest_open) = after_label.strip_prefix(open_dest) {
-            if let Some(close_pos) = after_dest_open.find(close_dest) {
-                let dest = &after_dest_open[..close_pos];
+            if let Some((dest, tail)) = after_dest_open.split_once(close_dest) {
                 if !dest.contains('\n') && !label.contains('\n') {
-                    out.push_str(&rest[..prefix_end]);
+                    out.push_str(before.strip_suffix('!').unwrap_or(before));
                     out.push_str(label);
-                    rest = &after_dest_open[close_pos + 1..];
+                    rest = tail;
                     stripped = true;
                     continue;
                 }
             }
         }
-        out.push_str(&rest[..pos + 1]);
+        out.push_str(before);
+        out.push('[');
         rest = after_open;
     }
     out.push_str(rest);
@@ -201,17 +197,17 @@ fn strip_angle_autolinks(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut stripped = false;
-    while let Some(pos) = rest.find('<') {
-        let after = &rest[pos + 1..];
+    while let Some((before, after)) = rest.split_once('<') {
         if starts_with_scheme(after) {
-            if let Some(close_pos) = after.find('>') {
-                out.push_str(&rest[..pos]);
-                rest = &after[close_pos + 1..];
+            if let Some((_, tail)) = after.split_once('>') {
+                out.push_str(before);
+                rest = tail;
                 stripped = true;
                 continue;
             }
         }
-        out.push_str(&rest[..pos + 1]);
+        out.push_str(before);
+        out.push('<');
         rest = after;
     }
     out.push_str(rest);
