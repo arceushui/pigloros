@@ -40,6 +40,12 @@
         "events",
         "revisions"
       ],
+      "series": {
+        "series_id": "01JC0GATEWAYW90EXP0RT00001",
+        "volume": 1,
+        "next_export_id": null,
+        "more": false
+      },
       "state": "exported",
       "repro_manifest": {
         "digest": "6060606060606060606060606060606060606060606060606060606060606060",

@@ -12,6 +12,12 @@ REASONS = {"unknown": "for an unstated reason", "unauthorized": "because you may
            "unavailable": "because the host cannot supply it"}
 
 
+# The contract's "Subject scope", said wherever an export could be taken for a copy of everything.
+NOT_IN_EXPORT = ("An export is NOT a copy of all your data: it has no Timelines of Scenario Rooms or "
+                 "counterfactual Forks, nothing those Forks computed, no Decision Previews, no host "
+                 "Timelines, none of your Events in other Timelines and no Events by others about you, "
+                 "and some Events only as withheld rows without their content.")
+
 # Replay.verification_outcome. A "complete" Replay can have any of these.
 VERIFICATION = {
     "verified-exact": "the recorded outputs were reproduced.",
@@ -80,6 +86,16 @@ def notes_for(data):
                      "database could still matter.")
     if data.get("deletion_final") is True:
         notes.append("Deletion is final.")
+    series = data.get("series")
+    if isinstance(series, dict) and "members" in data:
+        notes.append(NOT_IN_EXPORT)
+        if series["more"]:
+            then = ("the next one is %s" % series["next_export_id"] if series["next_export_id"] else
+                    "make the next with: export create --continue-from %s" % data["id"])
+            notes.append("Volume %d of a series, and MORE of your data remains: %s" % (series["volume"], then))
+        elif series["volume"] > 1:
+            notes.append("Volume %d, the last of series %s; the earlier ones hold the rest of the series"
+                         % (series["volume"], series["series_id"]))
     for member in data.get("members", []):
         if member.get("state") == "evidence-missing":
             notes.append("DELETED or unavailable: export member %d has no bytes" % member["index"])

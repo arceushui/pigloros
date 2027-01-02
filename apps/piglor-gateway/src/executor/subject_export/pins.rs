@@ -115,6 +115,25 @@ impl ExportPinsV1 {
         }
     }
 
+    /// Keep the rows of `taken` and of the ancestors of its Timelines.
+    pub(super) fn retain_taken(&mut self, taken: &BTreeSet<ExportRowIdV1>) {
+        let mut kept = taken.clone();
+        for id in taken {
+            let mut next = self.parent_row(*id);
+            while let Some(parent) = next.filter(|parent| kept.insert(*parent)) {
+                next = self.parent_row(parent);
+            }
+        }
+        self.rows.retain(|id, _| kept.contains(id));
+    }
+
+    /// The row of the parent of the pinned Timeline `id`.
+    fn parent_row(&self, id: ExportRowIdV1) -> Option<ExportRowIdV1> {
+        self.row(id)
+            .and_then(|row| parent_of(row.meta.as_ref()))
+            .map(ExportRowIdV1::Timeline)
+    }
+
     pub(super) fn row(&self, id: ExportRowIdV1) -> Option<&ExportRowV1> {
         self.rows.get(&id)
     }
