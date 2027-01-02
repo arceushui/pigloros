@@ -1122,7 +1122,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(steps, [
             {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
             {"name": validate, "run": NOTICE_PROGRAM_SHA256[validate]},
-            {"uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+            {"uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
              "with": {"toolchain": "1.97.1", "components": "rust-src", "targets": "wasm32-unknown-unknown"}},
             {"name": "Install cargo-about", "uses": TAKI,
              "with": {"tool": "cargo-about@0.9.2", "fallback": "none"}},

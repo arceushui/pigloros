@@ -98,7 +98,7 @@ BENCHMARK_TRIGGERS = {
     "schedule": [{"cron": "17 4 * * 1"}],
     "workflow_dispatch": None,
 }
-TOOLCHAIN_ACTION = "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8"
+TOOLCHAIN_ACTION = "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31"
 RUST_CACHE_ACTION = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 BENCHMARK_WORKFLOW_ID = "350682006"
 BENCHMARK_JOB_ENVIRONMENT = {

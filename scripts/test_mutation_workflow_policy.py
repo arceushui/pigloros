@@ -160,7 +160,7 @@ BASELINE_STEPS = [
         "with": {"persist-credentials": False},
     },
     {
-        "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+        "uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
         "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
     },
     *pinned_chrome_steps("matrix.part == 'apps'"),
@@ -399,7 +399,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
                 "with": {"fetch-depth": 0},
             },
             {
-                "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+                "uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
                 "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
             },
             {
@@ -426,7 +426,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
                 "with": {"persist-credentials": False},
             },
             {
-                "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+                "uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
                 "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
             },
             {
@@ -500,7 +500,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             "with": {"persist-credentials": False, "fetch-depth": 0},
         },
         {
-            "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+            "uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
             "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
         },
         {

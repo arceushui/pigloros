@@ -320,7 +320,7 @@ PREFLIGHT_POLICY_STEPS = {
     "pinned-dependencies": (
         {
             "name": "Install the pinned Rust toolchain",
-            "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+            "uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
             "with": {"toolchain": "1.97.1"},
         },
         {
@@ -1911,7 +1911,7 @@ def assert_codeql_preparation_contract(workflow: dict) -> None:
     if job["timeout-minutes"] != 45 or len(steps) != 6:
         raise AssertionError("retain the analysis deadline and complete step inventory")
     if steps[3:] != [
-        {"uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+        {"uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
          "with": {"toolchain": "1.97.1"}},
         {"uses": "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
          "with": {"languages": "rust", "build-mode": "none"}},
@@ -4468,7 +4468,7 @@ STATIC_LAUNCHER_JOB = {'name': 'static-launcher',
          'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER': 'aarch64-linux-gnu-gcc'},
  'steps': [{'uses': 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
             'with': {'fetch-depth': 0, 'persist-credentials': False}},
-           {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
+           {'uses': 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31',
             'with': {'toolchain': '1.97.1',
                      'targets': 'x86_64-unknown-linux-musl,aarch64-unknown-linux-musl'}},
            {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
