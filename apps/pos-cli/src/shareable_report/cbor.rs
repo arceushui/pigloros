@@ -206,17 +206,17 @@ pub(crate) fn viewer_digest(viewer_html_bytes: &[u8]) -> [u8; 32] {
 pub(crate) fn encode_srb1(index: &Srb1Index) -> Result<(Vec<u8>, [u8; 32]), ReportError> {
     validate_srb1_bounds(index)?;
     let mut fields_0_to_9 = Vec::new();
-    write_head(&mut fields_0_to_9, 4, 10);
     encode_srb1_fields_0_to_9(&mut fields_0_to_9, index);
 
     let mut evidence_hasher = blake3::Hasher::new();
     evidence_hasher.update(DOMAIN_EVIDENCE);
+    evidence_hasher.update(&[0x8a]); // CBOR definite 10-element array head
     evidence_hasher.update(&fields_0_to_9);
     let evidence_closure_digest = *evidence_hasher.finalize().as_bytes();
 
     let mut full = Vec::with_capacity(fields_0_to_9.len() + 64);
     write_head(&mut full, 4, 11);
-    encode_srb1_fields_0_to_9(&mut full, index);
+    full.extend_from_slice(&fields_0_to_9);
     match &index.viewer_entry {
         None => full.push(0xf6),
         Some(entry) => {
@@ -238,14 +238,8 @@ pub(crate) fn encode_srb1(index: &Srb1Index) -> Result<(Vec<u8>, [u8; 32]), Repo
 
 /// Encode `SRP1` canonical CBOR bytes.
 pub(crate) fn encode_srp1(closure: &Srp1Closure) -> Result<Vec<u8>, ReportError> {
-    if closure.produced_under_mode_profiles.is_empty()
-        || closure.produced_under_mode_profiles.len() > MAX_MODE_PROFILES
-    {
-        return Err(ReportError::new(
-            "invalid-mode-profiles",
-            "produced_under_mode_profiles must have 1..=64 entries",
-        ));
-    }
+    validate_mode_profiles(&closure.produced_under_mode_profiles)?;
+    validate_execution_profile(&closure.execution_profile)?;
     let mut out = Vec::new();
     write_head(&mut out, 4, 11);
     write_tstr(&mut out, "SRP1");
@@ -256,11 +250,12 @@ pub(crate) fn encode_srp1(closure: &Srp1Closure) -> Result<Vec<u8>, ReportError>
     write_head(&mut out, 0, closure.calibration_status);
     write_head(&mut out, 0, closure.availability_state);
     out.push(if closure.preview_degraded { 0xf5 } else { 0xf4 });
-    encode_json_cbor(&mut out, &closure.room_revision, 1)?;
-    encode_json_cbor(&mut out, &closure.preview_and_ensemble, 1)?;
+    // Outer SRP1 array is container depth 1, so child JSON containers start at depth 2.
+    encode_json_cbor(&mut out, &closure.room_revision, 2)?;
+    encode_json_cbor(&mut out, &closure.preview_and_ensemble, 2)?;
     match &closure.optional_replay_outcome {
         None => out.push(0xf6),
-        Some(replay) => encode_json_cbor(&mut out, replay, 1)?,
+        Some(replay) => encode_json_cbor(&mut out, replay, 2)?,
     }
     Ok(out)
 }
@@ -312,15 +307,58 @@ pub(crate) fn encode_srt1(
     Ok(out)
 }
 
-fn validate_srb1_bounds(index: &Srb1Index) -> Result<(), ReportError> {
-    if index.produced_under_mode_profiles.is_empty()
-        || index.produced_under_mode_profiles.len() > MAX_MODE_PROFILES
-    {
+fn validate_mode_profiles(entries: &[ModeProfileEntry]) -> Result<(), ReportError> {
+    if entries.is_empty() || entries.len() > MAX_MODE_PROFILES {
         return Err(ReportError::new(
             "invalid-mode-profiles",
             "produced_under_mode_profiles must have 1..=64 entries",
         ));
     }
+    let mut prev: Option<(u64, &[u8])> = None;
+    for entry in entries {
+        if entry.mode_profile_id.is_empty() || entry.mode_profile_id.len() > 64 {
+            return Err(ReportError::new(
+                "invalid-mode-profiles",
+                "mode_profile_id length must be 1..=64 bytes",
+            ));
+        }
+        let key = (entry.binding_epoch, entry.mode_profile_id.as_bytes());
+        if prev.is_some_and(|p| key <= p) {
+            return Err(ReportError::new(
+                "invalid-mode-profiles",
+                "produced_under_mode_profiles must be strictly ascending and unique",
+            ));
+        }
+        prev = Some(key);
+    }
+    Ok(())
+}
+
+fn validate_execution_profile(profile: &ExecutionProfileWire) -> Result<(), ReportError> {
+    match profile {
+        ExecutionProfileWire::Unavailable { reason } => {
+            if reason.is_empty() || reason.len() > 64 {
+                return Err(ReportError::new(
+                    "invalid-execution-profile",
+                    "execution_profile reason length must be 1..=64 bytes",
+                ));
+            }
+        }
+        ExecutionProfileWire::Installed { profile_id, .. } => {
+            if profile_id.is_empty() || profile_id.len() > 64 {
+                return Err(ReportError::new(
+                    "invalid-execution-profile",
+                    "execution_profile profile_id length must be 1..=64 bytes",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_srb1_bounds(index: &Srb1Index) -> Result<(), ReportError> {
+    validate_mode_profiles(&index.produced_under_mode_profiles)?;
+    validate_execution_profile(&index.execution_profile)?;
     if index.timeline_cuts.is_empty() || index.timeline_cuts.len() > MAX_TIMELINE_CUTS {
         return Err(ReportError::new(
             "invalid-timeline-cuts",

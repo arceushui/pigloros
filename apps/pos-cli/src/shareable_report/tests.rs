@@ -172,11 +172,11 @@ fn archive_validation_rejects_unsafe_paths_collisions_and_oversize() {
     }
     let dup = vec![
         BundleFile {
-            rel_path: "evidence/A.cbor".to_string(),
+            rel_path: "evidence/timelines/A.cbor".to_string(),
             bytes: vec![1],
         },
         BundleFile {
-            rel_path: "evidence/a.cbor".to_string(),
+            rel_path: "evidence/timelines/a.cbor".to_string(),
             bytes: vec![1],
         },
     ];

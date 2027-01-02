@@ -119,15 +119,17 @@ pub(crate) fn redact_preview_and_ensemble(
     );
     out.insert("ensemble".to_string(), redact_ensemble(ensemble));
     out.insert("preview_evidence".to_string(), redact_evidence(evidence));
-    if let Some(withheld) = preview
-        .get("availability")
-        .and_then(|a| a.get("withheld"))
-        .or_else(|| evidence.get("availability").and_then(|a| a.get("withheld")))
-    {
-        out.insert("withheld".to_string(), strip_forbidden_keys(withheld));
-    } else {
-        out.insert("withheld".to_string(), json!([]));
+    let mut combined_withheld = Vec::new();
+    for src in [preview, evidence] {
+        if let Some(items) = src
+            .get("availability")
+            .and_then(|a| a.get("withheld"))
+            .and_then(JsonValue::as_array)
+        {
+            combined_withheld.extend(items.iter().map(strip_forbidden_keys));
+        }
     }
+    out.insert("withheld".to_string(), JsonValue::Array(combined_withheld));
     JsonValue::Object(out)
 }
 
@@ -160,8 +162,8 @@ fn redact_decision_preview(preview: &JsonValue, options: RedactOptions) -> JsonV
     JsonValue::Object(out)
 }
 
-/// Strip unblinded `inputs.preference.digest` and `inputs.option_spec.digest`
-/// while preserving `blind` commitment metadata when present.
+/// Strip unblinded `inputs.preference.digest`, `inputs.option_spec.digest`,
+/// `blind` fields, private weights, and default OptionSpec labels.
 fn redact_preview_inputs(inputs: &Map<String, JsonValue>) -> JsonValue {
     let mut out = Map::new();
     for (key, val) in inputs {
@@ -196,12 +198,12 @@ fn redact_recommendation(raw: &JsonValue, options: RedactOptions) -> JsonValue {
     };
     let mut out = Map::new();
     let mut key_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut score_count = 0usize;
     if let Some(scores) = obj.get("scores").and_then(JsonValue::as_array) {
+        score_count = scores.len();
         let mut new_scores = Vec::with_capacity(scores.len());
         for (idx, item) in scores.iter().enumerate() {
-            let mut score_obj = item
-                .as_object()
-                .map_or_else(Map::new, |m| strip_map_forbidden(m));
+            let mut score_obj = item.as_object().map_or_else(Map::new, strip_map_forbidden);
             if !options.include_option_keys {
                 let ordinal = format!("option-{idx}");
                 if let Some(orig) = score_obj
@@ -225,7 +227,7 @@ fn redact_recommendation(raw: &JsonValue, options: RedactOptions) -> JsonValue {
             let mapped = key_map
                 .get(orig)
                 .cloned()
-                .unwrap_or_else(|| "option-0".to_string());
+                .unwrap_or_else(|| format!("option-{score_count}"));
             out.insert("option_key".to_string(), JsonValue::String(mapped));
         }
     }
@@ -240,14 +242,16 @@ fn redact_recommendation(raw: &JsonValue, options: RedactOptions) -> JsonValue {
 fn redact_ensemble(raw: &JsonValue) -> JsonValue {
     let mut out = Map::new();
     for key in [
-        "ensemble_id",
+        "id",
         "preview_id",
-        "factual_timeline_id",
+        "state",
+        "parent_cut",
+        "horizon_ticks",
         "forks",
         "replicates",
         "replay_claim",
         "execution_profile",
-        "produced_under_mode_profiles",
+        "mode_profile",
         "world_body_measures",
     ] {
         if let Some(val) = raw.get(key) {
@@ -262,9 +266,11 @@ fn redact_evidence(raw: &JsonValue) -> JsonValue {
     for key in [
         "reactions",
         "causal_trace",
+        "knowledge",
         "knowledge_highlights",
         "uncertainty",
         "calibration",
+        "claims",
         "speech_highlights",
         "availability",
     ] {

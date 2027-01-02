@@ -16,7 +16,7 @@ pub(crate) mod redact;
 mod tests;
 pub(crate) mod viewer;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,18 @@ use self::redact::{
 };
 use self::viewer::{build_viewer_html, ViewerEvent, ViewerInput, ViewerTimeline};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Directory,
+    Zip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Export,
+    DryRunPreview,
+}
+
 /// Parsed CLI options for `pos report export`.
 #[derive(Debug, Clone)]
 struct ExportArgs {
@@ -47,15 +59,21 @@ struct ExportArgs {
     preview: String,
     replay: Option<String>,
     out: Option<PathBuf>,
-    zip: bool,
+    format: OutputFormat,
+    mode: RunMode,
     include_viewer: bool,
     include_option_keys: bool,
     ack_external_copy: Option<String>,
-    dry_run_preview: bool,
 }
 
 /// Entry point for `pos report <export ...>`.
-pub fn handle_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+///
+/// # Errors
+///
+/// Returns an error if CLI flags are invalid, external-copy disclosure is not
+/// acknowledged, Gateway v1 reads fail or detect a mid-export erasure race, or
+/// writing the output bundle fails.
+pub(crate) fn handle_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
         Some("export") => handle_export(&args[1..]),
         _ => Err(
@@ -69,7 +87,7 @@ pub fn handle_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let parsed = parse_export_args(args).map_err(format_err)?;
-    if !parsed.dry_run_preview
+    if parsed.mode == RunMode::Export
         && parsed.ack_external_copy.as_deref() != Some(EXTERNAL_COPY_DISCLOSURE)
     {
         return Err(format_err(ReportError::new(
@@ -94,7 +112,7 @@ fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let redact_opts = RedactOptions {
         include_option_keys: parsed.include_option_keys,
     };
-    if parsed.dry_run_preview {
+    if parsed.mode == RunMode::DryRunPreview {
         let preview = build_redaction_preview(&snapshot.room_revision, redact_opts);
         let summary = json!({
             "external_copy_disclosure": preview.external_copy_disclosure,
@@ -115,7 +133,7 @@ fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let summary = export_snapshot(
         &snapshot,
         out_path,
-        parsed.zip,
+        parsed.format == OutputFormat::Zip,
         parsed.include_viewer,
         redact_opts,
     )
@@ -134,11 +152,11 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, ReportError> {
     let mut preview: Option<String> = None;
     let mut replay: Option<String> = None;
     let mut out: Option<PathBuf> = None;
-    let mut zip = false;
+    let mut format = OutputFormat::Directory;
+    let mut mode = RunMode::Export;
     let mut include_viewer = true;
     let mut include_option_keys = false;
     let mut ack_external_copy: Option<String> = None;
-    let mut dry_run_preview = false;
 
     let mut idx = 0;
     while idx < args.len() {
@@ -157,10 +175,10 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, ReportError> {
                 ack_external_copy =
                     Some(next_arg(args, &mut idx, "--ack-external-copy")?.to_string());
             }
-            "--zip" => zip = true,
+            "--zip" => format = OutputFormat::Zip,
             "--no-viewer" => include_viewer = false,
             "--include-option-keys" => include_option_keys = true,
-            "--dry-run-preview" => dry_run_preview = true,
+            "--dry-run-preview" => mode = RunMode::DryRunPreview,
             other => {
                 return Err(ReportError::new(
                     "unknown-flag",
@@ -179,11 +197,11 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, ReportError> {
             .ok_or_else(|| ReportError::new("missing-preview", "--preview is required"))?,
         replay,
         out,
-        zip,
+        format,
+        mode,
         include_viewer,
         include_option_keys,
         ack_external_copy,
-        dry_run_preview,
     })
 }
 
@@ -208,12 +226,12 @@ pub(crate) fn export_snapshot(
 
     let preview_id_str = snapshot
         .preview
-        .get("preview_id")
+        .get("id")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| ReportError::new("invalid-preview", "preview missing preview_id"))?;
+        .ok_or_else(|| ReportError::new("invalid-preview", "preview missing id"))?;
     let preview_id_bytes = parse_ulid_bytes(preview_id_str)?;
 
-    let mode_profiles = parse_mode_profiles(&snapshot.preview)?;
+    let mode_profiles = collect_mode_profiles(snapshot)?;
     let execution_profile = parse_execution_profile(&snapshot.preview)?;
     let calibration_status = parse_calibration_from_preview(&snapshot.preview)?;
     let availability_state = parse_availability_from_preview(&snapshot.preview)?;
@@ -230,9 +248,7 @@ pub(crate) fn export_snapshot(
         &snapshot.evidence,
         redact_opts,
     );
-    let redacted_replay = snapshot.replay.as_ref().map(redact::strip_forbidden_keys);
-
-    let srp1 = Srp1Closure {
+    let srp1_bytes = encode_srp1(&Srp1Closure {
         preview_id: preview_id_bytes,
         produced_under_mode_profiles: mode_profiles.clone(),
         execution_profile: execution_profile.clone(),
@@ -241,52 +257,34 @@ pub(crate) fn export_snapshot(
         preview_degraded,
         room_revision: redacted_room.clone(),
         preview_and_ensemble: redacted_pe.clone(),
-        optional_replay_outcome: redacted_replay,
-    };
-    let srp1_bytes = encode_srp1(&srp1)?;
+        optional_replay_outcome: snapshot.replay.as_ref().map(redact::strip_forbidden_keys),
+    })?;
 
-    let preview_erased_signal = preview_degraded
-        || has_deleted_withheld(&redacted_pe)
-        || snapshot
-            .preview
-            .get("calibration")
-            .and_then(|c| c.get("reason"))
-            .and_then(JsonValue::as_str)
-            .is_some_and(|r| r == "erased");
-    let preview_member_state = u64::from(preview_erased_signal);
-
+    let preview_erased_signal = is_preview_erased(snapshot, &redacted_pe, preview_degraded);
     let (timeline_cuts, mut evidence_members, mut files, viewer_timelines) =
         build_timeline_artifacts(snapshot)?;
-
-    let preview_rel = "evidence/preview-closure.cbor".to_string();
-    evidence_members.push(EvidenceMemberWire {
-        rel_path: preview_rel.clone(),
-        media_type: "application/cbor".to_string(),
-        state: preview_member_state,
-        digest: Some(member_digest(&preview_rel, &srp1_bytes)),
-        byte_len: Some(u64::try_from(srp1_bytes.len()).unwrap_or(u64::MAX)),
-    });
-    files.push(BundleFile {
-        rel_path: preview_rel,
-        bytes: srp1_bytes,
-    });
-    evidence_members.sort_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
-
+    append_preview_member(
+        &mut evidence_members,
+        &mut files,
+        srp1_bytes,
+        u64::from(preview_erased_signal),
+    );
     let member_states: Vec<u64> = evidence_members.iter().map(|m| m.state).collect();
-    let embedded_claims = collect_embedded_claims(snapshot)?;
-    let replay_claim =
-        compute_monotonic_replay_claim(&member_states, preview_erased_signal, &embedded_claims);
-
+    let replay_claim = compute_monotonic_replay_claim(
+        &member_states,
+        preview_erased_signal,
+        &collect_embedded_claims(snapshot)?,
+    );
+    let meta = ViewerMeta {
+        bundle_id: &bundle_id_text,
+        preview_id: preview_id_str,
+        mode_profiles: &mode_profiles,
+        exec_profile: &execution_profile,
+        replay_claim,
+        calibration_status,
+        preview_degraded,
+    };
     let (viewer_entry, viewer_digest_opt) = if include_viewer {
-        let meta = ViewerMeta {
-            bundle_id: &bundle_id_text,
-            preview_id: preview_id_str,
-            mode_profiles: &mode_profiles,
-            exec_profile: &execution_profile,
-            replay_claim,
-            calibration_status,
-            preview_degraded,
-        };
         build_viewer_entry(
             &meta,
             &redacted_room,
@@ -318,6 +316,44 @@ pub(crate) fn export_snapshot(
         out_path,
         as_zip,
     )
+}
+
+fn is_preview_erased(
+    snapshot: &FetchedPreviewSnapshot,
+    redacted_pe: &JsonValue,
+    preview_degraded: bool,
+) -> bool {
+    let cal_erased = |src: &JsonValue| {
+        src.get("calibration")
+            .and_then(|c| c.get("reason"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|r| r == "erased")
+    };
+    preview_degraded
+        || has_deleted_withheld(redacted_pe)
+        || cal_erased(&snapshot.preview)
+        || cal_erased(&snapshot.evidence)
+}
+
+fn append_preview_member(
+    evidence_members: &mut Vec<EvidenceMemberWire>,
+    files: &mut Vec<BundleFile>,
+    srp1_bytes: Vec<u8>,
+    state: u64,
+) {
+    let preview_rel = "evidence/preview-closure.cbor".to_string();
+    evidence_members.push(EvidenceMemberWire {
+        rel_path: preview_rel.clone(),
+        media_type: "application/cbor".to_string(),
+        state,
+        digest: Some(member_digest(&preview_rel, &srp1_bytes)),
+        byte_len: Some(u64::try_from(srp1_bytes.len()).unwrap_or(u64::MAX)),
+    });
+    files.push(BundleFile {
+        rel_path: preview_rel,
+        bytes: srp1_bytes,
+    });
+    evidence_members.sort_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
 }
 
 fn build_viewer_entry(
@@ -400,19 +436,19 @@ fn parse_timeline_events(
     for ev in raw_events {
         let seq = ev.get("seq").and_then(JsonValue::as_u64).unwrap_or(0);
         let event_id = parse_ulid_bytes(
-            ev.get("event_id")
+            ev.get("id")
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| ReportError::new("invalid-event", "event missing event_id"))?,
+                .ok_or_else(|| ReportError::new("invalid-event", "EventView missing id"))?,
         )?;
         let entity_id = parse_ulid_bytes(
-            ev.get("entity_id")
+            ev.get("entity")
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| ReportError::new("invalid-event", "event missing entity_id"))?,
+                .ok_or_else(|| ReportError::new("invalid-event", "EventView missing entity"))?,
         )?;
         let event_type = ev
             .get("event_type")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| ReportError::new("invalid-event", "event missing event_type"))?
+            .ok_or_else(|| ReportError::new("invalid-event", "EventView missing event_type"))?
             .to_string();
         let payload_hex = ev
             .get("payload_hex")
@@ -518,45 +554,64 @@ fn build_timeline_artifacts(
     Ok((cuts, members, files, viewer_tls))
 }
 
-fn parse_mode_profiles(preview: &JsonValue) -> Result<Vec<ModeProfileEntry>, ReportError> {
-    let arr = preview
-        .get("produced_under_mode_profiles")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| {
-            ReportError::new(
-                "missing-mode-profiles",
-                "preview missing produced_under_mode_profiles",
-            )
-        })?;
-    let mut entries = Vec::with_capacity(arr.len());
-    for item in arr {
-        let id = item
-            .get("mode_profile_id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| ReportError::new("invalid-mode-profile", "missing mode_profile_id"))?
-            .to_string();
-        let digest = parse_hex_digest32(
-            item.get("mode_profile_digest")
-                .and_then(JsonValue::as_str)
-                .ok_or_else(|| {
-                    ReportError::new("invalid-mode-profile", "missing mode_profile_digest")
-                })?,
-        )?;
-        let epoch = item
-            .get("binding_epoch")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
-        entries.push(ModeProfileEntry {
-            mode_profile_id: id,
-            mode_profile_digest: digest,
-            binding_epoch: epoch,
-        });
+fn collect_mode_profiles(
+    snapshot: &FetchedPreviewSnapshot,
+) -> Result<Vec<ModeProfileEntry>, ReportError> {
+    let mut by_key: BTreeMap<(u64, String), [u8; 32]> = BTreeMap::new();
+    for resource in [
+        &snapshot.preview,
+        &snapshot.evidence,
+        &snapshot.room_revision,
+        &snapshot.ensemble,
+    ] {
+        if let Some(mp) = resource.get("mode_profile") {
+            let entry = parse_one_mode_profile(mp)?;
+            by_key.insert(
+                (entry.binding_epoch, entry.mode_profile_id),
+                entry.mode_profile_digest,
+            );
+        }
     }
-    entries.sort_by(|a, b| {
-        (a.binding_epoch, a.mode_profile_id.as_bytes())
-            .cmp(&(b.binding_epoch, b.mode_profile_id.as_bytes()))
-    });
-    Ok(entries)
+    if by_key.is_empty() {
+        return Err(ReportError::new(
+            "missing-mode-profiles",
+            "preview resources missing mode_profile",
+        ));
+    }
+    Ok(by_key
+        .into_iter()
+        .map(
+            |((binding_epoch, mode_profile_id), mode_profile_digest)| ModeProfileEntry {
+                mode_profile_id,
+                mode_profile_digest,
+                binding_epoch,
+            },
+        )
+        .collect())
+}
+
+fn parse_one_mode_profile(item: &JsonValue) -> Result<ModeProfileEntry, ReportError> {
+    let id = item
+        .get("mode_profile_id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| ReportError::new("invalid-mode-profile", "missing mode_profile_id"))?
+        .to_string();
+    let digest = parse_hex_digest32(
+        item.get("mode_profile_digest")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ReportError::new("invalid-mode-profile", "missing mode_profile_digest")
+            })?,
+    )?;
+    let epoch = item
+        .get("binding_epoch")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    Ok(ModeProfileEntry {
+        mode_profile_id: id,
+        mode_profile_digest: digest,
+        binding_epoch: epoch,
+    })
 }
 
 fn parse_execution_profile(preview: &JsonValue) -> Result<ExecutionProfileWire, ReportError> {
@@ -590,13 +645,17 @@ fn parse_execution_profile(preview: &JsonValue) -> Result<ExecutionProfileWire, 
                 profile_digest: digest,
             })
         }
-        _ => Ok(ExecutionProfileWire::Unavailable {
+        Some("unavailable") => Ok(ExecutionProfileWire::Unavailable {
             reason: ep
                 .get("reason")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("not-installed")
                 .to_string(),
         }),
+        other => Err(ReportError::new(
+            "invalid-execution-profile",
+            format!("unsupported execution_profile.state: {other:?}"),
+        )),
     }
 }
 
@@ -638,6 +697,10 @@ fn collect_embedded_claims(snapshot: &FetchedPreviewSnapshot) -> Result<Vec<u64>
         snapshot.ensemble.get("replay_claim"),
         snapshot
             .preview
+            .get("calibration")
+            .and_then(|c| c.get("replay_claim")),
+        snapshot
+            .evidence
             .get("calibration")
             .and_then(|c| c.get("replay_claim")),
         snapshot.replay.as_ref().and_then(|r| r.get("replay_claim")),
@@ -712,7 +775,7 @@ fn build_viewer_input(
             .cloned()
             .unwrap_or_else(|| json!([])),
         knowledge_highlights: ev
-            .and_then(|e| e.get("knowledge_highlights"))
+            .and_then(|e| e.get("knowledge").or_else(|| e.get("knowledge_highlights")))
             .cloned()
             .unwrap_or_else(|| json!([])),
         speech_highlights: ev

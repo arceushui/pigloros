@@ -145,15 +145,18 @@ fn build_viewer_json(input: &ViewerInput) -> JsonValue {
 }
 
 /// Deterministically keep at most [`MAX_VIEWER_TICKS_PER_TIMELINE`] events
-/// (head + tail window) and return whether truncation occurred.
+/// (head + middle divergence window + tail) and return whether truncation occurred.
 fn truncate_events(events: &[ViewerEvent]) -> (Vec<&ViewerEvent>, bool) {
     if events.len() <= MAX_VIEWER_TICKS_PER_TIMELINE {
         return (events.iter().collect(), false);
     }
-    let head = MAX_VIEWER_TICKS_PER_TIMELINE / 2;
-    let tail = MAX_VIEWER_TICKS_PER_TIMELINE - head;
+    let head = 60;
+    let mid = 80;
+    let tail = MAX_VIEWER_TICKS_PER_TIMELINE - head - mid;
+    let mid_start = (events.len().saturating_sub(mid)) / 2;
     let mut out = Vec::with_capacity(MAX_VIEWER_TICKS_PER_TIMELINE);
     out.extend(events.iter().take(head));
+    out.extend(events.iter().skip(mid_start).take(mid));
     out.extend(events.iter().skip(events.len() - tail));
     (out, true)
 }
@@ -283,74 +286,65 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn sha256_compress_block(h: &mut [u32; 8], block: &[u8], k: &[u32; 64]) {
-    let mut w = [0_u32; 64];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+fn sha256_compress_block(state: &mut [u32; 8], block: &[u8], round_k: &[u32; 64]) {
+    let mut schedule = [0_u32; 64];
+    for (idx, chunk) in block.chunks_exact(4).enumerate() {
+        schedule[idx] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
+    for idx in 16..64 {
+        let s0 = schedule[idx - 15].rotate_right(7)
+            ^ schedule[idx - 15].rotate_right(18)
+            ^ (schedule[idx - 15] >> 3);
+        let s1 = schedule[idx - 2].rotate_right(17)
+            ^ schedule[idx - 2].rotate_right(19)
+            ^ (schedule[idx - 2] >> 10);
+        schedule[idx] = schedule[idx - 16]
             .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
+            .wrapping_add(schedule[idx - 7])
             .wrapping_add(s1);
     }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let t1 = hh
+    let [mut va, mut vb, mut vc, mut vd, mut ve, mut vf, mut vg, mut vh] = *state;
+    for idx in 0..64 {
+        let s1 = ve.rotate_right(6) ^ ve.rotate_right(11) ^ ve.rotate_right(25);
+        let ch = (ve & vf) ^ ((!ve) & vg);
+        let temp1 = vh
             .wrapping_add(s1)
             .wrapping_add(ch)
-            .wrapping_add(k[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = s0.wrapping_add(maj);
-        hh = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
+            .wrapping_add(round_k[idx])
+            .wrapping_add(schedule[idx]);
+        let s0 = va.rotate_right(2) ^ va.rotate_right(13) ^ va.rotate_right(22);
+        let maj = (va & vb) ^ (va & vc) ^ (vb & vc);
+        let temp2 = s0.wrapping_add(maj);
+        vh = vg;
+        vg = vf;
+        vf = ve;
+        ve = vd.wrapping_add(temp1);
+        vd = vc;
+        vc = vb;
+        vb = va;
+        va = temp1.wrapping_add(temp2);
     }
-    for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+    for (slot, delta) in state.iter_mut().zip([va, vb, vc, vd, ve, vf, vg, vh]) {
         *slot = slot.wrapping_add(delta);
     }
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+/// Encode a fixed 32-byte SHA-256 digest as standard RFC 4648 base64 (44 chars).
+fn base64_encode(digest: &[u8; 32]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
+    let mut out = String::with_capacity(44);
+    for chunk in digest.chunks_exact(3) {
+        let triple = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
         out.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
-        out.push(if chunk.len() > 1 {
-            char::from(TABLE[((triple >> 6) & 0x3f) as usize])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(TABLE[(triple & 0x3f) as usize])
-        } else {
-            '='
-        });
+        out.push(char::from(TABLE[((triple >> 6) & 0x3f) as usize]));
+        out.push(char::from(TABLE[(triple & 0x3f) as usize]));
     }
+    let rem = (u32::from(digest[30]) << 16) | (u32::from(digest[31]) << 8);
+    out.push(char::from(TABLE[((rem >> 18) & 0x3f) as usize]));
+    out.push(char::from(TABLE[((rem >> 12) & 0x3f) as usize]));
+    out.push(char::from(TABLE[((rem >> 6) & 0x3f) as usize]));
+    out.push('=');
     out
 }
 

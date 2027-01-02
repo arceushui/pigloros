@@ -10,9 +10,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
+use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -23,6 +25,7 @@ const ACTOR_ID: &str = "01JC0GATEWAYW90ACTOR00001";
 const PREVIEW_ID: &str = "01JC0GATEWAYW90PREVIEW001";
 const ROOM_ID: &str = "01JC0GATEWAYW90ROOM000001";
 const ENSEMBLE_ID: &str = "01JC0GATEWAYW90ENSEMBLE01";
+const REPLAY_ID: &str = "01JC0GATEWAYW90REPLAY0001";
 const FACTUAL_TL: &str = "01JC0GATEWAYW90TLFACTUAL1";
 const FORK_TL: &str = "01JC0GATEWAYW90TLFORK0001";
 const ADV_TL: &str = "01JC0GATEWAYW90TLADV00001";
@@ -33,11 +36,18 @@ const PRIV_REF: &str = "01JC0GATEWAYW90PRIVREF001";
 const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DISCLOSURE: &str = "copies-outside-pigloros-cannot-be-recalled";
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GatewayFault {
+    None,
+    RiseGenOnSecondCtx,
+    DegradePreviewOnSecondRead,
+    DeletedForkTimeline,
+    UnauthorizedForkTimeline,
+}
+
+#[derive(Clone, Copy)]
 struct MockGatewayConfig {
-    rise_gen_on_second_ctx: bool,
-    degrade_preview_on_second_read: bool,
-    forbid_fork_timeline: bool,
+    fault: GatewayFault,
     event_count: usize,
     xss_title: bool,
 }
@@ -45,13 +55,16 @@ struct MockGatewayConfig {
 impl Default for MockGatewayConfig {
     fn default() -> Self {
         Self {
-            rise_gen_on_second_ctx: false,
-            degrade_preview_on_second_read: false,
-            forbid_fork_timeline: false,
+            fault: GatewayFault::None,
             event_count: 2,
             xss_title: false,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    from_seq: Option<usize>,
 }
 
 fn run_pos(args: &[&str]) -> TestResult<(bool, String, String)> {
@@ -65,27 +78,35 @@ fn run_pos(args: &[&str]) -> TestResult<(bool, String, String)> {
     ))
 }
 
+fn sample_mode_profile() -> JsonValue {
+    json!({
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": DIGEST_A,
+        "binding_epoch": 1
+    })
+}
+
 fn sample_preview(degraded: bool) -> JsonValue {
     json!({
-        "preview_id": PREVIEW_ID,
-        "room_id": ROOM_ID,
-        "room_revision": 1,
-        "ensemble_id": ENSEMBLE_ID,
+        "id": PREVIEW_ID,
         "state": if degraded { "degraded" } else { "ready" },
+        "mode_profile": sample_mode_profile(),
         "availability": {
             "state": if degraded { "partial" } else { "available" },
-            "withheld": if degraded { json!([{"member": "/recommendation", "reason": "deleted"}]) } else { json!([]) }
+            "withheld": if degraded {
+                json!([{"member": "/recommendation", "reason": "deleted"}])
+            } else {
+                json!([])
+            }
         },
-        "execution_profile": { "state": "unavailable", "reason": "not-installed" },
-        "produced_under_mode_profiles": [{
-            "mode_profile_id": "gateway-mode-local-v1",
-            "mode_profile_digest": DIGEST_A,
-            "binding_epoch": 1
-        }],
+        "execution_profile": { "profile_kind": "epf1", "state": "unavailable", "reason": "not-installed" },
         "calibration": { "status": "unavailable" },
         "replay_claim": "exact",
         "provenance": { "digest": DIGEST_A },
         "inputs": {
+            "scenario_room": { "id": ROOM_ID, "revision": 1, "digest": DIGEST_A },
             "preference": { "id": "pref-1", "digest": "secret-pref-digest", "blind": "secret-blind", "weights": [999] },
             "option_spec": { "id": "opt-1", "digest": "secret-opt-digest", "label": "Secret Option Label" }
         },
@@ -103,9 +124,13 @@ fn sample_preview(degraded: bool) -> JsonValue {
 
 fn sample_evidence() -> JsonValue {
     json!({
+        "id": PREVIEW_ID,
+        "preview_id": PREVIEW_ID,
+        "ensemble_id": ENSEMBLE_ID,
+        "mode_profile": sample_mode_profile(),
         "reactions": [{"agent": "resident-1", "text": "Concerned about rent"}],
         "causal_trace": [{"step": 1, "kind": "knowledge"}],
-        "knowledge_highlights": [{"topic": "zoning"}],
+        "knowledge": [{"topic": "zoning"}],
         "uncertainty": {"summary": "not measured"},
         "calibration": {"status": "unavailable"},
         "availability": {"state": "available", "withheld": []},
@@ -120,8 +145,9 @@ fn sample_room_revision(xss_title: bool) -> JsonValue {
         "Housing Zoning Reform"
     };
     json!({
-        "room_id": ROOM_ID,
+        "id": ROOM_ID,
         "revision": 1,
+        "mode_profile": sample_mode_profile(),
         "descriptor": {
             "title": title,
             "summary": "Compare zoning reform forks",
@@ -135,15 +161,29 @@ fn sample_room_revision(xss_title: bool) -> JsonValue {
     })
 }
 
+fn sample_ensemble(event_count: usize) -> JsonValue {
+    let at_seq = u64::try_from(event_count).unwrap_or(2);
+    json!({
+        "id": ENSEMBLE_ID,
+        "preview_id": PREVIEW_ID,
+        "mode_profile": sample_mode_profile(),
+        "parent_cut": { "timeline_id": FACTUAL_TL, "seq": at_seq },
+        "horizon_ticks": at_seq,
+        "forks": [
+            { "timeline_id": FORK_TL, "condition": "ordinary", "recomputed_through_tick": at_seq },
+            { "timeline_id": ADV_TL, "condition": "adversarial", "recomputed_through_tick": at_seq }
+        ],
+        "replay_claim": "exact"
+    })
+}
+
 async fn spawn_mock_gateway(cfg: MockGatewayConfig) -> TestResult<SocketAddr> {
     let ctx_calls = Arc::new(AtomicU64::new(0));
     let preview_calls = Arc::new(AtomicU64::new(0));
     let ctx_calls_c = Arc::clone(&ctx_calls);
     let preview_calls_c = Arc::clone(&preview_calls);
     let MockGatewayConfig {
-        rise_gen_on_second_ctx: rise_gen,
-        degrade_preview_on_second_read: degrade_second,
-        forbid_fork_timeline: forbid_fork,
+        fault,
         event_count,
         xss_title,
     } = cfg;
@@ -153,7 +193,11 @@ async fn spawn_mock_gateway(cfg: MockGatewayConfig) -> TestResult<SocketAddr> {
             "/v1/authoring-context",
             get(move || {
                 let n = ctx_calls_c.fetch_add(1, Ordering::SeqCst);
-                let gen_val = if rise_gen && n > 0 { 8 } else { 7 };
+                let gen_val = if fault == GatewayFault::RiseGenOnSecondCtx && n > 0 {
+                    8
+                } else {
+                    7
+                };
                 async move { (StatusCode::OK, json!({ "redaction_generation": gen_val }).to_string()) }
             }),
         )
@@ -161,7 +205,7 @@ async fn spawn_mock_gateway(cfg: MockGatewayConfig) -> TestResult<SocketAddr> {
             &format!("/v1/decision-previews/{PREVIEW_ID}"),
             get(move || {
                 let n = preview_calls_c.fetch_add(1, Ordering::SeqCst);
-                let degraded = degrade_second && n > 0;
+                let degraded = fault == GatewayFault::DegradePreviewOnSecondRead && n > 0;
                 async move { (StatusCode::OK, sample_preview(degraded).to_string()) }
             }),
         )
@@ -175,68 +219,83 @@ async fn spawn_mock_gateway(cfg: MockGatewayConfig) -> TestResult<SocketAddr> {
         )
         .route(
             &format!("/v1/ensembles/{ENSEMBLE_ID}"),
-            get(move || async move {
-                let at_seq = u64::try_from(event_count).unwrap_or(2);
+            get(move || async move { (StatusCode::OK, sample_ensemble(event_count).to_string()) }),
+        )
+        .route(
+            &format!("/v1/replays/{REPLAY_ID}"),
+            get(|| async {
                 (
                     StatusCode::OK,
-                    json!({
-                        "ensemble_id": ENSEMBLE_ID,
-                        "preview_id": PREVIEW_ID,
-                        "factual_timeline_id": FACTUAL_TL,
-                        "factual_at_seq": at_seq,
-                        "forks": [
-                            { "timeline_id": FORK_TL, "kind": "ordinary-fork", "at_seq": at_seq },
-                            { "timeline_id": ADV_TL, "kind": "adversarial-fork", "at_seq": at_seq }
-                        ],
-                        "replay_claim": "exact"
-                    })
-                    .to_string(),
+                    json!({ "id": REPLAY_ID, "replay_claim": "exact", "outcome": "matched" })
+                        .to_string(),
                 )
             }),
         )
         .route(
             &format!("/v1/timelines/{FACTUAL_TL}/events"),
-            get(move || async move { (StatusCode::OK, make_events(event_count, false).to_string()) }),
+            get(move |Query(q): Query<PageQuery>| async move {
+                (StatusCode::OK, make_event_page(event_count, q.from_seq, false).to_string())
+            }),
         )
         .route(
             &format!("/v1/timelines/{FORK_TL}/events"),
-            get(move || async move {
-                if forbid_fork {
-                    (StatusCode::FORBIDDEN, json!({ "code": "deleted" }).to_string())
-                } else {
-                    (StatusCode::OK, make_events(event_count, false).to_string())
+            get(move |Query(q): Query<PageQuery>| async move {
+                match fault {
+                    GatewayFault::DeletedForkTimeline => {
+                        (StatusCode::FORBIDDEN, json!({ "code": "deleted" }).to_string())
+                    }
+                    GatewayFault::UnauthorizedForkTimeline => {
+                        (StatusCode::FORBIDDEN, json!({ "code": "unauthorized" }).to_string())
+                    }
+                    _ => (
+                        StatusCode::OK,
+                        make_event_page(event_count, q.from_seq, false).to_string(),
+                    ),
                 }
             }),
         )
         .route(
             &format!("/v1/timelines/{ADV_TL}/events"),
-            get(move || async move { (StatusCode::OK, make_events(event_count, true).to_string()) }),
+            get(move |Query(q): Query<PageQuery>| async move {
+                (StatusCode::OK, make_event_page(event_count, q.from_seq, true).to_string())
+            }),
         );
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        drop(axum::serve(listener, app).await);
     });
     Ok(addr)
 }
 
-fn make_events(count: usize, redacted: bool) -> JsonValue {
-    let mut events = Vec::with_capacity(count);
-    for idx in 1..=count {
-        let ev_id = if idx % 2 == 0 { EVENT_ID_2 } else { EVENT_ID_1 };
+fn make_event_page(total: usize, from_seq: Option<usize>, redacted: bool) -> JsonValue {
+    let start = from_seq.unwrap_or(1);
+    let end = (start + 99).min(total);
+    let mut events = Vec::new();
+    for idx in start..=end {
+        let ev_id = if idx.is_multiple_of(2) {
+            EVENT_ID_2
+        } else {
+            EVENT_ID_1
+        };
         events.push(json!({
-            "seq": u64::try_from(idx).unwrap_or(1),
-            "event_id": ev_id,
-            "entity_id": ACTOR_ID,
+            "id": ev_id,
+            "entity": ACTOR_ID,
             "event_type": "society.signal",
+            "seq": u64::try_from(idx).unwrap_or(1),
             "payload_hex": "a1617801",
             "summary": format!("tick {idx}"),
             "signal_value": i64::try_from(idx % 100).unwrap_or(1),
             "redacted": redacted
         }));
     }
-    json!({ "events": events })
+    let next_from_seq = if end < total {
+        Some(u64::try_from(end + 1).unwrap_or(1))
+    } else {
+        None
+    };
+    json!({ "events": events, "next_from_seq": next_from_seq, "next_cursor": null })
 }
 
 #[tokio::test]
@@ -246,7 +305,6 @@ async fn dry_run_preview_and_missing_disclosure_gate() -> TestResult {
     let dir = TempDir::new()?;
     let out_s = dir.path().to_str().ok_or("utf8")?;
 
-    // Dry-run prints redaction preview and writes nothing.
     let (ok, stdout, _) = run_pos(&[
         "report",
         "export",
@@ -263,7 +321,6 @@ async fn dry_run_preview_and_missing_disclosure_gate() -> TestResult {
     assert_eq!(preview["external_copy_disclosure"], json!(DISCLOSURE));
     assert!(preview["persistent_ulids"].to_string().contains(GOV_REF));
 
-    // Exporting without --ack-external-copy fails closed before writing.
     let (ok2, _, stderr2) = run_pos(&[
         "report",
         "export",
@@ -285,11 +342,11 @@ async fn dry_run_preview_and_missing_disclosure_gate() -> TestResult {
 }
 
 #[tokio::test]
-async fn directory_and_zip_export_redacts_secrets_and_locks_csp3_viewer() -> TestResult {
+async fn directory_and_zip_export_redacts_secrets_paginates_and_locks_csp3_viewer() -> TestResult {
     let gw = spawn_mock_gateway(MockGatewayConfig {
         xss_title: true,
         event_count: 205,
-        ..MockGatewayConfig::default()
+        fault: GatewayFault::None,
     })
     .await?;
     let gw_s = gw.to_string();
@@ -305,6 +362,8 @@ async fn directory_and_zip_export_redacts_secrets_and_locks_csp3_viewer() -> Tes
         ACTOR_ID,
         "--preview",
         PREVIEW_ID,
+        "--replay",
+        REPLAY_ID,
         "--out",
         out_s,
         "--ack-external-copy",
@@ -321,7 +380,6 @@ async fn directory_and_zip_export_redacts_secrets_and_locks_csp3_viewer() -> Tes
         .is_file());
     assert!(bundle_dir.join("viewer/report.html").is_file());
 
-    // Privacy allowlist: none of the forbidden secrets/digests/default option keys appear.
     let closure_bytes = fs::read(bundle_dir.join("evidence/preview-closure.cbor"))?;
     let closure_lossy = String::from_utf8_lossy(&closure_bytes);
     for forbidden in [
@@ -339,10 +397,10 @@ async fn directory_and_zip_export_redacts_secrets_and_locks_csp3_viewer() -> Tes
     }
     assert!(closure_lossy.contains("option-1"));
 
-    // Static viewer: CSP3 meta is first child of <head>, RFC 8259 escapes neutralize </script>,
-    // zero type="module", and VERIFY.txt prints both digests.
     let html = fs::read_to_string(bundle_dir.join("viewer/report.html"))?;
-    assert!(html.contains("<head>\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'sha256-"));
+    assert!(html.contains(
+        "<head>\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'sha256-"
+    ));
     assert!(!html.contains("type=\"module\""));
     assert!(!html.contains("</script><img"));
     assert!(html.contains("\\u003c/script\\u003e\\u003cimg"));
@@ -351,7 +409,7 @@ async fn directory_and_zip_export_redacts_secrets_and_locks_csp3_viewer() -> Tes
     assert!(verify.contains(summary["evidence_closure_digest"].as_str().ok_or("ev")?));
     assert!(verify.contains(summary["viewer_digest"].as_str().ok_or("vw")?));
 
-    // Stored-ZIP export + --no-viewer.
+    // Stored-ZIP export + --no-viewer + --include-option-keys.
     let zip_path = dir.path().join("report.zip");
     let (ok_z, stdout_z, stderr_z) = run_pos(&[
         "report",
@@ -366,6 +424,7 @@ async fn directory_and_zip_export_redacts_secrets_and_locks_csp3_viewer() -> Tes
         zip_path.to_str().ok_or("utf8")?,
         "--zip",
         "--no-viewer",
+        "--include-option-keys",
         "--ack-external-copy",
         DISCLOSURE,
     ])?;
@@ -378,60 +437,48 @@ async fn directory_and_zip_export_redacts_secrets_and_locks_csp3_viewer() -> Tes
 }
 
 #[tokio::test]
-async fn erasure_race_and_post_erasure_monotonic_replay_claim() -> TestResult {
+async fn erasure_race_unauthorized_and_post_erasure_monotonic_replay_claim() -> TestResult {
     let dir = TempDir::new()?;
     let out_s = dir.path().to_str().ok_or("utf8")?;
 
-    // 1. Mid-export redaction_generation rise aborts immediately.
-    let gw_rise = spawn_mock_gateway(MockGatewayConfig {
-        rise_gen_on_second_ctx: true,
-        ..MockGatewayConfig::default()
-    })
-    .await?;
-    let (ok, _, stderr) = run_pos(&[
-        "report",
-        "export",
-        "--gateway",
-        &gw_rise.to_string(),
-        "--actor",
-        ACTOR_ID,
-        "--preview",
-        PREVIEW_ID,
-        "--out",
-        out_s,
-        "--ack-external-copy",
-        DISCLOSURE,
-    ])?;
-    assert!(!ok);
-    assert!(stderr.contains("erasure-race-aborted"), "{stderr}");
+    for (fault, expected_code) in [
+        (GatewayFault::RiseGenOnSecondCtx, "erasure-race-aborted"),
+        (
+            GatewayFault::DegradePreviewOnSecondRead,
+            "erasure-race-aborted",
+        ),
+        (
+            GatewayFault::UnauthorizedForkTimeline,
+            "gateway-unauthorized",
+        ),
+    ] {
+        let gw = spawn_mock_gateway(MockGatewayConfig {
+            fault,
+            ..MockGatewayConfig::default()
+        })
+        .await?;
+        let (ok, _, stderr) = run_pos(&[
+            "report",
+            "export",
+            "--gateway",
+            &gw.to_string(),
+            "--actor",
+            ACTOR_ID,
+            "--preview",
+            PREVIEW_ID,
+            "--out",
+            out_s,
+            "--ack-external-copy",
+            DISCLOSURE,
+        ])?;
+        assert!(!ok);
+        assert!(stderr.contains(expected_code), "{stderr}");
+    }
 
-    // 2. Mid-export preview degradation aborts immediately.
-    let gw_drift = spawn_mock_gateway(MockGatewayConfig {
-        degrade_preview_on_second_read: true,
-        ..MockGatewayConfig::default()
-    })
-    .await?;
-    let (ok2, _, stderr2) = run_pos(&[
-        "report",
-        "export",
-        "--gateway",
-        &gw_drift.to_string(),
-        "--actor",
-        ACTOR_ID,
-        "--preview",
-        PREVIEW_ID,
-        "--out",
-        out_s,
-        "--ack-external-copy",
-        DISCLOSURE,
-    ])?;
-    assert!(!ok2);
-    assert!(stderr2.contains("erasure-race-aborted"), "{stderr2}");
-
-    // 3. Post-erasure 403 deleted timeline marks member evidence-missing (state=3)
-    //    and monotonically degrades replay_claim to >= 3.
+    // Post-erasure 403 deleted timeline marks member evidence-missing (state=3)
+    // and monotonically degrades replay_claim to >= 3.
     let gw_erased = spawn_mock_gateway(MockGatewayConfig {
-        forbid_fork_timeline: true,
+        fault: GatewayFault::DeletedForkTimeline,
         ..MockGatewayConfig::default()
     })
     .await?;

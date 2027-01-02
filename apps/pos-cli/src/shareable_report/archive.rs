@@ -96,7 +96,10 @@ fn validate_rel_path(path: &str) -> Result<(), ReportError> {
     let allowed = path == "bundle-index.cbor"
         || path == "VERIFY.txt"
         || path == "viewer/report.html"
-        || path.starts_with("evidence/");
+        || path == "evidence/preview-closure.cbor"
+        || path == "evidence/repro-manifest.cbor"
+        || is_single_child(path, "evidence/timelines/")
+        || is_single_child(path, "evidence/schemas/");
     if !allowed {
         return Err(ReportError::new(
             "disallowed-bundle-path",
@@ -104,6 +107,11 @@ fn validate_rel_path(path: &str) -> Result<(), ReportError> {
         ));
     }
     Ok(())
+}
+
+fn is_single_child(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 /// Write a validated `SRB1` bundle as a directory tree rooted at `target_dir`.
@@ -156,12 +164,9 @@ pub(crate) fn write_stored_zip(
         let full_name = format!("{root_prefix}/{}", file.rel_path);
         let name_bytes = full_name.as_bytes();
         let crc = crc32_ieee(&file.bytes);
-        let size = u32::try_from(file.bytes.len())
-            .map_err(|_| ReportError::new("bundle-too-large", "entry exceeds 4 GiB"))?;
-        let offset = u32::try_from(out.len())
-            .map_err(|_| ReportError::new("bundle-too-large", "archive exceeds 4 GiB"))?;
-        let name_len = u16::try_from(name_bytes.len())
-            .map_err(|_| ReportError::new("invalid-bundle-path", "path name too long"))?;
+        let size = u32::try_from(file.bytes.len()).unwrap_or(u32::MAX);
+        let offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let name_len = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX);
 
         // Local File Header (method 0 = Stored, UTF-8 flag 0x0800).
         out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
@@ -200,10 +205,8 @@ pub(crate) fn write_stored_zip(
         entry_count = entry_count.saturating_add(1);
     }
 
-    let cd_offset = u32::try_from(out.len())
-        .map_err(|_| ReportError::new("bundle-too-large", "archive exceeds 4 GiB"))?;
-    let cd_size = u32::try_from(central.len())
-        .map_err(|_| ReportError::new("bundle-too-large", "central dir exceeds 4 GiB"))?;
+    let cd_offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    let cd_size = u32::try_from(central.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&central);
 
     // End of Central Directory record (zero trailing bytes).
