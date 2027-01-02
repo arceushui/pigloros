@@ -1,7 +1,21 @@
 // Writing Scenario Rooms, Preferences and OptionSpecs, or pre-filling them from curated starter worlds.
 
-import { append, field, form, h, replace, rows, select } from "../dom.js";
-import { requests } from "../gateway.js";
+import { append, check, field, form, h, replace, rows, select } from "../dom.js";
+import {
+  MAX_USER_TEXT_BYTES,
+  authoringProblemNode,
+  clearBrowserToken,
+  decodeUploadedDocument,
+  loadBrowserToken,
+  renderDraftReview,
+  renderHostedDisclosure,
+  saveBrowserToken,
+  utf8ByteLength,
+  validHostedDisclosure,
+  validateDraftBundle,
+  validateUserText,
+} from "../authoring.js";
+import { authoring, requests } from "../gateway.js";
 import { bindTemplate } from "../starter-worlds/bind.js";
 import { listGallery, parseAndVerifyTemplate } from "../starter-worlds/templates.js";
 import {
@@ -414,6 +428,357 @@ function optionForm(ctx) {
   return { element, fill };
 }
 
+function authoringHelperSection(ctx, forms) {
+  const mode = ctx.session().mode_profile.mode;
+  const gatewayNetwork = ctx.session().mode_profile.network;
+  const body = h("div", { class: "authoring-body" });
+  const status = h("div", { class: "status", role: "status" });
+  const reviewHost = h("div", { class: "review-host" });
+  const turn = turns(ctx);
+
+  let helperSession = null;
+
+  const showAlert = (message) => {
+    replace(status, h("p", { role: "alert", class: "problem" }, h("span", { "aria-hidden": "true" }, "⚠ "), message));
+  };
+
+  const applyDraft = (bundle, optionIndex) => {
+    forms.room.fill(bundle.scenario_room_draft.descriptor, true);
+    forms.preference.fill(bundle.preference_draft, true);
+    forms.option.fill(bundle.option_spec_drafts[optionIndex] ?? bundle.option_spec_drafts[0], true);
+    replace(
+      status,
+      h(
+        "p",
+        { class: "state-line" },
+        provenanceBadge(bundle.source_kind),
+        " Loaded draft into the forms below. Nothing has been saved yet: review or edit every field and save each form.",
+      ),
+    );
+  };
+
+  const renderConnect = () => {
+    helperSession = null;
+    replace(reviewHost);
+    const codeInput = h("input", {
+      type: "text",
+      autocomplete: "off",
+      spellcheck: "false",
+    });
+    const connectButton = h(
+      "button",
+      {
+        type: "button",
+        onclick: async () => {
+          const code = codeInput.value.trim();
+          if (!code) {
+            showAlert("Enter the one-time bootstrap code shown by the local authoring helper.");
+            return;
+          }
+          const current = turn();
+          connectButton.setAttribute("aria-disabled", "true");
+          replace(status, h("p", { class: "hint" }, "Connecting to local authoring helper…"));
+          try {
+            const answer = await authoring.bootstrap(code);
+            if (!current()) {
+              return;
+            }
+            if (!answer.ok || typeof answer.data?.browser_token !== "string" || !answer.data.browser_token) {
+              replace(status, authoringProblemNode(answer));
+              return;
+            }
+            saveBrowserToken(answer.data.browser_token);
+            codeInput.value = "";
+            await refreshSession();
+          } finally {
+            connectButton.removeAttribute("aria-disabled");
+          }
+        },
+      },
+      "Connect helper",
+    );
+    replace(
+      body,
+      h(
+        "p",
+        { class: "hint" },
+        mode === "air-gapped"
+          ? "Air-Gapped mode: only a local loopback authoring server is permitted; hosted providers are unconditionally refused."
+          : "Connect the local authoring helper with its one-time terminal bootstrap code. Your browser token stays in sessionStorage for this origin only (never cookies).",
+      ),
+      field("Bootstrap code", codeInput),
+      connectButton,
+    );
+  };
+
+  const renderDraftForm = () => {
+    const provider = helperSession?.active_provider ?? "none";
+    const disconnectButton = h(
+      "button",
+      {
+        type: "button",
+        class: "quiet",
+        onclick: () => {
+          clearBrowserToken();
+          replace(status);
+          renderConnect();
+        },
+      },
+      "Disconnect helper",
+    );
+
+    if (
+      typeof helperSession?.actor_entity_id === "string" &&
+      helperSession.actor_entity_id !== "" &&
+      helperSession.actor_entity_id !== ctx.actor
+    ) {
+      replace(
+        body,
+        h(
+          "p",
+          { role: "alert", class: "problem" },
+          `Authoring helper session actor (${helperSession.actor_entity_id}) does not match the signed-in actor (${ctx.actor}).`,
+        ),
+        disconnectButton,
+      );
+      return;
+    }
+
+    if (provider === "none") {
+      replace(
+        body,
+        h(
+          "p",
+          { class: "unavailable" },
+          mode === "air-gapped"
+            ? "Unavailable (Air-Gapped — no local authoring server). Starter worlds and manual forms below remain available offline."
+            : "Natural-language authoring is unavailable (active_provider: none). Starter worlds and manual forms below remain available.",
+        ),
+        disconnectButton,
+      );
+      return;
+    }
+
+    if (provider !== "local_http" && provider !== "hosted_http") {
+      replace(
+        body,
+        h(
+          "p",
+          { role: "alert", class: "problem" },
+          `Unsupported authoring provider (${String(provider)}). Drafting is disabled.`,
+        ),
+        disconnectButton,
+      );
+      return;
+    }
+
+    if (provider === "hosted_http" && mode === "air-gapped") {
+      replace(
+        body,
+        h(
+          "p",
+          { role: "alert", class: "problem" },
+          "Hosted authoring is prohibited in Air-Gapped mode. Configure a local loopback authoring server, or use starter worlds and manual forms.",
+        ),
+        disconnectButton,
+      );
+      return;
+    }
+
+    let disclosure = null;
+    const ackCheckbox = h("input", { type: "checkbox" });
+    if (provider === "hosted_http") {
+      disclosure = validHostedDisclosure(helperSession?.hosted_disclosure);
+      if (disclosure === null) {
+        replace(
+          body,
+          h(
+            "p",
+            { role: "alert", class: "problem" },
+            "Hosted authoring provider metadata is incomplete; drafting is blocked until vendor_id, endpoint_origin, model_id, and vendor_terms_digest are present.",
+          ),
+          disconnectButton,
+        );
+        return;
+      }
+    }
+
+    const promptInput = h("textarea", {
+      rows: "5",
+      spellcheck: "true",
+      placeholder: "Describe the scenario, preferences, and options you want to explore…",
+    });
+    const counter = h("span", { class: "hint" }, `0 / ${MAX_USER_TEXT_BYTES} UTF-8 bytes`);
+    const updateCounter = () => {
+      const bytes = utf8ByteLength(promptInput.value);
+      counter.textContent = `${bytes} / ${MAX_USER_TEXT_BYTES} UTF-8 bytes`;
+    };
+    promptInput.addEventListener("input", updateCounter);
+
+    const fileInput = h("input", {
+      type: "file",
+      accept: ".txt,.md,.markdown,text/plain,text/markdown",
+    });
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files?.[0];
+      if (!file) {
+        return;
+      }
+      if (file.size > MAX_USER_TEXT_BYTES) {
+        showAlert(`The selected document is ${file.size} bytes, exceeding the ${MAX_USER_TEXT_BYTES}-byte limit.`);
+        fileInput.value = "";
+        return;
+      }
+      const buffer = await file.arrayBuffer();
+      const decoded = decodeUploadedDocument(file.name, buffer);
+      if (!decoded.ok) {
+        showAlert(decoded.message);
+        fileInput.value = "";
+        return;
+      }
+      promptInput.value = decoded.text;
+      updateCounter();
+      replace(status, h("p", { class: "hint" }, `Loaded "${file.name}" (${decoded.bytes} UTF-8 bytes).`));
+    });
+
+    const strictNoUrls = h("input", { type: "checkbox" });
+    const generateButton = h(
+      "button",
+      {
+        type: "button",
+        onclick: async () => {
+          if (generateButton.getAttribute("aria-disabled") === "true") {
+            return;
+          }
+          const checkedText = validateUserText(promptInput.value);
+          if (!checkedText.ok) {
+            showAlert(checkedText.message);
+            return;
+          }
+          if (provider === "hosted_http" && !ackCheckbox.checked) {
+            showAlert("Tick the hosted provider disclosure acknowledgement before generating a draft.");
+            return;
+          }
+          const token = loadBrowserToken();
+          if (!token) {
+            renderConnect();
+            return;
+          }
+          const payload = {
+            user_text: promptInput.value,
+            actor_entity_id: ctx.actor,
+            strict_no_urls: strictNoUrls.checked,
+            ...(provider === "hosted_http" && disclosure ? { hosted_disclosure_ack: disclosure } : {}),
+          };
+          const current = turn();
+          generateButton.setAttribute("aria-disabled", "true");
+          replace(status, h("p", { class: "hint" }, "Generating structured draft…"));
+          try {
+            const answer = await authoring.draft(token, payload);
+            if (!current()) {
+              return;
+            }
+            if (answer.status === 401) {
+              clearBrowserToken();
+              renderConnect();
+              replace(status, authoringProblemNode(answer));
+              return;
+            }
+            if (!answer.ok || answer.data === null) {
+              replace(status, authoringProblemNode(answer));
+              return;
+            }
+            const validated = validateDraftBundle(answer.data);
+            if (!validated.ok) {
+              showAlert(validated.message);
+              return;
+            }
+            replace(status, h("p", { class: "hint" }, "Draft validated. Review every generated field below before loading into forms."));
+            replace(
+              reviewHost,
+              renderDraftReview(validated.bundle, {
+                onApply: applyDraft,
+                onDiscard: () => {
+                  replace(reviewHost);
+                  replace(status, h("p", { class: "hint" }, "Draft discarded."));
+                },
+              }),
+            );
+          } finally {
+            generateButton.removeAttribute("aria-disabled");
+          }
+        },
+      },
+      "Generate draft",
+    );
+
+    replace(
+      body,
+      h(
+        "p",
+        { class: "state-line" },
+        h("span", { class: "badge", "data-provider": provider }, provider),
+        provider === "local_http"
+          ? " Local loopback authoring server active."
+          : " Hosted authoring provider active (requires disclosure acknowledgement below).",
+      ),
+      provider === "hosted_http" && disclosure && renderHostedDisclosure(disclosure, ackCheckbox, gatewayNetwork),
+      field("Plain-language prompt or document text", promptInput),
+      counter,
+      field("Load a UTF-8 .txt or .md file (max 64 KiB)", fileInput),
+      check("Reject any external URLs (strict_no_urls)", strictNoUrls),
+      h("div", {}, generateButton, disconnectButton),
+    );
+  };
+
+  const refreshSession = async () => {
+    const token = loadBrowserToken();
+    if (!token) {
+      renderConnect();
+      return;
+    }
+    const current = turn();
+    replace(status, h("p", { class: "hint" }, "Checking local authoring helper session…"));
+    const answer = await authoring.session(token);
+    if (!current()) {
+      return;
+    }
+    if (!answer.ok || answer.data === null) {
+      if (answer.status === 401 || answer.status === 403) {
+        clearBrowserToken();
+        renderConnect();
+      } else {
+        renderConnect();
+      }
+      replace(status, authoringProblemNode(answer));
+      return;
+    }
+    helperSession = answer.data;
+    replace(status);
+    renderDraftForm();
+  };
+
+  if (loadBrowserToken()) {
+    refreshSession();
+  } else {
+    renderConnect();
+  }
+
+  return h(
+    "section",
+    { class: "authoring-helper", "aria-label": "Natural-language authoring helper" },
+    h("h3", {}, "Natural-language and document authoring"),
+    h(
+      "p",
+      {},
+      "Draft a Scenario Room, Preference, and OptionSpecs from plain language or a UTF-8 text/Markdown note. Drafts are reviewed strictly from the validated schema AST and never saved until you submit the forms below.",
+    ),
+    body,
+    status,
+    reviewHost,
+  );
+}
+
 export function render(root, ctx) {
   const room = roomForm(ctx);
   const preference = preferenceForm(ctx);
@@ -424,6 +789,7 @@ export function render(root, ctx) {
     h("p", {}, "Each save makes a new revision. An earlier revision never changes."),
     contextFailure(ctx),
     starterWorldSection(ctx, { room, preference, option }),
+    authoringHelperSection(ctx, { room, preference, option }),
     room.element,
     preference.element,
     option.element,

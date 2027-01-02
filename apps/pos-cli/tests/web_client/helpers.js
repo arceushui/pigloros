@@ -28,7 +28,7 @@
   const control = (words, within) => () =>
     [...(scope(within)?.querySelectorAll("label") ?? [])]
       .filter((label) => clean(label.querySelector(".label, span")?.textContent ?? "") === words)
-      .map((label) => label.querySelector("input, select"))
+      .map((label) => label.querySelector("input, select, textarea"))
       .find((each) => each && shown(each));
 
   // What the page asked for, and how many of the answers it has read to their end.

@@ -15,6 +15,8 @@ pub mod signing;
 
 #[path = "web_client/answers.rs"]
 pub mod answers;
+#[path = "web_client/authoring_helper.rs"]
+mod authoring_helper;
 #[path = "web_client/cdp.rs"]
 pub mod cdp;
 #[path = "web_client/clean_room.rs"]
