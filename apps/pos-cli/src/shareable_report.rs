@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value as JsonValue};
 use ulid::Ulid;
@@ -220,7 +221,7 @@ pub(crate) fn export_snapshot(
     include_viewer: bool,
     redact_opts: RedactOptions,
 ) -> Result<JsonValue, ReportError> {
-    let bundle_ulid = Ulid::new();
+    let bundle_ulid = generate_bundle_ulid(&snapshot.preview);
     let bundle_id_bytes = bundle_ulid.to_bytes();
     let bundle_id_text = bundle_ulid.to_string();
 
@@ -316,6 +317,22 @@ pub(crate) fn export_snapshot(
         out_path,
         as_zip,
     )
+}
+
+fn generate_bundle_ulid(preview: &JsonValue) -> Ulid {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let mut seed = blake3::Hasher::new();
+    seed.update(&millis.to_be_bytes());
+    seed.update(&std::process::id().to_be_bytes());
+    seed.update(preview.to_string().as_bytes());
+    let hash = seed.finalize();
+    let b = hash.as_bytes();
+    let rand_u128 = u128::from_be_bytes([
+        0, 0, 0, 0, 0, 0, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+    ]);
+    Ulid::from_parts(millis, rand_u128)
 }
 
 fn is_preview_erased(
