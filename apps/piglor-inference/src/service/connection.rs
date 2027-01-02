@@ -79,7 +79,7 @@ impl<'a> ConnectionV1<'a> {
         }
     }
 
-    fn step(&mut self, received: &Receiver<EventV1>) -> Result<()> {
+    pub(super) fn step(&mut self, received: &Receiver<EventV1>) -> Result<()> {
         let limit = match self.waiting {
             Some(WaitingV1::Lock(_)) => LOCK_PAUSE,
             Some(WaitingV1::Look(until)) => until.saturating_duration_since(Instant::now()),
