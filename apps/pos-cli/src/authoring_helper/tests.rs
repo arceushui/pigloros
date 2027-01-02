@@ -1084,3 +1084,107 @@ fn cli_command_error_propagation() -> TestResult {
     .is_err());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn region_coverage_for_io_and_lock_error_paths() -> TestResult {
+    let dir = private_dir()?;
+    let dir_s = dir.path().to_str().ok_or("utf8")?;
+
+    // cli.rs: read_to_end EISDIR on directory, missing config in check-config, reconcile overflow.
+    assert!(handle_cli(&str_args(&["sanitize", dir_s])).is_err());
+    assert!(handle_cli(&str_args(&[
+        "check-config",
+        "/nonexistent/provider-secrets.toml"
+    ]))
+    .is_err());
+    handle_cli(&str_args(&[
+        "spend-check",
+        "--dir",
+        dir_s,
+        "--day",
+        "2027-01-02",
+        "--prompt-bytes",
+        "10",
+        "--max-output-tokens",
+        "10",
+        "--input-price",
+        "1000000",
+        "--output-price",
+        "1000000",
+        "--daily-cap",
+        "1000",
+        "--actual-micros",
+        "10",
+    ]))?;
+    assert!(handle_cli(&str_args(&[
+        "spend-check",
+        "--dir",
+        dir_s,
+        "--day",
+        "2027-01-02",
+        "--prompt-bytes",
+        "10",
+        "--max-output-tokens",
+        "10",
+        "--input-price",
+        "1000000",
+        "--output-price",
+        "1000000",
+        "--daily-cap",
+        "1000",
+        "--actual-micros",
+        "18446744073709551615",
+    ]))
+    .is_err());
+
+    // config.rs: missing file_name (path ending in ..) and missing parent directory.
+    assert_code(
+        load_provider_secrets(Path::new("/tmp/..")),
+        "invalid-provider-config",
+    );
+    assert_code(
+        load_provider_secrets(&dir.path().join("no-such-dir/provider-secrets.toml")),
+        "invalid-provider-config",
+    );
+
+    // spend_ledger.rs: corrupt JSON on reserve (with_locked_state), bad utc_day on disk,
+    // symlink at lock file, and symlink at temp file.
+    let bad_json_dir = private_dir()?;
+    let ledger_file = bad_json_dir.path().join("authoring-spend-ledger.json");
+    fs::write(&ledger_file, b"{corrupt")?;
+    fs::set_permissions(&ledger_file, fs::Permissions::from_mode(0o600))?;
+    assert_code(
+        SpendLedger::new(bad_json_dir.path()).reserve("2027-01-02", 1, 100),
+        "ledger-corrupt",
+    );
+    fs::write(
+        &ledger_file,
+        br#"{"schema_version":1,"utc_day":"bad","spent_usd_micros":0,"reserved_usd_micros":0}"#,
+    )?;
+    assert_code(
+        SpendLedger::new(bad_json_dir.path()).read_state(),
+        "invalid-utc-day",
+    );
+
+    let sym_lock_dir = private_dir()?;
+    symlink(
+        "/dev/null",
+        sym_lock_dir.path().join("authoring-spend-ledger.lock"),
+    )?;
+    assert_code(
+        SpendLedger::new(sym_lock_dir.path()).read_state(),
+        "ledger-corrupt",
+    );
+
+    let sym_tmp_dir = private_dir()?;
+    symlink(
+        "/dev/null",
+        sym_tmp_dir.path().join("authoring-spend-ledger.json.tmp"),
+    )?;
+    assert_code(
+        SpendLedger::new(sym_tmp_dir.path()).reserve("2027-01-02", 1, 100),
+        "ledger-corrupt",
+    );
+    Ok(())
+}
