@@ -222,15 +222,15 @@ pub(crate) fn write_stored_zip(
             format!("zip archive exceeds {MAX_BUNDLE_BYTES} bytes"),
         ));
     }
-    if let Some(parent) = zip_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| {
-            ReportError::new(
-                "io-error",
-                format!("cannot create zip parent {}: {err}", parent.display()),
-            )
-        })?;
+    if let Some(parent) = zip_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                ReportError::new(
+                    "io-error",
+                    format!("cannot create zip parent {}: {err}", parent.display()),
+                )
+            })?;
+        }
     }
     fs::write(zip_path, &out).map_err(|err| {
         ReportError::new(
