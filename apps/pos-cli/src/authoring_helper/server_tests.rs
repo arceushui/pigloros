@@ -779,7 +779,7 @@ fn cli_serve_router_and_web_authoring_helper_addr_parsing() -> TestResult {
     assert!(tok.is_file());
 
     // Invalid ULID actor fails closed.
-    let mut bad_actor = args.clone();
+    let mut bad_actor = args;
     bad_actor[3] = "not-a-ulid".to_string();
     assert!(super::cli::build_serve_router(&bad_actor).is_err());
 
@@ -907,7 +907,7 @@ fn server_helpers_date_ulid_authority_constant_time_and_status_codes() -> TestRe
 #[tokio::test]
 async fn gateway_client_error_paths_and_context_summary() -> TestResult {
     // Verify authoring_context_summary contains real context, not empty or garbage.
-    let gw_addr = spawn_mock_gateway("local", "none").await?;
+    let gw_addr = spawn_mock_gateway("local", "denied").await?;
     let client = ReadOnlyGatewayClient::new(gw_addr)?;
     let snap = client.fetch_snapshot(SAMPLE_ACTOR).await?;
     let summary = snap.authoring_context_summary();
