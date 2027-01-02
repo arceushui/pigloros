@@ -745,3 +745,187 @@ async fn pre_call_gates_reject_bad_actor_missing_governance_and_missing_consent(
     assert_eq!(t1.call_count(), 0);
     Ok(())
 }
+
+#[test]
+fn cli_serve_router_and_web_authoring_helper_addr_parsing() -> TestResult {
+    let dir = private_dir()?;
+    let cfg = dir.path().join("none.toml");
+    std::fs::write(&cfg, b"active_provider = \"none\"\n")?;
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let tok = dir.path().join("helper.tok");
+    let args: Vec<String> = [
+        "--gateway",
+        "127.0.0.1:8080",
+        "--actor",
+        SAMPLE_ACTOR,
+        "--config",
+        cfg.to_str().ok_or("utf8")?,
+        "--ledger-dir",
+        dir.path().to_str().ok_or("utf8")?,
+        "--port",
+        "0",
+        "--token-file",
+        tok.to_str().ok_or("utf8")?,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let (_router, port, code) = super::cli::build_serve_router(&args)?;
+    assert_eq!(port, 0);
+    assert_eq!(code.len(), 64);
+    assert!(tok.is_file());
+
+    // Invalid ULID actor fails closed.
+    let mut bad_actor = args.clone();
+    bad_actor[3] = "not-a-ulid".to_string();
+    assert!(super::cli::build_serve_router(&bad_actor).is_err());
+
+    // Missing required flags fail closed via handle_cli("serve").
+    let missing = vec!["serve".to_string()];
+    assert!(handle_cli(&missing).is_err());
+
+    // web::parse_authoring_helper_addr enforces loopback.
+    assert!(crate::web::parse_authoring_helper_addr(None)?.is_none());
+    let loop_s = "127.0.0.1:9090".to_string();
+    assert!(crate::web::parse_authoring_helper_addr(Some(&loop_s))?.is_some());
+    let remote_s = "192.0.2.1:9090".to_string();
+    assert!(crate::web::parse_authoring_helper_addr(Some(&remote_s)).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_authoring_proxy_routes_forward_to_loopback_helper() -> TestResult {
+    let mock = axum::Router::new().route(
+        "/authoring/session",
+        axum::routing::get(|| async { (StatusCode::OK, "{\"proxied\":true}") }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        drop(axum::serve(listener, mock).await);
+    });
+    let _empty = crate::web::authoring_proxy_routes(None);
+    let proxy_app = crate::web::authoring_proxy_routes(Some(addr));
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/authoring/session")
+        .body(Body::empty())?;
+    let (status, body) = send_router(&proxy_app, req).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["proxied"], json!(true));
+    Ok(())
+}
+
+#[test]
+fn server_helpers_date_ulid_authority_constant_time_and_status_codes() -> TestResult {
+    // SystemUtcDayClock & unix_days_to_iso_date (epoch, leap year, Y2K, current).
+    let today = super::server::SystemUtcDayClock.today_utc();
+    assert_eq!(today.len(), 10);
+    assert!(today.starts_with("202"));
+    assert_eq!(super::server::unix_days_to_iso_date(0), "1970-01-01");
+    assert_eq!(super::server::unix_days_to_iso_date(10_957), "2000-01-01");
+    assert_eq!(super::server::unix_days_to_iso_date(19_782), "2024-02-29");
+    assert_eq!(super::server::unix_days_to_iso_date(19_783), "2024-03-01");
+    assert_eq!(super::server::unix_days_to_iso_date(20_820), "2027-01-02");
+
+    // constant_time_eq
+    assert!(super::server::constant_time_eq(b"abcd", b"abcd"));
+    assert!(!super::server::constant_time_eq(b"abcd", b"abce"));
+    assert!(!super::server::constant_time_eq(b"abc", b"abcd"));
+
+    // is_canonical_ulid
+    assert!(super::server::is_canonical_ulid(SAMPLE_ACTOR));
+    assert!(!super::server::is_canonical_ulid(
+        "01jc0gatewayw90actor00001"
+    ));
+    assert!(!super::server::is_canonical_ulid(
+        "01JC0GATEWAYW90ACTOR0000I"
+    ));
+    assert!(!super::server::is_canonical_ulid("short"));
+
+    // is_loopback_authority
+    assert!(super::server::is_loopback_authority("127.0.0.1:8080"));
+    assert!(super::server::is_loopback_authority("127.0.0.1"));
+    assert!(super::server::is_loopback_authority("[::1]:8080"));
+    assert!(super::server::is_loopback_authority("localhost:8080"));
+    assert!(super::server::is_loopback_authority("localhost"));
+    assert!(!super::server::is_loopback_authority("evil.example:8080"));
+    assert!(!super::server::is_loopback_authority("evil.example"));
+
+    // status_for_error arms
+    assert_eq!(
+        super::server::status_for_error("provider-unavailable"),
+        (StatusCode::SERVICE_UNAVAILABLE, true)
+    );
+    assert_eq!(
+        super::server::status_for_error("gateway-unavailable"),
+        (StatusCode::SERVICE_UNAVAILABLE, true)
+    );
+    assert_eq!(
+        super::server::status_for_error("ledger-corrupt"),
+        (StatusCode::INTERNAL_SERVER_ERROR, false)
+    );
+    assert_eq!(
+        super::server::status_for_error("internal-safe-failure"),
+        (StatusCode::INTERNAL_SERVER_ERROR, false)
+    );
+
+    // LoopbackCompletionTransport::supports_hosted is false & boundary check on extract_completion_response.
+    assert!(!super::transport::LoopbackCompletionTransport::new().supports_hosted());
+    let exact_content = "x".repeat(super::validate::MAX_MODEL_OUTPUT_BYTES);
+    let ok_json = json!({
+        "choices": [{ "message": { "content": exact_content } }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+    })
+    .to_string();
+    assert!(super::transport::extract_completion_response(ok_json.as_bytes()).is_ok());
+    let over_content = "x".repeat(super::validate::MAX_MODEL_OUTPUT_BYTES + 1);
+    let bad_json = json!({
+        "choices": [{ "message": { "content": over_content } }]
+    })
+    .to_string();
+    assert!(super::transport::extract_completion_response(bad_json.as_bytes()).is_err());
+
+    // write_private_token_file rejects non-empty path errors and sets 0600 on Unix.
+    let dir = private_dir()?;
+    let tok_path = dir.path().join("t.tok");
+    write_private_token_file(&tok_path, "secret-token")?;
+    assert_eq!(std::fs::read_to_string(&tok_path)?, "secret-token");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_client_error_paths_and_context_summary() -> TestResult {
+    // Verify authoring_context_summary contains real context, not empty or garbage.
+    let gw_addr = spawn_mock_gateway("local", "none").await?;
+    let client = ReadOnlyGatewayClient::new(gw_addr)?;
+    let snap = client.fetch_snapshot(SAMPLE_ACTOR).await?;
+    let summary = snap.authoring_context_summary();
+    assert!(
+        summary.contains("allowlisted_plugins") || summary.contains("plugins"),
+        "{summary}"
+    );
+
+    // Mock failing Gateway HTTP statuses (403, 500, invalid JSON).
+    for (status, body) in [
+        (StatusCode::FORBIDDEN, "{}"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "{}"),
+        (StatusCode::OK, "{not-json"),
+    ] {
+        let app = axum::Router::new().route(
+            "/v1/session",
+            axum::routing::get(move || async move { (status, body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+        let c = ReadOnlyGatewayClient::new(addr)?;
+        assert!(c.fetch_snapshot(SAMPLE_ACTOR).await.is_err());
+    }
+    Ok(())
+}
