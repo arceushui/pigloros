@@ -444,7 +444,7 @@ fn valid_zip_bundle_enforces_wrapper_ulid_and_entrypoint_errors() {
         .map(|(k, v, m)| (k.as_str(), v.as_slice(), *m))
         .collect();
     let zip_bytes = build_stored_zip(&zip_refs);
-    let zip_res = verify_shareable_report_zip(
+    let zip_verdict = verify_shareable_report_zip(
         &zip_bytes,
         &ShareableReportVerifyOptions {
             expected_evidence_digest: Some(ev_digest),
@@ -452,8 +452,8 @@ fn valid_zip_bundle_enforces_wrapper_ulid_and_entrypoint_errors() {
             ..ShareableReportVerifyOptions::default()
         },
     );
-    assert_eq!(zip_res.evidence_integrity, CheckVerdict::Pass);
-    assert_eq!(zip_res.viewer_integrity, CheckVerdict::Pass);
+    assert_eq!(zip_verdict.evidence_integrity, CheckVerdict::Pass);
+    assert_eq!(zip_verdict.viewer_integrity, CheckVerdict::Pass);
 
     // Mismatched wrapper prefix fails with wrapper-dir-mismatch.
     let bad_entries: Vec<(String, &[u8])> = bundle
@@ -474,6 +474,7 @@ fn valid_zip_bundle_enforces_wrapper_ulid_and_entrypoint_errors() {
     ));
 
     // Error paths on dir and zip entrypoints.
+    let tmp = TempDir::new("zip-err");
     let missing_dir_verdict = verify_shareable_report_dir(
         &tmp.path().join("does-not-exist"),
         &ShareableReportVerifyOptions::default(),
