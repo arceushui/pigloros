@@ -58,6 +58,7 @@ mod release_table;
 mod report_attestation;
 pub mod run_evidence_archive;
 mod sandbox_provider_contract;
+pub mod shareable_report;
 // Public module reachability keeps the crate-only helpers here compatible with
 // both `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
 #[doc(hidden)]
