@@ -1,12 +1,14 @@
 //! Person keys, and what the deletion log says of an erasure request.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pos_core::fork_authentication::principal_digest_v1;
 use pos_core::{
     local_erasure_id_v1, EntityId, ErasureReferenceV1, ErasureScopeV1, Hash,
-    ResidentErasureClassV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentRoleV1,
+    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyRowV1, ResidentKeyStateV1, ResidentRoleV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, WallTime,
 };
 use pos_crypto::resident::key_file::ResidentDeletionV1;
 use pos_resident_keys::ResidentKeyErrorV1;
@@ -84,21 +86,34 @@ impl Gateway {
     }
 }
 
-/// The rows of the Gateway's active keys, none if the store didn't answer.
-async fn active_keys(store: &StoreExecutor) -> Option<Vec<ResidentKeyRowV1>> {
-    in_executor(store, |rows| {
-        rows.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)
-    })
-    .await
+/// The id of the person's active key, none inside if they have none. None
+/// outside while an erasure holds the person's subject, or if the host didn't
+/// answer.
+async fn active_person_key(store: &StoreExecutor, person: EntityId) -> Option<Option<[u8; 16]>> {
+    store
+        .run_on_host(move |host| {
+            host.command_sender()
+                .and_then(|mut sender| sender.active_resident_person_key(person))
+                .ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .map(|found| found.map(|(key_id, _)| key_id))
 }
 
-/// The id of the person's key among `rows`.
-fn key_of(rows: &[ResidentKeyRowV1], person: EntityId) -> Option<[u8; 16]> {
-    rows.iter()
-        .find(|row| {
-            matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { person: of, .. } if of == person)
+/// Whether the key step of this erasure will take a person key with it, and
+/// so write the erasure's log entry.
+fn takes_a_key(rows: &[ResidentKeyRowV1], erasure: ResidentErasureIdentityV1) -> bool {
+    erasure.class == ResidentErasureClassV1::PrivateSubjectData
+        && rows.iter().any(|row| {
+            row.state != ResidentKeyStateV1::Destroyed
+                && matches!(
+                    row.assignment,
+                    ResidentKeyAssignmentV1::PersonData { person, .. } if person == erasure.person
+                )
         })
-        .map(|row| row.key_id)
 }
 
 impl ResidentKeysV1 {
@@ -117,11 +132,10 @@ impl ResidentKeysV1 {
         store: &StoreExecutor,
         person: EntityId,
     ) -> Option<[u8; 16]> {
-        let active = active_keys(store).await?;
-        if let Some(key_id) = key_of(&active, person) {
-            return self.hand_out(key_id).await;
+        match active_person_key(store, person).await? {
+            Some(key_id) => self.hand_out(key_id).await,
+            None => self.assign_or_take(store, person).await,
         }
-        self.assign_or_take(store, person).await
     }
 
     /// A key assigned to the person now, or else the one that a request
@@ -135,9 +149,7 @@ impl ResidentKeysV1 {
         if assigned.is_some() {
             return assigned;
         }
-        let key_id = active_keys(store)
-            .await
-            .and_then(|active| key_of(&active, person))?;
+        let key_id = active_person_key(store, person).await??;
         self.hand_out(key_id).await
     }
 
@@ -191,6 +203,75 @@ impl ResidentKeysV1 {
         let row = in_executor(store, move |rows| rows.resident_key(key_id)).await;
         if matches!(row, Some(None)) {
             self.lock().holder.give_back(key_id);
+        }
+    }
+
+    /// Write the log entry of each frozen erasure that has none and takes no
+    /// person key with it. A store that doesn't answer is asked again at the
+    /// next wake.
+    pub(super) async fn log_keyless_erasures(self: &Arc<Self>, store: &StoreExecutor) {
+        let query = ResidentStartQueryV1 {
+            holder: ResidentHolderV1::Gateway,
+            log_grants: Vec::new(),
+            principal_grant: None,
+        };
+        let facts = in_executor(store, move |rows| rows.resident_start_facts(&query)).await;
+        if let Some(facts) = facts {
+            self.on_file(move |keys| keys.log_keyless(&facts)).await;
+        }
+    }
+
+    /// An entry that the log has already, which waits for its copy, isn't
+    /// written again. A log without room is tried again only after another
+    /// write of the key file.
+    pub(super) fn log_keyless(&self, facts: &ResidentStartFactsV1) {
+        let mut running = self.lock();
+        if running.log_full_at == Some(running.holder.writes()) {
+            return;
+        }
+        let told: BTreeSet<ErasureReferenceV1> = running
+            .holder
+            .log()
+            .iter()
+            .filter_map(|entry| match entry.deletion {
+                ResidentDeletionV1::Erasure { request_digest, .. } => Some(request_digest),
+                _ => None,
+            })
+            .collect();
+        let waiting: Vec<_> = facts
+            .erasures
+            .iter()
+            .filter(|erasure| {
+                !erasure.logged
+                    && !told.contains(&erasure.identity.request)
+                    && !takes_a_key(&facts.keys, erasure.identity)
+            })
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        self.remove_status();
+        let now = WallTime::now();
+        for erasure in waiting {
+            let identity = erasure.identity;
+            let deletion = ResidentDeletionV1::Erasure {
+                person: identity.person,
+                key_ids: Vec::new(),
+                erasure_id: identity.erasure_id,
+                request_digest: identity.request,
+                class: identity.class,
+            };
+            match running
+                .holder
+                .destroy(deletion, erasure.time.unwrap_or(now), now)
+            {
+                Ok(note) => running.notes.extend(note),
+                Err(error) => {
+                    running.log_full_at = (error == ResidentKeyErrorV1::DeletionDoesNotFit)
+                        .then(|| running.holder.writes());
+                    return;
+                }
+            }
         }
     }
 

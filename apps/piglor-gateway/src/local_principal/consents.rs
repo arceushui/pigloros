@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use pos_core::{
     CanonicalBytes, ConsentGrantAppendV1, ConsentGrantPolicyV1, CoreError, EntityId, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyStateV1, ResidentRoleV1, Seq, TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1,
+    KeyRegistrationV1, KeyRegistryStateV1, ResidentRoleV1, Seq, TimelineEventEnvelopeInputV1,
+    TimelineEventEnvelopeV1,
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_plaintext, ConsentGrantPayloadV1,
@@ -37,7 +37,7 @@ use crate::gateway_signer::{
 };
 use crate::resident_keys::served_credential_name;
 use crate::resident_service::{
-    in_host_store, notes_a_key_file, ResidentPathsV1, ResidentPlaceRunnerV1, ResidentServeErrorV1,
+    notes_a_key_file, ResidentPathsV1, ResidentPlaceRunnerV1, ResidentServeErrorV1,
     ResidentSourceV1,
 };
 use crate::startup::erasure_host_failure;
@@ -395,23 +395,15 @@ fn register_signer(
         })
 }
 
-/// The id and epoch of `person`'s active person key, if they have one.
+/// The id and epoch of `person`'s active person key, if they have one. None
+/// is read while an erasure holds the person's subject.
 fn active_person_key(
     host: &mut ErasureExecutionHostV1,
     person: EntityId,
 ) -> io::Result<Option<([u8; 16], u64)>> {
-    in_host_store(host, |rows| {
-        rows.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)
-    })
-    .map_err(io::Error::other)
-    .map(|rows| {
-        rows.iter().find_map(|row| match row.assignment {
-            ResidentKeyAssignmentV1::PersonData { person: of, epoch } if of == person => {
-                Some((row.key_id, epoch))
-            }
-            _ => None,
-        })
-    })
+    host.command_sender()
+        .and_then(|mut sender| sender.active_resident_person_key(person))
+        .map_err(erasure_host_failure)
 }
 
 /// The person key of `person`, assigned now if they have none, and marked as

@@ -156,6 +156,7 @@ pub(super) const fn refusal_of(
 impl ResidentKeysV1 {
     async fn look_after(self: &Arc<Self>, store: &StoreExecutor, worker: &Notify) {
         self.tidy(store).await;
+        self.log_keyless_erasures(store).await;
         self.note_files(store).await;
         self.end_repeats(store, worker).await;
         self.read_admissions(store).await;

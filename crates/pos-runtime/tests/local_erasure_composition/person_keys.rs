@@ -229,6 +229,14 @@ fn assigned(
     ))
 }
 
+/// What the host answers when asked for the active person key of `person`.
+fn active(
+    host: &mut ErasureExecutionHostV1,
+    person: EntityId,
+) -> TestResult<Result<Option<([u8; 16], u64)>, ErasureHostErrorV1>> {
+    Ok(host.command_sender()?.active_resident_person_key(person))
+}
+
 /// A frozen erasure holds its subject until its receipt, also once the key is
 /// destroyed. Another subject is free.
 #[test]
@@ -243,7 +251,13 @@ fn a_held_subject_is_assigned_no_person_key() -> TestResult {
         Err(ErasureHostErrorV1::Conflict)
     );
     assert_eq!(states(&path)?, [(1, Destroyed)]);
+    assert_eq!(
+        active(&mut host, actor())?,
+        Err(ErasureHostErrorV1::Conflict)
+    );
+    assert_eq!(active(&mut host, other_actor())?, Ok(None));
     assert_eq!(assigned(&mut host, 0x7d, other_actor())?, Ok(()));
+    assert_eq!(active(&mut host, other_actor())?, Ok(Some(([0x7d; 16], 1))));
     // The store refuses a second key of a person, and the host says so.
     assert_eq!(
         assigned(&mut host, 0x7e, other_actor())?,

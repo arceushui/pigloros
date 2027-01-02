@@ -146,7 +146,7 @@ pub(super) fn key_config(
 }
 
 /// One step on the resident key rows of the host's store.
-pub(crate) fn in_host_store<T>(
+pub(super) fn in_host_store<T>(
     host: &mut ErasureExecutionHostV1,
     mut step: impl FnMut(&mut dyn ResidentKeyStorePortV1) -> Result<T, ResidentKeyStoreErrorV1>,
 ) -> Result<T, ResidentServeErrorV1> {
@@ -378,6 +378,7 @@ fn apply_plan(
         repeats: repeats.into_iter().collect(),
         askable: plan.askable,
         erasures_refused: None,
+        log_full_at: None,
     };
     Ok((running, done.record))
 }

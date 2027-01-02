@@ -27,7 +27,8 @@ use pos_core::{
     ResidentKeyAssignmentV1, ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1,
     ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
     ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
-    ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1, TimelineId, WallTime,
+    ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1, ResidentStartFactsV1,
+    ResidentStoredErasureV1, TimelineId, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::authorization::resident_log_entry_authorization;
@@ -525,7 +526,7 @@ impl Host {
             serving.stop().await
         };
         stopped?;
-        // The next start logs the erasure, which destroyed no key.
+        // The erasure destroyed no key. A start logs it, if serving didn't.
         let logged = {
             let serving = self.serve()?;
             serving.stop().await
@@ -896,24 +897,194 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
     Ok(())
 }
 
-/// An erasure that takes no key out of the key file has no log entry before
-/// the next start, so it isn't shown as final until then.
+/// An erasure that takes no key out of the key file has its log entry without
+/// a restart, and so becomes final.
 #[tokio::test]
-async fn an_erasure_without_a_key_is_final_after_the_next_start() -> TestResult {
+async fn an_erasure_without_a_key_is_final_without_a_restart() -> TestResult {
     let host = Host::new()?;
-    let receipt = {
+    let stopped = {
         let serving = host.serve()?;
         let receipt = serving.erase("consented-shared-data").await?;
         serving.receipted(&receipt).await?;
-        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
-        serving.stop().await.map(|()| receipt)
-    };
-    let receipt = receipt?;
-    let stopped = {
-        let serving = host.serve()?;
         eventually!(
             "the deletion never became final",
             serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A frozen erasure that the log doesn't tell of.
+fn unlogged(
+    number: u8,
+    person: EntityId,
+    class: ResidentErasureClassV1,
+) -> ResidentStoredErasureV1 {
+    ResidentStoredErasureV1 {
+        identity: ResidentErasureIdentityV1 {
+            request: ErasureReferenceV1::from_digest([number; 32]),
+            erasure_id: Ulid::from_bytes([number; 16]),
+            person,
+            class,
+        },
+        time: None,
+        receipt: false,
+        logged: false,
+    }
+}
+
+/// What a store with these keys and erasures would say.
+fn facts_of(
+    keys: Vec<ResidentKeyRowV1>,
+    erasures: Vec<ResidentStoredErasureV1>,
+) -> ResidentStartFactsV1 {
+    ResidentStartFactsV1 {
+        keys,
+        person_records: Vec::new(),
+        files: Vec::new(),
+        erasures,
+        ended_grants: Vec::new(),
+        retentions: Vec::new(),
+        log_grants: Vec::new(),
+        withdrawn: Vec::new(),
+        repeats: Vec::new(),
+        highest_time: None,
+        principal_actors: Vec::new(),
+    }
+}
+
+/// The requests that the key file's log tells of, one per entry, in order.
+fn logged_requests(host: &Host) -> TestResult<Vec<u8>> {
+    Ok(host
+        .key_file()?
+        .shared
+        .log
+        .iter()
+        .filter_map(|entry| match entry.deletion {
+            ResidentDeletionV1::Erasure { request_digest, .. } => Some(request_digest.digest()[0]),
+            _ => None,
+        })
+        .collect())
+}
+
+/// An erasure has an entry of its own only where no key step will write one,
+/// and only once.
+#[tokio::test]
+async fn only_an_erasure_that_takes_no_key_is_logged_without_one() -> TestResult {
+    use ResidentErasureClassV1::{ConsentedSharedData, PrivateSubjectData};
+
+    let host = Host::new()?;
+    let key_id = {
+        let serving = host.serve()?;
+        let key_id = serving.person_key(actor()?).await?;
+        serving.stop().await.map(|()| key_id)
+    };
+    let key_id = key_id?;
+    let (mut bound, source) = host.bound_source()?;
+    let keys = source.hold(&mut bound)?.ok_or("no resident keys")?;
+    let row = in_host_store(&mut bound, |store| store.resident_key(key_id))?.ok_or("no row")?;
+    let destroyed = ResidentKeyRowV1 {
+        state: ResidentKeyStateV1::Destroyed,
+        ..row
+    };
+    let (person, other) = (actor()?, other_actor()?);
+
+    // The key step of this one takes the person's key and logs it.
+    let taking = facts_of(vec![row], vec![unlogged(1, person, PrivateSubjectData)]);
+    keys.log_keyless(&taking);
+    assert_eq!(logged_requests(&host)?, Vec::<u8>::new());
+
+    // These take no key: another class, another person, a key that is gone.
+    let told = ResidentStoredErasureV1 {
+        logged: true,
+        ..unlogged(5, person, ConsentedSharedData)
+    };
+    let without = facts_of(
+        vec![row],
+        vec![
+            unlogged(2, person, ConsentedSharedData),
+            unlogged(3, other, PrivateSubjectData),
+            told,
+        ],
+    );
+    keys.log_keyless(&without);
+    let gone = facts_of(
+        vec![destroyed],
+        vec![unlogged(4, person, PrivateSubjectData)],
+    );
+    keys.log_keyless(&gone);
+    assert_eq!(logged_requests(&host)?, [2, 3, 4]);
+
+    // What the log tells of already is not written again.
+    let status = host.paths().status_file;
+    fs::write(&status, "kept")?;
+    keys.log_keyless(&without);
+    assert!(status.exists());
+    assert_eq!(logged_requests(&host)?, [2, 3, 4]);
+    Ok(())
+}
+
+/// A log without room for an erasure without a key is tried again only after
+/// another write of the key file.
+#[tokio::test]
+async fn a_full_log_is_not_asked_again_before_the_next_write() -> TestResult {
+    let host = Host::new()?;
+    host.serve()?.stop().await?;
+    host.log(ResidentDeletionV1::RetentionEnded {
+        room: actor()?,
+        key_ids: (1..=3_500_000_u32)
+            .map(|index| u128::from(index).to_be_bytes())
+            .collect(),
+    })?;
+    let (mut bound, source) = host.bound_source()?;
+    let keys = source.hold(&mut bound)?.ok_or("no resident keys")?;
+    let facts = facts_of(
+        Vec::new(),
+        vec![unlogged(
+            2,
+            actor()?,
+            ResidentErasureClassV1::ConsentedSharedData,
+        )],
+    );
+
+    keys.log_keyless(&facts);
+    assert_eq!(logged_requests(&host)?, Vec::<u8>::new());
+    let status = host.paths().status_file;
+    fs::write(&status, "kept")?;
+    keys.log_keyless(&facts);
+    assert!(status.exists());
+    Ok(())
+}
+
+/// A held subject's key is not handed out again either.
+#[tokio::test]
+async fn a_held_subject_is_handed_no_key_that_they_have() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let key_id = serving.person_key(actor()?).await?;
+    let Serving {
+        gateway,
+        driver,
+        app,
+    } = serving;
+    driver.stop().await;
+    // Nothing drives the request now, so the key stays.
+    let stopped = {
+        let serving = Serving {
+            driver: LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default()),
+            gateway,
+            app,
+        };
+        serving.erase("private-subject-data").await?;
+        assert_eq!(
+            serving.gateway.resident_person_key(actor()?).await,
+            Err(ResidentPersonKeyErrorV1::Unavailable)
+        );
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::Active)
         );
         serving.stop().await
     };
@@ -1080,7 +1251,7 @@ async fn a_restored_copy_keeps_its_deletions_final() -> TestResult {
     };
     let later = later?;
 
-    // The next start logs it, and no copy holds that entry yet.
+    // It is logged by now, and no copy holds that entry yet.
     let stopped = {
         let serving = host.serve_with(lose_every_job())?;
         assert_eq!(serving.erasure(&later).await?["deletion_final"], false);

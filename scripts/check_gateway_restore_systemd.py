@@ -529,14 +529,24 @@ def with_resident_keys(gateway: Gateway, binary: str) -> tuple[str, str]:
     backup = back_up()
     gateway.start()
 
-    # No Gateway start since the erasure, and the actor has no person key.
-    unrecorded = gateway.erase("not-yet-recorded")
+    # The actor has no person key, so no key step records this erasure. The
+    # Gateway records it while it serves, and no restart is needed.
+    keyless = gateway.erase("without-a-key")
+    gateway.final(keyless)
     gateway.stop()
     restore(gateway, backup, record=False)
     gateway.start()
-    gateway.answer(404, "GET", unrecorded)
-    gateway.answer(200, "GET", "/v1/session")
-    check(to_repeat() == "0", "an unrecorded erasure was asked for")
+    gateway.answer(404, "GET", keyless)
+    code = gateway.answer(503, "GET", "/v1/session")["code"]
+    check(code == "erasure-repeat-required", f"the session is {code}")
+    check(to_repeat() == "1", "status doesn't count the erasure to repeat")
+    gateway.erase("without-a-key-again")
+    gateway.opens()
+    for _ in range(60):
+        if to_repeat() == "0":
+            break
+        time.sleep(1)
+    check(to_repeat() == "0", "status still counts a repeated erasure")
 
     events = gateway.timeline("kept")
     status_beside_the_gateway(gateway, events)

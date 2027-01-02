@@ -54,9 +54,9 @@ use pos_core::{
     LocalErasureArtifactDispositionV1, LocalErasureAuthorizationV1, LocalErasureCacheGenerationV1,
     LocalErasureGatewayRevisionsV1, LocalErasureNegativeResultV1, LocalErasureOwnerResultV1,
     LocalErasureRedactionV1, LocalErasureReplicaPurgeV1, LocalOwnerEffectV1,
-    LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, ResidentKeyFilePortV1,
-    ResidentPersonKeyRemovalV1, TimelineId, EXPORT_SEALS_PER_SUBJECT_MAX_V1,
-    GATEWAY_REVISION_ERASURE_MAX_V1,
+    LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyStateV1, ResidentPersonKeyRemovalV1,
+    TimelineId, EXPORT_SEALS_PER_SUBJECT_MAX_V1, GATEWAY_REVISION_ERASURE_MAX_V1,
 };
 
 use super::{
@@ -326,6 +326,38 @@ impl ErasureCommandSenderV1<'_> {
                 assigned
                     .map(drop)
                     .map_err(|_| ErasureHostErrorV1::AdapterFailure)
+            })
+    }
+
+    /// The id and epoch of `actor`'s active person key, if they have one,
+    /// unless an erasure holds the actor's subject.
+    ///
+    /// One command asks about the subject and reads the key, so no erasure
+    /// freezes in between.
+    ///
+    /// # Errors
+    /// [`ErasureHostErrorV1::Conflict`] while an erasure holds the subject,
+    /// [`ErasureHostErrorV1::AdapterFailure`] when the store can't be read,
+    /// the payload-free error of an authority view that cannot be built, and
+    /// the errors of [`Self::with_resident_key_store`].
+    pub fn active_resident_person_key(
+        &mut self,
+        actor: EntityId,
+    ) -> Result<Option<([u8; 16], u64)>, ErasureHostErrorV1> {
+        self.refuse_held_subject(actor)
+            .and_then(|()| {
+                self.with_resident_key_store(|store| {
+                    store.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)
+                })
+            })
+            .and_then(|read| read.map_err(|_| ErasureHostErrorV1::AdapterFailure))
+            .map(|rows| {
+                rows.iter().find_map(|row| match row.assignment {
+                    ResidentKeyAssignmentV1::PersonData { person, epoch } if person == actor => {
+                        Some((row.key_id, epoch))
+                    }
+                    _ => None,
+                })
             })
     }
 

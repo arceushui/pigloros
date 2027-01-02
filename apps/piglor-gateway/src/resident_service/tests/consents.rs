@@ -920,7 +920,7 @@ async fn a_repeat_that_nobody_here_can_ask_for_lets_the_run_record_the_grants() 
         stop(&host, serving).await
     };
     stopped?;
-    // The next start logs the erasure.
+    // A start logs the erasure, if serving didn't.
     stop(&host, host.serve()?).await?;
     host.put_back(&backup)?;
     let mut file = host.key_file()?;

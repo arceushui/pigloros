@@ -47,7 +47,7 @@ pub(crate) use gate::{close_while_repeating, RepeatGateV1};
 pub(crate) use inference::{keep_inference_keys, InferenceKeysV1, InferencePlacesV1};
 pub use inference::{NoProvenanceKeyV1, ProvenanceClosedV1, ProvenanceStateV1};
 pub use keys::ResidentPersonKeyErrorV1;
-pub(crate) use start::{in_host_store, notes_a_key_file, ResidentSourceV1};
+pub(crate) use start::{notes_a_key_file, ResidentSourceV1};
 pub use start::{prepare_resident_serve, ResidentServeErrorV1};
 pub(crate) use task::{keep_resident_keys, ResidentPlaceRunnerV1};
 
@@ -75,6 +75,7 @@ pub(crate) fn refuse_person_keys(
         repeats: Vec::new(),
         askable: Vec::new(),
         erasures_refused: None,
+        log_full_at: None,
     };
     let keys = ResidentKeysV1::new(
         running,
@@ -131,6 +132,9 @@ struct RunningV1 {
     repeats: Vec<ErasureReferenceV1>,
     askable: Vec<ErasureReferenceV1>,
     erasures_refused: Option<ResidentErasureRefusalV1>,
+    /// How often the key file had been written when its log had no room for
+    /// an erasure without a key.
+    log_full_at: Option<u64>,
 }
 
 /// The resident keys of one serving Gateway.

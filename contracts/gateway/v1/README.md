@@ -961,8 +961,9 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   about the actor, or the host's consent and authority records. On a host with resident keys the
   erased person's id also goes into the key file's deletion log, so that putting back an older
   database does not bring the data back. An erasure that deletes a key of the person is written
-  to the log with that deletion. Any other is written at the next start of the Gateway that finds
-  room for it, and until then putting back an older database does not ask for it again. The id
+  to the log with that deletion. Any other is written while the Gateway serves, soon after it
+  freezes. A log without room takes it after a later write of the key file, and until then putting
+  back an older database does not ask for it again. The id
   stays in the log until 365 days after a confirmed copy of the key file first held the entry,
   longer while the database has not noted that copy, and counted anew after a restore or when the
   host starts again with a new key file.
@@ -1008,8 +1009,8 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   receipt and is logged in the key file's deletion log, and every entry of it there is held by a
   confirmed copy of the key file, or by the key file standing in until the first copy is begun. So
   it reads `false` again after a start-again, until the new key file has such a copy. An erasure
-  that deleted no key of the person is logged at the next start of the Gateway, and reads `false`
-  until then.
+  that deletes no key of the person is logged soon after it freezes, and reads `false` while the
+  log has no room for it.
   `acknowledgements` counts the frozen obligations and the positive acknowledgements, in total
   and per acknowledgement class (`classes`, an open pattern string). A Local deployment cannot
   prove that no backup survives, and it keeps records without content on the host's own Timelines

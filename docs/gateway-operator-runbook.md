@@ -315,9 +315,10 @@ Then:
 ### Which erasures the Gateway asks for
 
 **With a resident key file**, the Gateway writes the erased person into the key file when it
-destroys a key of theirs, or else at its next start. A person has a key once they have a Preference,
-an OptionSpec or a consent. The erasure shows its client `deletion_final`: `true` once it has its
-receipt and a confirmed copy of the key file, or the key file while no copy is begun, holds it.
+destroys a key of theirs, or else soon after the erasure freezes. A person has a key once they have
+a Preference, an OptionSpec or a consent. The erasure shows its client `deletion_final`: `true` once
+it has its receipt and a confirmed copy of the key file, or the key file while no copy is begun,
+holds it.
 
 If such an erasure is missing from the restored database:
 
@@ -332,10 +333,9 @@ If such an erasure is missing from the restored database:
 **It asks for nothing, and serves the erased data again without any warning:**
 
 - on a host without a resident key file;
-- for an erasure of a person who had no key, if the Gateway hasn't started since. This is why the
-  restart above comes first;
-- for an erasure that didn't fit into the key file's deletion log, because the log was full at that
-  start;
+- for an erasure of a person who had no key, if the Gateway stopped before it wrote the erasure into
+  the key file and hasn't started since. This is why the restart above comes first;
+- for an erasure that didn't fit into the key file's deletion log, because the log was full;
 - after the key file was restored from an older copy at the second place, for an erasure made after
   that copy was written;
 - after `start-again-without-old-file`, or a start again from a key file that wasn't the newest, for
