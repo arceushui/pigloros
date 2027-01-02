@@ -132,9 +132,10 @@ async fn records_are_sealed_under_one_key_for_each_use_of_a_room() -> TestResult
         let (one, other) = (actor()?, other_actor()?);
         // Two first uses at once leave one key.
         serving.sealed(&[speech(9)], "ready", "").await?;
+        let keys = [speech(1)];
         let (first, second) = tokio::join!(
-            serving.seal(&[speech(1)], "first", "quokka"),
-            serving.seal(&[speech(1)], "second", "numbat")
+            serving.seal(&keys, "first", "quokka"),
+            serving.seal(&keys, "second", "numbat")
         );
         let (first, second) = (first?.bytes, second?.bytes);
         assert_eq!(keys_in(&first)?, keys_in(&second)?);
@@ -233,8 +234,13 @@ async fn a_room_without_a_backup_keeps_its_keys_out_of_the_copy() -> TestResult 
         let row = serving.room_keys(1).await?.remove(0);
         assert!(row.kept_out_of_copy);
         assert!(!host.holds(row.key_id)?);
-        let kept = host.key_file()?.host.kept_out_keys;
-        assert!(kept.iter().any(|entry| entry.key.id() == row.key_id));
+        let kept = host
+            .key_file()?
+            .host
+            .kept_out_keys
+            .iter()
+            .any(|entry| entry.key.id() == row.key_id);
+        assert!(kept);
         serving.stop().await
     };
     stopped?;
@@ -434,7 +440,7 @@ async fn an_erasure_takes_the_named_keys_of_its_subject() -> TestResult {
         serving.receipted(&receipt).await?;
         let request = serving.frozen_request().await?;
         let rows = serving.room_keys(1).await?;
-        let (theirs, rooms): (Vec<_>, Vec<_>) = rows
+        let (theirs, rooms): (Vec<&ResidentKeyRowV1>, Vec<&ResidentKeyRowV1>) = rows
             .iter()
             .partition(|row| row.assignment.person() == Some(person));
         let theirs: Vec<[u8; 16]> = theirs.iter().map(|row| row.key_id).collect();
