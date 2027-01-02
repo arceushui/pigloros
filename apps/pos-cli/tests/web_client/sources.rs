@@ -42,6 +42,7 @@ fn assert_absent(words: &[&str], applies: impl Fn(&str) -> bool) -> TestResult {
 fn only_one_module_calls_the_gateway() -> TestResult {
     let calls = [
         "/v1",
+        "/authoring/",
         "fetch(",
         "XMLHttpRequest",
         "WebSocket",
@@ -50,7 +51,11 @@ fn only_one_module_calls_the_gateway() -> TestResult {
     ];
     assert_absent(&calls, |name| name != "gateway.js")?;
     let gateway = fs::read_to_string(committed_client().join("gateway.js"))?;
-    assert!(gateway.contains("\"/v1\"") && gateway.contains("fetch("));
+    assert!(
+        gateway.contains("\"/v1\"")
+            && gateway.contains("\"/authoring/\"")
+            && gateway.contains("fetch(")
+    );
     Ok(())
 }
 

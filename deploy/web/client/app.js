@@ -1,6 +1,7 @@
 // Starts the client: sign-in, navigation, the list of things and the unsettled requests.
 
 import { append, check, field, form, h, replace } from "./dom.js";
+import { clearBrowserToken } from "./authoring.js";
 import { call, requests as api } from "./gateway.js";
 import { createRequests, sweepStores, verdict } from "./requests.js";
 import { FEATURES, badge, problemNode, problemWords, stateLine } from "./states.js";
@@ -267,6 +268,7 @@ function leave(forget) {
   if (forget) {
     signed.store.forget();
   }
+  clearBrowserToken();
   sessionStorage.removeItem(ID_KEY);
   localStorage.removeItem(REMEMBERED_KEY);
   location.reload();
