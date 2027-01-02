@@ -284,9 +284,9 @@ holds, and runs the start check of `serve`. It is refused while the Gateway runs
 be, while an erasure is running, and while one that this Principal can ask for has to be repeated. It
 registers the signing identity if the store has none, and never replaces its key. When a backup is
 set up and no key that a confirmed copy holds is left, it is refused too: start the Gateway until it
-has confirmed a copy, stop it and run the command again. With a second place, give the command the
-same `--resident-second-place <directory>` as `serve`, in a drop-in that replaces `ExecStart` and
-names the directory in `ReadWritePaths=`.
+has confirmed a copy, stop it and run the command again. The shipped unit names the second place
+`/mnt/keys/gateway`, which the command only reads. For another directory, give the command the same
+`--resident-second-place <directory>` as `serve`, in a drop-in that replaces `ExecStart`.
 
 A run that stopped is finished by another one: the grants already recorded must be the document's
 first consents, and it goes on with the next. Anything else, such as another document or a store
@@ -652,11 +652,11 @@ the Air-Gapped unit, as `/etc/systemd/system/piglor-gateway.service.d/local-eras
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure --require-export-signer
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure --require-export-signer --resident-second-place /mnt/keys/gateway
 ```
 
 On an Air-Gapped host use `gateway-mode-air-gapped-v1` there and add
-`--bundle /usr/share/pigloros/closure`.
+`--bundle /usr/share/pigloros/closure`. The erasure drop-in lets the unit write the second place.
 
 ##### Resident keys
 
@@ -664,7 +664,8 @@ On a host with a [resident key file](#resident-key-commands), `serve` reads it u
 `--require-local-erasure`. Both serve units load its file key, the credential
 `pigloros.resident-keys`, from the credential store; a host without resident keys has no such
 credential and starts without it. `--resident-second-place <directory>` names the second place,
-which `ReadWritePaths=` must allow. Without `--require-local-erasure` such a host, or one that has noted a key file, refuses to start.
+which `ReadWritePaths=` must allow. The erasure drop-ins name `/mnt/keys/gateway`: mount the disk
+there. `serve` looks at it only once a backup is set up, and starts without the directory. Without `--require-local-erasure` such a host, or one that has noted a key file, refuses to start.
 
 Before it opens its routes the Gateway runs the start check of the key file against the database
 and finishes what an interrupted run left. A start that the check refuses changes nothing and says
@@ -1018,9 +1019,13 @@ connect anywhere.
 
 ### Switch on resident keys
 
-Do this once the Gateway serves under Local erasure: from then on a start without
-`--require-local-erasure` is refused. Stop the Gateway and switch the keys on with the shipped
-script, which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
+`switch-on` needs the Gateway stopped and the store's erasure identity, so Provision step 5 comes
+first. It cannot be undone: from then on a start without `--require-local-erasure` is refused. On a
+store that holds anything of value, do the [Serve](#serve) step and check `/health` before it, so
+that a fault in the erasure setup shows while the Gateway still starts without it. A store prepared
+from a new first start, as for a [measurement run](../../scripts/epf1_budgets/README.md), may
+switch the keys on before Serve. Stop the Gateway and switch the keys on with the shipped script,
+which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
 
 ```bash
 systemctl stop piglor-gateway.service
@@ -1495,8 +1500,21 @@ the same bytes. All inputs are public; it reads no private key. It needs Python 
 
    An exit status of 1 names each fact that could not be read. Read both files before use: the
    dossiers hold them, with the host name and the installed unit and drop-in text.
+   `python3 collect_host_facts.py compare <first> <second>` shows whether a host still is what it
+   was: it names each difference and exits with 1 if there is one. It does not compare the time of
+   collection, nor `NTPSynchronized` of the clock fact, which changes with no change of
+   configuration, after a boot or on a host without a time source.
 
-3. Generate from a checkout of the reviewed commit, with no changed file and no untracked file
+3. Write the Air-Gapped bundle closure, which the table names. `--notices` is the
+   `third-party-notices` artifact of the reviewed commit and `--evaluator` the folder that
+   `scripts/package-reference-evaluator.sh` writes:
+
+   ```bash
+   python3 scripts/release_build.py closure --notices <notices> --evaluator <evaluator> \
+     --output /var/tmp/closure
+   ```
+
+4. Generate from a checkout of the reviewed commit, with no changed file and no untracked file
    under `scripts/`:
 
    ```bash
@@ -1507,7 +1525,7 @@ the same bytes. All inputs are public; it reads no private key. It needs Python 
      --facts-air-gapped facts-air-gapped.json \
      --release-trust-local release-trust-local.toml \
      --release-trust-air-gapped release-trust-airgap.toml \
-     --closure-manifest <closure directory>/manifest.json \
+     --closure-manifest /var/tmp/closure/manifest.json \
      --source-tree "$(git rev-parse 'HEAD^{tree}')" \
      --row-writer target/debug/examples/release_table_rows \
      --output /var/tmp/release-table
@@ -1522,6 +1540,27 @@ the digests of the release parity program's files from the tree, at the paths th
 Before it writes the output, it checks the result with the rules of the release build and with
 `check_release_table_tree.py`. It prints the BLAKE3 of each file for review. Keep the output out of
 Git.
+
+`target/debug/examples/release_table_rows show /var/tmp/release-table` loads a table by the same
+rules and prints the semantic version and profile digest of each row's EPF1.
+
+### Building the release
+
+```bash
+python3 scripts/release_build.py build --table /var/tmp/release-table --closure /var/tmp/closure \
+  --notices <notices> --evaluator <evaluator> --output /var/tmp/release
+```
+
+It checks the checkout and the table, refuses a table that names another closure, removes the
+program of an earlier build, builds `piglor-gateway` with the table by the commands of the CI
+release job, refuses a program that does not hold the table's records, packages the
+[release bundle](#release-bundle), refuses one whose closure differs from the first pass and runs
+`verify-bundle`. The checkout must have no changed file and no untracked file that a `.gitignore`
+of the tree does not name. `/var/tmp/release` holds the bundle, its archive, the archive's digest
+and `provenance.json`: the commit and tree, the output of the table check, the lock file and
+`.cargo/config.toml` digests, the toolchain, the host, the commands and the digests of the table,
+the closure, the program and the archive. Nothing signs that file, and nothing has shown that two
+builds give the same bytes.
 
 ## Architecture
 

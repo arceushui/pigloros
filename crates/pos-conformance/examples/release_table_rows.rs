@@ -1,4 +1,5 @@
-//! Writes the six EPF1 files of a release table, and checks a finished table.
+//! Writes the six EPF1 files of a release table, checks a finished table and
+//! shows what its records hold.
 //!
 //! It chooses no profile value: the input file states every one, and
 //! `scripts/release_table.py` writes that file.
@@ -6,13 +7,17 @@
 //! `release_table_rows write <directory> <input.json>` writes one file per table
 //! row into `<directory>`. `release_table_rows check <directory>` loads a
 //! finished table with the rules of the release build.
+//! `release_table_rows show <directory>` loads it the same way and prints, one
+//! line per row, the scope, the profile ID, the semantic version and the
+//! profile digest of its EPF1.
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::io::Write as _;
 use std::path::Path;
 
 use pos_conformance::{
-    evaluator_identity_digest_v1, hex_digest, load_release_table_v1,
+    evaluator_identity_digest_v1, hex_digest, load_release_table_v1, DeploymentScopeV1,
     ExecutionProfileCapabilitiesV1, ExecutionProfileCompatibilityV1, ExecutionProfileRowV1 as Row,
     ExecutionProfileV1, ReproducibilityClassV1, AIR_GAPPED_CLOSURE_PREFIX_V1,
     CLASSIFICATION_BUNDLE_PREFIX_V1, EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1,
@@ -21,7 +26,8 @@ use pos_conformance::{
 use serde::Deserialize;
 
 const USAGE: &str = "usage: release_table_rows write <directory> <input.json>\n       \
-                     release_table_rows check <directory>";
+                     release_table_rows check <directory>\n       \
+                     release_table_rows show <directory>";
 
 /// The values the rows share and the six rows.
 #[derive(Deserialize)]
@@ -167,12 +173,32 @@ fn check(directory: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn show(directory: &str) -> Result<(), Box<dyn Error>> {
+    let rows = load_release_table_v1(Path::new(directory)).map_err(|error| error.to_string())?;
+    for row in rows {
+        let record = ExecutionProfileV1::from_canonical_cbor(&row.epf1)?;
+        let scope = match row.scope {
+            DeploymentScopeV1::Local => "local",
+            DeploymentScopeV1::AirGapped => "air-gapped",
+        };
+        writeln!(
+            std::io::stdout(),
+            "{scope} {} semantic_version={} profile_digest={}",
+            row.profile_id,
+            record.semantic_version,
+            hex_digest(&record.profile_digest)
+        )?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
         ["write", directory, input] => write_rows(directory, input),
         ["check", directory] => check(directory),
+        ["show", directory] => show(directory),
         _ => Err(USAGE.into()),
     }
 }

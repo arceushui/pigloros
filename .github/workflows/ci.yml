@@ -2498,10 +2498,17 @@ jobs:
         run: python scripts/test_epf1_budgets_ci.py
       - name: Test the release parity program
         run: python scripts/test_epf1_parity_tool.py
+      - name: Test the release acceptance program
+        run: python scripts/test_epf1_acceptance_tool.py
       - name: Test the release table generator and the host facts collector
         run: |
           python scripts/test_make_release_table.py
           python scripts/test_collect_host_facts.py
+      - name: Test the release VM tools and the release build command
+        run: |
+          python scripts/test_make_provisional_table.py
+          python scripts/test_reset_trial_host.py
+          python scripts/test_release_build.py
       - name: Check current community Plugin adapter documentation
         run: |
           python scripts/check_plugin_adapter_docs.py

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -248,6 +249,155 @@ class SetupTests(unittest.TestCase):
             # A CI run marks its records, so they choose no release ceiling.
             self.assertEqual({"ci"}, {each[each.index("--origin") + 1] for each in commands})
 
+    def test_each_mode_gets_an_empty_second_place_of_its_own(self) -> None:
+        commands: list[tuple] = []
+        with mock.patch.object(ci, "root", lambda *command: commands.append(command)):
+            ci.mount_second_place()
+        ((shell, flag, script),) = commands
+        self.assertEqual(("bash", "-c"), (shell, flag))
+        self.assertIn("mountpoint -q /mnt/keys/gateway && umount /mnt/keys/gateway; ", script)
+        mounted = "mount -t tmpfs -o mode=0700,uid=pigloros,gid=pigloros piglor-epf1-keys"
+        self.assertTrue(script.endswith(f"{mounted} /mnt/keys/gateway"), script)
+
+    def test_the_store_is_saved_only_after_its_backup_is_proven(self) -> None:
+        order = mock.Mock()
+        order.backup.return_value = ("checking", "private")
+        order.host.mode = "local"
+        order.host.answer.return_value = {"consents": [{}]}
+        stubs = {
+            "setup_store": order.stage,
+            "set_up_local_erasure": order.erasure,
+            "keys": order.keys,
+            "credential": order.credential,
+            "set_up_backup": order.backup,
+            "install_drop_ins": order.drop_ins,
+            "await_confirmed_copy": order.written,
+            "prove_backup": order.prove,
+        }
+        shim, script = Path("/shim"), Path("/setup-store.sh")
+        with mock.patch.multiple(ci, **stubs):
+            ci.prepare_store(
+                order.host, "signer", self.base, shim, {"local": {}}, script, Path("/prepared")
+            )
+        calls = [name for name, _, _ in order.mock_calls]
+        self.assertEqual(
+            [
+                "host.start", "host.stop", "stage", "erasure", "keys", "credential", "stage",
+                "backup", "drop_ins", "host.start", "host.answer", "written", "host.stop",
+                "prove", "stage",
+            ],
+            calls,
+        )
+        self.assertEqual(
+            mock.call(["deploy/systemd/drop-ins/local-erasure.conf"]), order.drop_ins.call_args
+        )
+        self.assertEqual(mock.call(self.base, "checking", "private"), order.prove.call_args)
+        self.assertIs(True, order.erasure.call_args.kwargs["trust_state"])
+
+    def test_the_backup_is_set_up_and_proven_with_the_gateways_commands(self) -> None:
+        ran: list[tuple] = []
+
+        def keys(*arguments: str) -> str:
+            ran.append(arguments)
+            return "Checking key: CHECKING\n"
+
+        def terminal(command: list[str], answers: list) -> tuple[int, str]:
+            ran.append(tuple(command[1:3]))
+            return 0, "Check code of this copy: CODE\n"
+
+        with mock.patch.multiple(
+            ci,
+            make_recovery_key=lambda *_: ("public", "private"),
+            keys=keys,
+            at_terminal=terminal,
+            root=lambda *command: ran.append(command[:1]),
+        ):
+            checking_key, private_key = ci.set_up_backup(self.base)
+            ci.prove_backup(self.base, checking_key, private_key)
+        place = "/mnt/keys/gateway"
+        self.assertEqual(
+            [
+                ("set-up-backup", ci.DATABASE, "public", place, "piglor-epf1-keys", place),
+                ("install",),
+                ("resident-keys", "open-copy"),
+                ("enter-check-code", ci.DATABASE, "CODE"),
+            ],
+            ran,
+        )
+
+    def test_a_copy_that_is_never_confirmed_fails(self) -> None:
+        answers = iter(["Confirmed copy: none", "Confirmed copy: number 2"])
+        with (
+            mock.patch.object(ci, "said", lambda *_: next(answers)),
+            mock.patch.object(ci.time, "sleep"),
+        ):
+            ci.await_confirmed_copy()
+        with (
+            mock.patch.object(ci, "said", lambda *_: "Confirmed copy: none"),
+            mock.patch.object(ci, "COPY_SECONDS", 0),
+            self.assertRaisesRegex(AssertionError, "confirmed no copy"),
+        ):
+            ci.await_confirmed_copy()
+        with (
+            mock.patch.object(ci, "COPY_SECONDS", 0),
+            self.assertRaisesRegex(AssertionError, "wrote no copy"),
+        ):
+            ci.await_copy(lambda: False, "the Gateway wrote no copy")
+
+    def switch(self, *present: bool) -> tuple[mock.Mock, list[tuple]]:
+        """Run the switch to production; ``present`` answers each look for the copy: before
+        the trial Gateway stops, after the reset and after the new preparation.
+        """
+        host, order, commands = mock.Mock(mode="local"), mock.Mock(), []
+        with mock.patch.multiple(
+            ci,
+            root=lambda *command: commands.append(command),
+            exists=mock.Mock(side_effect=present),
+            prepare_store=order.prepare,
+        ):
+            ci.switch_to_production(host, "signer", self.base / "switch", Path("/shim"), {})
+        self.assertEqual(["start", "stop"], [name for name, _, _ in host.mock_calls])
+        return order, commands
+
+    def test_the_switch_to_production_removes_the_trial_copy_and_proves_a_new_backup(self) -> None:
+        order, commands = self.switch(True, False, True)
+        reset = str(ROOT / "scripts/reset_trial_host.py")
+        self.assertEqual(
+            [(ci.PYTHON, reset, "--fresh-start", "--saved-stores", "--remove")], commands
+        )
+        prepared = order.prepare.call_args
+        self.assertEqual(Path("/root/switched-prepared-local"), prepared.args[-1])
+        self.assertEqual({"trust_state": False}, prepared.kwargs)
+        for present, message in (
+            ((True, True), "left the trial copy"),
+            ((True, False, False), "has no copy"),
+        ):
+            shutil.rmtree(self.base / "switch", ignore_errors=True)
+            with self.subTest(message), self.assertRaisesRegex(AssertionError, message):
+                self.switch(*present)
+
+    def test_the_measurement_drills_the_switch_on_the_local_host(self) -> None:
+        work = self.base / "work"
+        work.mkdir()
+        (work / "trust.json").write_text(json.dumps(dict.fromkeys(ci.MODES, {})))
+        done: list[tuple] = []
+        with (
+            mock.patch.dict(os.environ, {"CI": "true"}),
+            mock.patch.multiple(
+                ci,
+                install=mock.DEFAULT,
+                root=mock.DEFAULT,
+                prepare_store=mock.DEFAULT,
+                Gateway=lambda mode, actor: mock.Mock(mode=mode),
+                run_rows=lambda host, *_: done.append(("rows", host.mode)),
+                switch_to_production=lambda host, *_: done.append(("switch", host.mode)),
+            ),
+        ):
+            ci.main(["measure", "--work", str(work), "--gateway", "g", "--signer", "s"])
+        self.assertEqual(
+            [("rows", "local"), ("switch", "local"), ("rows", "air-gapped")], done
+        )
+
     def parity(self, *, exits=(0, 0), judged=0) -> list[list]:
         """Run the ``parity`` command with every host action stubbed; return its programs."""
         work = self.base / "work"
@@ -316,6 +466,224 @@ class SetupTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "did not pass"):
                     self.parity(exits=exits, judged=judged)
 
+    def acceptance(self, *, exits=(0, 0)) -> list[list]:
+        """Run the ``acceptance`` command with every host action stubbed; return its programs."""
+        work = self.base / "work"
+        work.mkdir()
+        (work / "trust.json").write_text(json.dumps(dict.fromkeys(ci.MODES, {})))
+        commands: list[list] = []
+        self.order: list[str] = []
+        self.signed: list[tuple] = []
+        self.saved: list[tuple] = []
+
+        def run(command, **_):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, exits[len(commands) - 1])
+
+        def sign(signer, keys_of, table, mode, directory):
+            self.order.append(f"sign {mode}")
+            self.signed.append((keys_of, table, directory))
+            return directory / "successors.json"
+
+        arguments = ["acceptance", "--work", str(work), "--gateway", "g", "--signer", "s"]
+        with (
+            mock.patch.dict(os.environ, {"CI": "true"}),
+            mock.patch.object(ci, "install"),
+            mock.patch.object(ci, "root"),
+            mock.patch.object(ci, "prepare_store", lambda *each: each[-1]),
+            mock.patch.object(
+                ci, "start_registered", lambda host, _: self.order.append(f"register {host.mode}")
+            ),
+            mock.patch.object(
+                ci, "check_approval", lambda host, _: self.order.append(f"approve {host.mode}")
+            ),
+            mock.patch.object(ci, "other_closure", lambda _, target: target),
+            mock.patch.object(
+                ci, "setup_store", lambda shim, script, *arguments: self.saved.append(arguments)
+            ),
+            mock.patch.object(ci, "sign_successors", sign),
+            mock.patch.object(ci, "Gateway", lambda mode, actor: mock.Mock(mode=mode)),
+            mock.patch.object(ci.subprocess, "run", run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ci.main(arguments)
+        return commands
+
+    def test_the_acceptance_cases_run_in_both_modes(self) -> None:
+        local, air_gapped = self.acceptance()
+        program = str(ROOT / "scripts/epf1_acceptance_tool.py")
+        work = (self.base / "work").resolve()
+        for mode, command in zip(ci.MODES, (local, air_gapped)):
+            self.assertEqual(["sudo", ci.PYTHON, program, "run", "--mode", mode], command[:6])
+            self.assertEqual(
+                f"/root/acceptance-prepared-{mode}-served",
+                command[command.index("--prepared") + 1],
+            )
+            self.assertEqual(
+                str(work / f"acceptance-records/approved-{mode}.json"),
+                command[command.index("--approved") + 1],
+            )
+            self.assertEqual("ci", command[command.index("--origin") + 1])
+            self.assertEqual(
+                str(work / f"acceptance-{mode}/successors.json"),
+                command[command.index("--successors") + 1],
+            )
+        self.assertNotIn("--closure-other", local)
+        self.assertEqual(
+            str(work / "acceptance-air-gapped/closure-other"),
+            air_gapped[air_gapped.index("--closure-other") + 1],
+        )
+        self.assertEqual(
+            [f"{step} {mode}" for mode in ci.MODES for step in ("register", "approve", "sign")],
+            self.order,
+        )
+        self.assertEqual((work / "local", work / "table"), self.signed[0][:2])
+        # The store is saved again after the host was started for its approval.
+        self.assertEqual(
+            [("save", f"/root/acceptance-prepared-{mode}-served") for mode in ci.MODES],
+            self.saved,
+        )
+
+    def test_any_acceptance_failure_fails_the_command(self) -> None:
+        for exits in ((1, 0), (0, 2)):
+            with self.subTest(exits):
+                shutil.rmtree(self.base / "work", ignore_errors=True)
+                with self.assertRaisesRegex(AssertionError, "did not pass"):
+                    self.acceptance(exits=exits)
+
+    def approval(self, codes: list[int], lines: list[str] | None = None) -> list[tuple]:
+        """``check_approval`` with these exit codes of the tool; returns what it ran."""
+        commands: list[tuple] = []
+        records = self.base / "records"
+        records.mkdir(exist_ok=True)
+        program = self.base / "piglor-gateway"
+        program.write_bytes(b"ELF")
+        added = f"{ci.UNITS}/{ci.UNIT}.d/zz-unapproved.conf"
+        # What the tool prints at describe, at each check and at the last one.
+        printed = lines or [
+            "",
+            "",
+            f"unit file {added} is only in the second\n",
+            f"the program {program}: not the approved one\n",
+            "fact held_packages differs\n",
+            "",
+        ]
+        answers = iter(zip(codes, printed))
+
+        def run(command, check=False, **_):
+            commands.append(("run", *command))
+            code, line = next(answers)
+            if check and code:
+                raise subprocess.CalledProcessError(code, command)
+            return subprocess.CompletedProcess(command, code, line, "")
+
+        host = mock.Mock(mode="local")
+        with (
+            mock.patch.object(ci, "root", lambda *each: commands.append(each)),
+            mock.patch.object(ci, "BINARY", str(program)),
+            mock.patch.object(ci.subprocess, "run", run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ci.check_approval(host, records)
+        host.start.assert_called_once_with()
+        host.stop.assert_called_once_with()
+        return commands
+
+    # describe, accepted, the three refusals, accepted again.
+    EXITS = (0, 0, 1, 1, 1, 0)
+
+    def test_the_host_is_accepted_and_each_change_refused(self) -> None:
+        commands = self.approval(list(self.EXITS))
+        words = [each[4] if each[0] == "run" else " ".join(each[:2]) for each in commands]
+        self.assertEqual(
+            [
+                "describe",
+                "check",
+                "install -m",
+                "systemctl daemon-reload",
+                "check",
+                f"rm {ci.UNITS}/{ci.UNIT}.d/zz-unapproved.conf",
+                "systemctl daemon-reload",
+                "install -m",
+                "check",
+                "install -m",
+                "apt-mark hold",
+                "check",
+                "apt-mark unhold",
+                "check",
+            ],
+            words,
+        )
+        # The changed program is installed, and then the program of before.
+        changed, original = (Path(commands[index][3]) for index in (7, 9))
+        self.assertEqual((b"ELF\0", b"ELF"), (changed.read_bytes(), original.read_bytes()))
+        self.assertIn("--records", commands[1])
+
+    def test_a_host_that_is_not_accepted_or_not_refused_fails(self) -> None:
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.approval([1])
+        for codes in ([0, 1], [0, 0, 1, 1, 1, 1]):
+            with self.subTest(codes), self.assertRaisesRegex(AssertionError, "was not accepted"):
+                self.approval(codes)
+        for index, what in ((2, "an added drop-in"), (3, "a changed program"), (4, "a changed host")):
+            codes = list(self.EXITS)
+            codes[index] = 0
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, what):
+                self.approval(codes)
+        with self.assertRaisesRegex(AssertionError, "an added drop-in was not refused by its name"):
+            self.approval(list(self.EXITS), ["other\n"] * 6)
+
+    def test_the_successors_revoke_the_live_record_of_the_mode(self) -> None:
+        table = self.base / "table"
+        table.mkdir()
+        signer = self.base / "signer"
+        signer.write_text(
+            "#!/usr/bin/env bash\n"
+            'out=${!#}\nprintf "%s\\n" "$@" >"${out}"\n'
+        )
+        signer.chmod(0o755)
+        for mode, margin in (("local", 0), ("air-gapped", 86400)):
+            (table / f"live-{mode}.epf1").write_bytes(mode.encode())
+            directory = self.base / mode
+            directory.mkdir()
+            before = time.time()
+            path = ci.sign_successors(str(signer), self.base / "keys", table, mode, directory)
+            found = ci.acceptance_tool.read_successors(path)
+            signed = {
+                name: found[name].read_text().splitlines()
+                for name in ("revoked", "stale", "expired")
+            }
+            with self.subTest(mode):
+                for name, arguments in signed.items():
+                    self.assertEqual("trust-snapshot", arguments[0])
+                    self.assertEqual("2", arguments[arguments.index("--epoch") + 1])
+                    self.assertEqual(
+                        str(self.base / "keys/genesis.tps1"),
+                        arguments[arguments.index("--previous") + 1],
+                    )
+                    self.assertEqual(name == "revoked", "--revoked-artifact" in arguments)
+                revoked = signed["revoked"]
+                self.assertEqual(
+                    ci.blake3(mode.encode()).hex(),
+                    revoked[revoked.index("--revoked-artifact") + 1],
+                )
+                left = found["valid_through"] - margin - before
+                self.assertTrue(ci.EXPIRY_SECONDS - 2 <= left <= ci.EXPIRY_SECONDS + 10, left)
+
+    def test_the_other_closure_is_whole_and_has_another_manifest(self) -> None:
+        closure = self.base / "closure"
+        (closure / "policy").mkdir(parents=True)
+        (closure / "policy/one.md").write_text("one")
+        ci.package_gateway.write_manifest(closure, ci.CLOSURE_VERSION)
+        other = ci.other_closure(closure, self.base / "other")
+        manifests = [
+            json.loads((folder / "manifest.json").read_text()) for folder in (closure, other)
+        ]
+        self.assertNotEqual(manifests[0]["bundle_version"], manifests[1]["bundle_version"])
+        self.assertEqual(
+            *[[each["path"] for each in manifest["files"]] for manifest in manifests]
+        )
+
     def test_it_runs_only_on_a_ci_runner_and_outside_the_source_tree(self) -> None:
         arguments = ["prepare", "--work", str(ROOT / "work"), "--signer", "s"]
         arguments += ["--row-writer", "w", "--evaluator", "e", "--notices", "n"]
@@ -380,11 +748,30 @@ class WorkflowTests(unittest.TestCase):
             for name in ci.parity_tool.LISTS
         )
         self.assertGreater(parity["timeout-minutes"] * 60, longest / 1000)
-        # Both steps at their limits leave the job its builds, so it is not cancelled.
-        measure = self.steps["Run every row in Local and Air-Gapped mode"]
-        spent = measure["timeout-minutes"] + parity["timeout-minutes"]
+
+    def test_the_acceptance_cases_run_after_a_failed_measurement_and_are_uploaded(self) -> None:
+        acceptance = self.steps["Run the release acceptance cases in Local and Air-Gapped mode"]
+        self.assertEqual(self.JUDGED, acceptance["if"])
+        self.assertEqual(
+            ["python3", "scripts/epf1_budgets_ci.py", "acceptance", "--work",
+             "${RUNNER_TEMP}/epf1"],
+            shlex.split(acceptance["run"])[:5],
+        )
+        uploaded = self.steps["Upload the run records"]["with"]["path"].split()
+        self.assertIn("acceptance-records", " ".join(uploaded))
+        # The step outlasts the short successor of both modes.
+        self.assertGreater(acceptance["timeout-minutes"] * 60, 2 * ci.EXPIRY_SECONDS)
+
+    def test_the_steps_at_their_limits_leave_the_job_its_builds(self) -> None:
+        # So that it is not cancelled, which would lose the records.
+        names = (
+            "Run every row in Local and Air-Gapped mode",
+            "Run the release parity program in Local and Air-Gapped mode",
+            "Run the release acceptance cases in Local and Air-Gapped mode",
+        )
+        spent = sum(self.steps[name]["timeout-minutes"] for name in names)
         self.assertEqual(60, self.job["timeout-minutes"])
-        self.assertLessEqual(spent, self.job["timeout-minutes"] - 25)
+        self.assertLessEqual(spent, self.job["timeout-minutes"] - 15)
 
     def test_a_measure_step_that_hangs_still_leaves_time_to_judge_and_upload(self) -> None:
         # A job that times out is cancelled, which skips both steps and loses the records.

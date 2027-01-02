@@ -3,16 +3,22 @@
 # The install, the first start, the trust state store, the erasure bundle and the serve unit
 # follow "Installing on a host" in apps/piglor-gateway/README.md; this script adds the
 # documents the workload lists need and saves the result. It never makes or reads a private
-# key: every such step is the owner's.
+# key: every such step is the owner's. The saved store has a proven backup of its key file at
+# the second place, so every run is made with one.
 #
 #   setup-store.sh principal          after the README's first start, the Gateway stopped
 #   setup-store.sh consent            after the erasure bundle and the resident keys
-#   setup-store.sh save <directory>   after the README's Serve step and a stop
+#   setup-store.sh save <directory>   after the README's Serve step, the proof and a stop
 set -euo pipefail
 umask 077
 
 readonly STORE=/var/lib/pigloros
 readonly CREDSTORE=/etc/credstore.encrypted
+# The second place that the shipped erasure drop-ins name.
+readonly PLACE=/mnt/keys/gateway
+readonly KEYS=/usr/local/sbin/piglor-gateway-resident-keys
+# The wrappers run a copy of this script, so they say where the reviewed scripts are.
+readonly TOOLS=${EPF1_SCRIPTS:-$(dirname -- "${BASH_SOURCE[0]}")/..}
 
 die() {
   echo "setup-store.sh: $*" >&2
@@ -25,6 +31,11 @@ encrypt() { # credential-name plaintext-file
 
 principal() {
   [[ -f ${STORE}/gateway.db ]] || die "do the README's first start first"
+  # A person's host must never get the workloads' Principal: it would pass for trial state.
+  [[ ! -e ${CREDSTORE}/pigloros.local-principal.cred ]] ||
+    die "this host already has a Local Principal; this stage is for a new first start"
+  python3 "${TOOLS}/epf1_budget_tool.py" check-new-store "${STORE}" ||
+    die "this stage is for a new first start"
 
   cat >"${SCRATCH}/local-principal.toml" <<'DOCUMENT'
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
@@ -79,13 +90,12 @@ DOCUMENT
 
   cat <<'OWNER'
 OWNER STEPS, in this order:
-1. "Installing on a host", Provision steps 4 (trust state) and 5 (erasure bundle) of the
-   Gateway README. Sign the TPS1 and the ELB1 on your own computer, with the
-   passphrase-encrypted keys of the signing tool those steps name (trust-snapshot,
+1. "Installing on a host", Provision steps 4 (trust state), 5 (erasure bundle) and 6 (export
+   signing key) of the Gateway README. Sign the TPS1 and the ELB1 on your own computer, with
+   the passphrase-encrypted keys of the signing tool those steps name (trust-snapshot,
    sign-erasure-bundle).
 2. Switch the resident keys on (resident-keys switch-on).
 3. Install the pigloros.gateway-revocation-signer credential.
-4. Register the export signing key: Provision step 6 of the same README section.
 Then run: setup-store.sh consent
 OWNER
 }
@@ -95,7 +105,16 @@ consent() {
     die "the owner must install pigloros.gateway-revocation-signer.cred first"
   # The second run records the document's consent grants.
   systemctl start piglor-gateway-local-principal-provision.service
-  echo "Now do the README's Serve step, check /health, stop the Gateway and run: save <directory>"
+  cat <<'OWNER'
+OWNER STEPS, in this order. "Setting up the backup and proving it" is in
+docs/resident-keys-operator-guide.md; use a recovery key made for this trial.
+1. Mount another disk at /mnt/keys/gateway, make the directory for pigloros alone (mode 0700),
+   and do steps 1 to 3 of that section with it.
+2. Do the README's Serve step, which names the directory and writes the copy there. Check
+   /health and stop the Gateway.
+3. Prove the copy: steps 5 and 6 of that section.
+Then run: setup-store.sh save <directory>
+OWNER
 }
 
 save() { # new-directory
@@ -104,6 +123,12 @@ save() { # new-directory
   local partial=${target}.partial
   [[ ! -e ${target} ]] || die "${target} exists"
   [[ ! -e ${partial} ]] || die "${partial} is left from a failed save: remove it"
+  [[ -f ${PLACE}/resident-keys.v1.copy ]] ||
+    die "there is no copy of the key file at ${PLACE}: set the backup up and serve first"
+  local status
+  status=$("${KEYS}" status)
+  [[ ${status} == *"Check code: entered"* && ${status} != *"No proven backup"* ]] ||
+    die "the backup isn't proven: open the copy and enter its check code, or see resident-keys status"
   install -d -m 0700 "${partial}"
   # The trust state store is provisioned once per build on each VM and never restored.
   find "${STORE}" -mindepth 1 -maxdepth 1 ! -name 'trust-state.db*' \

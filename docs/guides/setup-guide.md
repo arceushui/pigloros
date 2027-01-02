@@ -446,7 +446,7 @@ whether to turn previews on. To do so:
 cat > /etc/systemd/system/piglor-gateway.service.d/zz-previews.conf <<'END'
 [Service]
 ExecStart=
-ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-erasure --require-export-signer --allow-positive-registration
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-erasure --require-export-signer --resident-second-place /mnt/keys/gateway --allow-positive-registration
 END
 systemctl daemon-reload
 systemctl restart piglor-gateway.service

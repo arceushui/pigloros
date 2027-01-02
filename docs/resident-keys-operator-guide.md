@@ -104,19 +104,51 @@ usable one. Without one it warns: a copy of the disk then holds everything.
    disk.
 3. `piglor-gateway-resident-keys set-up-backup <database> <recovery-public-key> <second-place>
    <source> <mount-point>`, with the source and mount point as printed. It refuses anything else.
-4. Name the directory to the Gateway, in a drop-in of `piglor-gateway.service`, with its serve
-   option and in `ReadWritePaths`, and start it. It writes the copy there. Then stop it. Name the
-   drop-in `zz-resident-second-place.conf`, so that its `ExecStart` comes after every other one and
-   counts. It repeats the `ExecStart` that the unit and its drop-ins give, with
-   `--require-local-fork-authority` if the host serves Local Fork admission, and adds the second
-   place:
+4. Start the Gateway, or restart it: it writes the copy there. Then stop it.
+
+   The shipped `local-erasure.conf` and `air-gapped-local-erasure.conf`, and the samples for
+   [Local Fork admission](../apps/piglor-gateway/README.md#serving-with-the-local-erasure-authority)
+   and [Decision Previews](guides/setup-guide.md#decision-previews), already name
+   `/mnt/keys/gateway`. With the second place mounted there you add nothing.
+
+   For another directory, add the sample of the host's mode below, with your directory, as
+   `/etc/systemd/system/piglor-gateway.service.d/zz-resident-second-place.conf`, then run
+   `systemctl daemon-reload` before you start the Gateway.
+
+   For a Local host:
 
    ```ini
    [Service]
    ExecStart=
-   ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-erasure --resident-second-place /mnt/keys/gateway
-   ReadWritePaths=/mnt/keys/gateway
+   ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-erasure --require-export-signer --resident-second-place /media/keys/gateway
+   ReadWritePaths=-/media/keys/gateway
    ```
+
+   For an Air-Gapped host:
+
+   ```ini
+   [Service]
+   ExecStart=
+   ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-erasure --require-export-signer --bundle /usr/share/pigloros/closure --resident-second-place /media/keys/gateway
+   ReadWritePaths=-/media/keys/gateway
+   ```
+
+   **This `ExecStart` replaces every other one.** systemd can't add an option to an `ExecStart`,
+   and the program takes the second place from nowhere else. It reads the drop-ins in the order of
+   their names and keeps the last `ExecStart`, so this file overrides the one of
+   `local-erasure.conf`, `local-fork-admission.conf` and `zz-previews.conf`. Their other lines,
+   such as the credentials, still apply. Add to the line above whatever else the host serves with:
+
+   - Local Fork admission: `--require-local-fork-authority`.
+   - [Decision Previews](guides/setup-guide.md#decision-previews) turned on (`zz-previews.conf`,
+     Local only): `--allow-positive-registration`. From then on this file decides: to turn previews
+     off, take the option out here too.
+   - Any other option of the present `ExecStart`, such as `--allowed-host` or `--network-grant`.
+
+   `systemctl show --property=ExecStart piglor-gateway.service` shows the line the host runs.
+   Read it before you add the file and after: only the second place may differ. Give
+   `piglor-gateway-local-principal-provision.service` the same directory, as
+   [Consents](../apps/piglor-gateway/README.md#consents) says.
 5. On the offline machine: `piglor-gateway resident-keys open-copy <copy-file> <checking-key>` with
    the file `resident-keys.v1.copy` from the second place. It asks for the recovery key and shows a
    check code and no key.

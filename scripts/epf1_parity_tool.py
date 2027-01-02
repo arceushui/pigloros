@@ -18,7 +18,6 @@ Needs Python 3.12 or newer, on Linux.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import json
 import os
@@ -52,7 +51,6 @@ SUITE = {
 }
 MODES = ("local", "air-gapped")
 # The resident key file, which lies in the store directory beside the database.
-KEY_FILE = "resident-keys.v1"
 # A retryable answer of one of these is no refusal: the request is sent again.
 RETRIED = (429, 503, 504)
 # The areas that commit one Event each per Tick.
@@ -60,8 +58,6 @@ AREAS = 3
 RECORD_FORMAT = 1
 # Makes the host identifier this program's own: it matches no other digest of the machine ID.
 HOST_DOMAIN = b"pigloros release parity host\0"
-# What ends a run early and must still reach the removal of the written state.
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 # The members of an execution profile, and those of them that differ from row to row.
 PROFILE = tuple(
     f"/execution_profile/{name}"
@@ -93,21 +89,6 @@ def host_identifier(machine_id: Path) -> str:
     if not re.fullmatch("[0-9a-f]{32}", value) or not value.strip("0"):
         raise tool.Refused(f"no host identifier: {machine_id} holds no machine ID")
     return hashlib.sha256(HOST_DOMAIN + value.encode()).hexdigest()
-
-
-@contextlib.contextmanager
-def handling(handler, *numbers: signal.Signals):
-    """`handler` for these signals, and the handlers of before afterwards."""
-    previous = [(number, signal.signal(number, handler)) for number in numbers]
-    try:
-        yield
-    finally:
-        for number, old in previous:
-            signal.signal(number, old)
-
-
-def interrupt(number: int, frame) -> None:
-    raise KeyboardInterrupt
 
 
 def retry_delay(status: int, headers: dict, data: bytes, interval: float) -> float | None:
@@ -424,7 +405,10 @@ class ListRun:
             raise tool.RunFailed(f"{step['id']}: the Timeline holds no payload to erase")
 
     def check_export(self, step: dict) -> None:
-        """Before the erasure the export holds what is later searched for."""
+        """A check of the export members that the steps before have read."""
+        if step["check"] == "exported-names-plugin":
+            self.check_plugin(step)
+            return
         if step["check"] != "exported-holds-erased":
             raise tool.RunFailed(f"{step['id']}: unknown check")
         missing = sum(
@@ -433,6 +417,18 @@ class ListRun:
         if not self.erased or missing:
             raise tool.RunFailed(
                 f"{step['id']}: no member of the export holds {missing} of the payloads"
+            )
+
+    def check_plugin(self, step: dict) -> None:
+        """Every record that a Replay reads lists Plugins, the step's one among them."""
+        versions = [
+            tool.cbor_item(entry[2], maps=True)[0].get("plugin_versions")
+            for member in self.exported
+            for entry in tool.exp1_entries(member)
+        ]
+        if not versions or not all(step["plugin"] in (each or {}) for each in versions):
+            raise tool.RunFailed(
+                f"{step['id']}: the export's records do not all name the Plugin {step['plugin']!r}"
             )
 
 
@@ -516,6 +512,7 @@ def run_list(
         "status": "failed",
         "failure": None,
         "store_sha256": None,
+        "copy_written": False,
         "verdicts": {},
         "observed": {},
         "answers": [],
@@ -543,6 +540,8 @@ def run_list(
             service.check()
             requests.run()
             service.check()
+            tool.await_copy(host, prepared, requests.timeout)
+            entry["copy_written"] = True
             tool.stop(host)
         events = [event for found in requests.events.values() for event in found]
         entry["observed"] = served_content(requests, schema_versions(host.store, events))
@@ -559,14 +558,19 @@ def run_list(
     return entry
 
 
-def remove_state(host: tool.Host) -> None:
-    """Remove the database and the resident key file that the lists wrote."""
+def remove_state(host: tool.Host, prepared: Path) -> None:
+    """Remove the database, the resident key file and its copy that the lists wrote.
+
+    The copy goes only if ``prepared`` notes its key file.
+    """
     state = host.properties("ActiveState")["ActiveState"]
     if state not in ("inactive", "failed"):
         raise tool.RunFailed(f"{tool.SERVICE} is {state}")
+    for copy in tool.trial_copies(host.place, prepared):
+        copy.unlink()
     database = f"{tool.DATABASE}-"
     for entry in host.store.iterdir():
-        if entry.name == tool.DATABASE or entry.name.startswith((database, KEY_FILE)):
+        if entry.name == tool.DATABASE or entry.name.startswith((database, tool.KEY_FILE)):
             if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
             else:
@@ -611,10 +615,13 @@ def run(
                 raise tool.Refused(f"{release_table} holds no {epf1.name}")
             epf1_digests[chosen["epf1"]] = blake3(epf1.read_bytes()).hex()
         tool.check_restore(host, prepared, replace_store)
+        tool.check_trial_state(host.run, host.principal, host.store)
+        tool.check_only_prepared(host.store, prepared)
+        tool.check_second_place(host, prepared)
     except tool.RunFailed as error:
         raise tool.Refused(str(error)) from error
-    if not (prepared / KEY_FILE).is_file():
-        raise tool.Refused(f"{prepared} holds no {KEY_FILE}")
+    if not (prepared / tool.KEY_FILE).is_file():
+        raise tool.Refused(f"{prepared} holds no {tool.KEY_FILE}")
     if Path(os.path.realpath(records)).is_relative_to(host.store):
         raise tool.Refused(f"the records directory must lie outside {host.store}")
     identity.update(
@@ -651,15 +658,15 @@ def run(
         record["status"] = "failed" if failed else "passed"
     finally:
         # A second signal must not cut the removal short.
-        with handling(signal.SIG_IGN, signal.SIGINT, *STOP_SIGNALS):
+        with tool.handling(signal.SIG_IGN, signal.SIGINT, *tool.STOP_SIGNALS):
             try:
                 # An interrupted list leaves the service running.
                 host.systemctl("stop", tool.SERVICE)
-                remove_state(host)
+                remove_state(host, prepared)
             except Exception as error:  # a host that keeps the written state does not pass
                 record["status"] = "failed"
                 record["failure"] = (
-                    "the database and the key file were not removed:"
+                    "the database, the key file and its copy were not removed:"
                     f" {error}; {record['failure']}"
                 )
             tool.write_record(target, record)
@@ -780,6 +787,8 @@ def record_problems(record: dict, expected: dict) -> list[str]:
             found.append(f"{mode}: no record of the {name} list")
         elif entry["status"] != "passed":
             found.append(f"{mode}: the {name} list failed: {entry['failure']}")
+        elif entry.get("copy_written") is not True:
+            found.append(f"{mode}: the {name} list was run without a copy of the key file")
         else:
             if entry["observed"] != expected.get(name, {}):
                 where = difference(expected.get(name, {}), entry["observed"])
@@ -911,7 +920,7 @@ def main(arguments: list[str], host: tool.Host | None = None) -> int:
     try:
         if options.command == "judge":
             return judge_files(options.records)
-        with handling(interrupt, *STOP_SIGNALS):
+        with tool.handling(tool.interrupt, *tool.STOP_SIGNALS):
             record = run(
                 host or tool.Host(),
                 options.mode,

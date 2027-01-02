@@ -17,9 +17,12 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from pathlib import Path
+from signal import SIGHUP, SIGTERM, getsignal, raise_signal
 from unittest import mock
 
+import collect_host_facts
 import epf1_budget_tool as tool
 from check_gateway_contract import OPENAPI, PROBLEM_TYPES, Contract, load, parameter_errors
 
@@ -30,6 +33,107 @@ ULID = "01JC0GATEWAYW9EXAMP1E00001"
 DIGEST = "ab" * 32
 LIST_NAMES = ("live", "replay", "deterministic")
 CLAIMED_REPLAY_EVENTS = 4
+OTHER_PRINCIPAL = "01JC0GATEWAY0THERPR1NC1PA1"
+OTHER_ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
+KEY_FILE_ID = bytes(range(16))
+OTHER_KEY_FILE_ID = bytes(range(16, 32))
+
+
+def cbor(value) -> bytes:
+    """The CBOR of the kinds that an authority record, a note or a copy holds."""
+    if value is None:
+        return b"\xf6"
+
+    def head(major: int, argument: int) -> bytes:
+        if argument < 24:
+            return bytes([major << 5 | argument])
+        return bytes([major << 5 | 27]) + argument.to_bytes(8, "big")
+
+    if isinstance(value, int):
+        return head(0, value)
+    if isinstance(value, bytes):
+        return head(2, len(value)) + value
+    if isinstance(value, str):
+        return head(3, len(value.encode())) + value.encode()
+    if isinstance(value, dict):
+        return head(5, len(value)) + b"".join(cbor(k) + cbor(v) for k, v in value.items())
+    return head(4, len(value)) + b"".join(map(cbor, value))
+
+
+def ulid_bytes(text: str) -> bytes:
+    number = 0
+    for character in text:
+        number = number * 32 + "0123456789ABCDEFGHJKMNPQRSTVWXYZ".index(character)
+    return number.to_bytes(16, "big")
+
+
+def grant(
+    principal: str = tool.TRIAL_PRINCIPAL,
+    actor: str = tool.TRIAL_ACTORS[0],
+    grantee: str | None = None,
+) -> bytes:
+    """One root grant, in the field order of the Gateway's encoder."""
+
+    def reference(identifier: str) -> list:
+        return [b"PRN1", 1, ulid_bytes(identifier), "local"]
+
+    scope = [["timeline"], ["read"], ["read"], ["gateway"], [ulid_bytes(actor)]]
+    scope += [[], [], None, [0], 1, 1, []]
+    fields = [b"CPG1", 1, bytes(32), reference(principal), [0, reference(grantee or principal)]]
+    fields += ["local", scope, 1, (1 << 64) - 1, None, 0, 0, [], [], bytes(32), bytes(16), 1, 0]
+    return cbor([*fields, None, bytes(32)])
+
+
+def authority_state(*grants: bytes) -> bytes:
+    """The APS1 state that records `grants`, by default the trial grant alone."""
+    return cbor([b"APS1", 1, list(grants or (grant(),)), [], []])
+
+
+def provision(store: Path, state: bytes | None = None, *, none: bool = False) -> None:
+    """Record `state`, by default the trial grant, as provisioning does; with `none`, nothing."""
+    with contextlib.closing(sqlite3.connect(store / "gateway.db")) as database, database:
+        database.execute(
+            "CREATE TABLE IF NOT EXISTS authority_state"
+            " (singleton INTEGER PRIMARY KEY, schema_version INTEGER, state_cbor BLOB)"
+        )
+        database.execute("DELETE FROM authority_state")
+        if not none:
+            row = (state or authority_state(),)
+            database.execute("INSERT INTO authority_state VALUES (1, 1, ?)", row)
+
+
+def note_key_files(store: Path, *file_ids: bytes) -> None:
+    """Note the Gateway's key files in the database, as a Gateway that served does."""
+    notes = [{"file_id": list(file_id), "number": 1} for file_id in file_ids]
+    with contextlib.closing(sqlite3.connect(store / "gateway.db")) as database, database:
+        database.execute(
+            "CREATE TABLE IF NOT EXISTS resident_records"
+            " (kind INTEGER, record_key BLOB, record BLOB, PRIMARY KEY (kind, record_key))"
+        )
+        database.execute(
+            "INSERT OR REPLACE INTO resident_records VALUES (1, x'00', ?)", (cbor(notes),)
+        )
+
+
+def copy_of(file_id: bytes = KEY_FILE_ID, *, magic: bytes = b"RKC1", holder: int = 0) -> bytes:
+    """A copy of a key file at the second place, with made-up sealed parts."""
+    header = [magic, 1, [32, 1, 3], holder, file_id, 7, bytes(32)]
+    return cbor([*header, bytes(32), b"sealed", bytes(64)])
+
+
+def make_second_place(directory: Path) -> Path:
+    """A second place that a backup was set up on."""
+    directory.mkdir()
+    (directory / tool.MARK).write_bytes(b"PiglorOS.ResidentCopyPlace.v1")
+    return directory
+
+
+def contents(directory: Path) -> dict:
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
 
 
 def make_store(directory: Path) -> None:
@@ -37,16 +141,20 @@ def make_store(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(directory / "gateway.db")) as database, database:
         database.execute("CREATE TABLE timelines (id TEXT, fork_seq INTEGER, head_seq INTEGER)")
-        database.execute("CREATE TABLE events (timeline_id TEXT, seq INTEGER)")
+        database.execute("CREATE TABLE events (event_id TEXT, timeline_id TEXT, seq INTEGER)")
         database.execute("INSERT INTO timelines VALUES ('host', NULL, 5)")
-        database.executemany("INSERT INTO events VALUES ('host', ?)", [(n,) for n in range(5)])
+        rows = [(f"event-{n}", n) for n in range(5)]
+        database.executemany("INSERT INTO events VALUES (?, 'host', ?)", rows)
+    provision(directory)
+    note_key_files(directory, KEY_FILE_ID)
 
 
 def add_events(database: Path, timeline: str, count: int, fork_seq: int | None = None) -> None:
     with contextlib.closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("INSERT INTO timelines VALUES (?, ?, ?)", (timeline, fork_seq, count))
         connection.executemany(
-            "INSERT INTO events VALUES (?, ?)", [(timeline, n) for n in range(count)]
+            "INSERT INTO events VALUES (?, ?, ?)",
+            [(str(uuid.uuid4()), timeline, n) for n in range(count)],
         )
 
 
@@ -170,12 +278,18 @@ def drop_ins(row: int) -> list[Path]:
     ]
 
 
+def principal_document(principal: str = tool.TRIAL_PRINCIPAL) -> str:
+    return f'principal_id = "{principal}"\nactor_entity_ids = ["{tool.TRIAL_ACTORS[0]}"]\n'
+
+
 class FakeHost(tool.Host):
     """A tool.Host over a temporary directory, with a fake systemd and Gateway."""
 
     def __init__(self, base: Path, row: int) -> None:
         super().__init__(base / "store", base / "proc", base / "cgroup")
         make_store(self.store)
+        self.principal = base / "principal.cred"
+        self.principal.write_text(principal_document())
         (self.store / "trust-state.db").write_bytes(b"trust")
         (self.store / "trust-state.db-wal").write_bytes(b"wal")
         (self.store / "stale").mkdir()
@@ -184,6 +298,8 @@ class FakeHost(tool.Host):
         make_store(self.prepared)
         (self.prepared / "sub").mkdir()
         (self.prepared / "sub/file").write_bytes(b"x" * 10)
+        self.place = make_second_place(base / "second-place")
+        self.writes_copy = True
         (self.proc / str(PID)).mkdir(parents=True)
         (self.proc / "swaps").write_text("Filename Type Size Used Priority\n")
         self.write_status(1)
@@ -231,6 +347,10 @@ class FakeHost(tool.Host):
     def advance(self, seconds: float) -> None:
         self.clock += seconds
 
+    def run(self, *command: str) -> tuple[int, str, str]:
+        assert command[:2] == ("systemd-creds", "decrypt"), command
+        return 0, Path(command[-2]).read_text(), ""
+
     def systemd_run(self, *arguments: str) -> None:
         self.calls.append("hold")
         self.held = self.holds
@@ -245,6 +365,9 @@ class FakeHost(tool.Host):
         self.calls.append(arguments[0])
         if arguments[0] == "start":
             self.state.update(ActiveState="active", MainPID=str(PID))
+            # A starting Gateway writes its copy to the second place.
+            if self.writes_copy:
+                (self.place / tool.COPY).write_bytes(copy_of())
         elif arguments[0] == "stop":
             if self.stop_fails:
                 raise subprocess.CalledProcessError(1, "systemctl stop")
@@ -261,6 +384,8 @@ class FakeHost(tool.Host):
         """A stopping Gateway still writes, and its process status goes away."""
         add_events(self.store / "gateway.db", "shutdown", 2)
         (self.store / "flushed-at-stop").write_bytes(b"f" * 100_000)
+        # What the stopped store holds, before the run restores the prepared one.
+        self.stopped = (tool.tree_size(self.store), tool.database_counts(self.store)[0])
         (self.proc / str(PID) / "status").unlink(missing_ok=True)
 
     def request(self, namespace_pid, method, path, headers, body, timeout):
@@ -276,6 +401,183 @@ class FakeHost(tool.Host):
             self.write_status(2000 + self.answered)
         self.hook(method, path)
         return self.gateway.answer(method, path, body)
+
+
+class TrialStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = Path(temporary.name, "store")
+        self.store.mkdir()
+        self.credential = Path(temporary.name, "principal.cred")
+        self.credential.write_bytes(b"sealed")
+        os.utime(self.credential, (1000, 1000))
+
+    def put_keys(self, made: int) -> None:
+        keys = self.store / tool.KEY_FILE
+        keys.write_bytes(b"keys")
+        os.utime(keys, (made, made))
+
+    def refused(self, message: str) -> None:
+        before = contents(self.store)
+        with self.assertRaisesRegex(tool.Refused, message):
+            tool.check_trial_store(self.store, self.credential)
+        self.assertEqual(before, contents(self.store))
+
+    def test_the_trial_grant_and_an_empty_store_pass(self) -> None:
+        tool.check_trial_store(self.store, self.credential)
+        make_store(self.store)
+        self.put_keys(1)
+        tool.check_trial_store(self.store, self.credential)
+
+    def test_every_recorded_grant_must_be_the_trial_grant(self) -> None:
+        make_store(self.store)
+        provision(self.store, authority_state(grant(), grant()))
+        tool.check_trial_store(self.store, self.credential)
+        other = grant(principal=OTHER_PRINCIPAL)
+        for name, grants in (
+            ("a second grant", (grant(), other)),
+            ("a first grant", (other, grant())),
+            ("another grantee", (grant(grantee=OTHER_PRINCIPAL),)),
+        ):
+            with self.subTest(name):
+                provision(self.store, authority_state(*grants))
+                self.refused("another Principal or actor")
+
+    def test_a_key_file_with_a_suffix_is_a_key_file(self) -> None:
+        keys = self.store / f"{tool.KEY_FILE}.new"
+        keys.write_bytes(b"keys")
+        os.utime(keys, (999, 999))
+        self.refused("older than the trial setup")
+
+    def test_without_a_provisioned_principal_an_older_key_file_refuses(self) -> None:
+        for provisioned in ("no database", "none recorded"):
+            with self.subTest(provisioned):
+                if provisioned == "none recorded":
+                    make_store(self.store)
+                    provision(self.store, none=True)
+                self.put_keys(2000)
+                tool.check_trial_store(self.store, self.credential)
+                self.put_keys(999)
+                self.refused("older than the trial setup")
+
+    def test_what_cannot_be_read_refuses(self) -> None:
+        database = self.store / "gateway.db"
+        for state in (b"not CBOR", cbor([b"APS2", 1, []]), cbor([b"APS1", 1, [cbor([])]])):
+            make_store(self.store)
+            provision(self.store, state)
+            with self.subTest(state):
+                self.refused("can't read which Principal")
+            database.unlink()
+        database.write_bytes(b"not a database")
+        self.refused("can't read which Principal")
+        database.unlink()
+        sqlite3.connect(database).close()
+        self.refused("can't read which Principal")
+        database.unlink()
+        make_store(self.store)
+        (self.store / "gateway.db-journal").write_bytes(b"")
+        self.refused("leftover journal")
+
+    def test_a_new_store_records_no_principal_and_holds_no_timeline(self) -> None:
+        def new() -> int:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return tool.main(["check-new-store", str(self.store)])
+
+        self.assertEqual(2, new())
+        make_store(self.store)
+        self.assertEqual(2, new())
+        provision(self.store, none=True)
+        self.assertEqual(2, new())
+        with contextlib.closing(sqlite3.connect(self.store / "gateway.db")) as database, database:
+            database.execute("DELETE FROM timelines")
+        self.assertEqual(0, new())
+        provision(self.store, authority_state(grant(principal=OTHER_PRINCIPAL)))
+        self.assertEqual(2, new())
+
+
+class SecondPlaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.store = self.base / "store"
+        make_store(self.store)
+        self.place = make_second_place(self.base / "second-place")
+        self.copy = self.place / tool.COPY
+
+    def test_the_trials_copies_are_named_and_only_them(self) -> None:
+        self.assertEqual([], tool.trial_copies(self.place, self.store))
+        self.copy.write_bytes(copy_of())
+        unfinished = self.place / f"{tool.COPY}.new"
+        unfinished.write_bytes(copy_of())
+        self.assertEqual([self.copy, unfinished], tool.trial_copies(self.place, self.store))
+        note_key_files(self.store, OTHER_KEY_FILE_ID, KEY_FILE_ID)
+        self.assertEqual([self.copy, unfinished], tool.trial_copies(self.place, self.store))
+
+    def test_anything_else_under_a_copys_name_is_refused_and_left(self) -> None:
+        elsewhere = self.base / "trial-copy"
+        elsewhere.write_bytes(copy_of())
+        for name, content in (
+            ("another key file", copy_of(OTHER_KEY_FILE_ID)),
+            ("another holder", copy_of(holder=1)),
+            ("another record", copy_of(magic=b"RKF1")),
+            ("a short id", copy_of(KEY_FILE_ID[:8])),
+            ("no array of ten", b"\x89" + copy_of()[1:]),
+            ("a cut header", copy_of()[:12]),
+            ("nothing", b""),
+            ("not CBOR", b"made up"),
+        ):
+            with self.subTest(name):
+                self.copy.write_bytes(content)
+                with self.assertRaisesRegex(tool.Refused, "not provably a copy"):
+                    tool.trial_copies(self.place, self.store)
+                self.assertEqual(content, self.copy.read_bytes())
+        for name, put in (
+            ("a link", lambda: self.copy.symlink_to(elsewhere)),
+            ("a directory", self.copy.mkdir),
+        ):
+            with self.subTest(name):
+                self.copy.unlink()
+                put()
+                with self.assertRaisesRegex(tool.Refused, "not provably a copy"):
+                    tool.trial_copies(self.place, self.store)
+
+    def test_without_the_notes_no_copy_is_the_trials(self) -> None:
+        self.copy.write_bytes(copy_of())
+        database = self.store / "gateway.db"
+        with contextlib.closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("DELETE FROM resident_records")
+        with self.assertRaisesRegex(tool.Refused, "not provably a copy"):
+            tool.trial_copies(self.place, self.store)
+        database.unlink()
+        with self.assertRaisesRegex(tool.Refused, "can't tell whose copy"):
+            tool.trial_copies(self.place, self.store)
+        self.assertEqual(copy_of(), self.copy.read_bytes())
+
+    def test_the_shipped_files_name_the_second_place(self) -> None:
+        for name in ("local-erasure.conf", "air-gapped-local-erasure.conf"):
+            drop_in = (ROOT / "deploy/systemd/drop-ins" / name).read_text()
+            self.assertIn(f" --resident-second-place {tool.SECOND_PLACE}\n", drop_in)
+        script = (LISTS / "setup-store.sh").read_text()
+        self.assertIn(f"readonly PLACE={tool.SECOND_PLACE}\n", script)
+        self.assertIn(f"${{PLACE}}/{tool.COPY}", script)
+        self.assertIn(str(tool.SECOND_PLACE), collect_host_facts.COMMANDS["second_place"])
+
+    def test_only_a_copy_of_a_noted_key_file_counts_as_written(self) -> None:
+        clock = [0.0]
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        host = tool.Host(self.store)
+        host.place, host.monotonic, host.sleep = self.place, lambda: clock[0], sleep
+        for content in (copy_of(OTHER_KEY_FILE_ID), b"made up"):
+            self.copy.write_bytes(content)
+            with self.assertRaisesRegex(tool.RunFailed, "no copy of the trial's key file"):
+                tool.await_copy(host, self.store, 1)
+        self.copy.write_bytes(copy_of())
+        tool.await_copy(host, self.store, 1)
 
 
 def list_of(row: int) -> str:
@@ -330,25 +632,131 @@ class RunTests(Fixture):
                 # The holder is up from before the start until the exit has been read.
                 order = [c for c in host.calls if c in ("hold", "start", "stop", "show", "release")]
                 self.assertEqual(["hold", "start"], order[order.index("hold") :][:2])
-                self.assertEqual(["stop", "show", "release"], order[-3:])
+                # The last look at the unit is the one before the store is restored.
+                self.assertEqual(["stop", "show", "release", "show"], order[-4:])
                 self.assertEqual(301 if ticks else 5, values["largest_timeline_events"])
+                self.assertEqual(
+                    (values["storage_bytes"], values["event_count"] + 5), host.stopped
+                )
+                self.assertEqual(tool.tree_digest(host.prepared), tool.tree_digest(host.store))
                 self.assertEqual({PID if row % 2 == 0 else None}, host.namespaces)
                 self.assertEqual(b"trust", (host.store / "trust-state.db").read_bytes())
                 self.assertEqual(b"wal", (host.store / "trust-state.db-wal").read_bytes())
                 self.assertFalse((host.store / "stale").exists())
-                self.assertEqual(tool.tree_size(host.store), values["storage_bytes"])
-                self.assertEqual(tool.database_counts(host.store)[0] - 5, values["event_count"])
+                self.assertIs(True, record["copy_written"])
+                # The restore after the run took this run's copy away.
+                self.assertEqual([tool.MARK], os.listdir(host.place))
                 written = list((self.base / "records").glob(f"row{row}-*.json"))
                 self.assertEqual(record, json.loads(written[0].read_text()))
+
+    def test_a_run_that_ends_any_way_restores_the_prepared_store(self) -> None:
+        def broken(method: str, path: str) -> None:
+            raise ValueError("made up")
+
+        host = self.host(1)
+        prepared = tool.tree_digest(host.prepared)
+        host.hook = broken
+        record = self.run_row(host, 1)
+        self.assertEqual("ValueError: made up", record["failure"])
+        self.assertEqual(prepared, tool.tree_digest(host.store))
+        # So the next run does not refuse the host.
+        host.hook = lambda method, path: None
+        record = self.run_row(host, 1)
+        self.assertEqual("passed", record["status"], record["failure"])
+
+    def test_a_stop_signal_restores_the_prepared_store(self) -> None:
+        for first, second in ((SIGTERM, SIGHUP), (SIGHUP, SIGTERM)):
+            with self.subTest(first.name):
+                shutil.rmtree(self.base, ignore_errors=True)
+                self.base.mkdir()
+                host = self.host(1)
+                previous = [getsignal(each) for each in tool.STOP_SIGNALS]
+                shut_down = host.shut_down
+
+                def stopped_again(shut_down=shut_down, second=second) -> None:
+                    shut_down()
+                    raise_signal(second)
+
+                def signalled(method, path, host=host, first=first, again=stopped_again):
+                    # The second one arrives while the run is being ended.
+                    add_events(host.store / "gateway.db", "written", 1)
+                    host.shut_down = again
+                    raise_signal(first)
+
+                host.hook = signalled
+                arguments = ["run", "--list", str(LISTS / "live.json"), "--row", "1"]
+                arguments += ["--prepared", str(host.prepared), "--replace-store"]
+                arguments += ["--records", str(self.base / "records"), "--origin", "ci"]
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output):
+                    code = tool.main(arguments, host)
+                self.assertEqual((1, "interrupted\n"), (code, output.getvalue()))
+                self.assertEqual(tool.tree_digest(host.prepared), tool.tree_digest(host.store))
+                (written,) = (self.base / "records").glob("*.json")
+                record = json.loads(written.read_text())
+                self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
+                self.assertEqual(previous, [getsignal(each) for each in tool.STOP_SIGNALS])
+
+    def test_a_store_that_cannot_be_restored_is_not_reported_as_passed(self) -> None:
+        host = self.host(1)
+        record = self.run_row(host, 1)
+        self.assertEqual("passed", record["status"], record["failure"])
+        restore, calls = tool.restore, []
+
+        def once(*arguments) -> None:
+            if calls:
+                raise OSError("made up")
+            calls.append(restore(*arguments))
+
+        with mock.patch.object(tool, "restore", once):
+            record = self.run_row(host, 1)
+        self.assertEqual("failed", record["status"])
+        self.assertEqual("the prepared store was not restored: made up", record["failure"])
+        self.assertIsInstance(record["values"]["storage_bytes"], int)
+
+    def test_every_run_has_to_write_the_copy_anew(self) -> None:
+        host = self.host(1)
+        # What an earlier run or the setup left, of the trial's key file.
+        (host.place / tool.COPY).write_bytes(copy_of())
+        (host.place / f"{tool.COPY}.new").write_bytes(copy_of())
+        host.writes_copy = False
+        record = self.run_row(host, 1)
+        self.assertEqual("failed", record["status"])
+        self.assertIn("no copy of the trial's key file was written", record["failure"])
+        self.assertIs(False, record["copy_written"])
+        self.assertEqual([tool.MARK], os.listdir(host.place))
+        # The whole of the workload's time limit was given to the write.
+        limit = json.loads((LISTS / "live.json").read_text())["timeout_ms"]
+        self.assertGreaterEqual(host.clock, limit / 1000)
+
+    def test_a_restore_that_finds_another_copy_keeps_it_and_fails_the_run(self) -> None:
+        host = self.host(1)
+        foreign = copy_of(OTHER_KEY_FILE_ID)
+
+        def replaced(method: str, path: str) -> None:
+            (host.place / f"{tool.COPY}.new").write_bytes(foreign)
+
+        host.hook = replaced
+        record = self.run_row(host, 1)
+        self.assertEqual("failed", record["status"])
+        self.assertIn("the prepared store was not restored", record["failure"])
+        self.assertIn("not provably a copy of the trial's", record["failure"])
+        self.assertEqual(foreign, (host.place / f"{tool.COPY}.new").read_bytes())
+        # Nothing is removed while one of the two isn't the trial's.
+        self.assertEqual(copy_of(), (host.place / tool.COPY).read_bytes())
 
     def test_event_count_is_the_rows_added(self) -> None:
         host = self.host(1)
         record = self.run_row(host, 1)
-        after = tool.database_counts(host.store)[0]
-        self.assertEqual(after - 5, record["values"]["event_count"])
+        self.assertEqual(host.stopped[1] - 5, record["values"]["event_count"])
         self.assertGreater(record["values"]["event_count"], 0)
 
     def test_refusals_change_nothing(self) -> None:
+        def extra_event(host):
+            database = sqlite3.connect(host.store / "gateway.db")
+            with contextlib.closing(database), database:
+                database.execute("INSERT INTO events VALUES ('its-own', 'host', 5)")
+
         def symlinked(host):
             real = host.store.rename(self.base / "real")
             host.store.symlink_to(real)
@@ -364,11 +772,34 @@ class RunTests(Fixture):
             ),
             "not a plain directory": symlinked,
             "holds no gateway.db": lambda h: (h.prepared / "gateway.db").unlink(),
+            "holds no resident-keys.v1.place": lambda h: (h.place / tool.MARK).unlink(),
+            "not provably a copy of the trial's": lambda h: (h.place / tool.COPY).write_bytes(
+                copy_of(OTHER_KEY_FILE_ID)
+            ),
             "never restored": lambda h: (h.prepared / "trust-state.db").write_bytes(b"x"),
             "neither a file": lambda h: (h.prepared / "link").symlink_to("/etc/passwd"),
             "answered no": lambda h: h.state.pop("FragmentPath"),
             "run systemctl daemon-reload": lambda h: h.state.update(NeedDaemonReload="yes"),
             "Python 3.12 or newer": lambda h: setattr(h, "python", (3, 11)),
+            "not the one of the workload": lambda h: h.principal.write_text(
+                principal_document("01JC0GATEWAY0THERPR1NC1PA1")
+            ),
+            "there is no credential": lambda h: h.principal.unlink(),
+            "is not TOML": lambda h: h.principal.write_text("="),
+            "can't open the credential": lambda h: setattr(
+                h, "run", lambda *command: (1, "", "made up")
+            ),
+            "another Principal or actor": lambda h: provision(
+                h.store, authority_state(grant(principal=OTHER_PRINCIPAL))
+            ),
+            "Principal or actor: this": lambda h: provision(
+                h.store, authority_state(grant(actor=OTHER_ACTOR))
+            ),
+            "1 Timelines and Events that": lambda h: add_events(
+                h.store / "gateway.db", "its own", 0
+            ),
+            # One Event more on a Timeline that the prepared store also has.
+            "holds 1 Timelines and Events": extra_event,
         }
         for message, change in cases.items():
             with self.subTest(message):
@@ -376,8 +807,10 @@ class RunTests(Fixture):
                 self.base.mkdir()
                 host = self.host(1)
                 change(host)
+                before = contents(host.store)
                 with self.assertRaisesRegex(tool.Refused, message):
                     self.run_row(host, 1)
+                self.assertEqual(before, contents(host.store))
                 self.assertTrue((host.store / "stale/file").exists())
                 self.assertFalse((self.base / "records").exists())
                 self.assertNotIn("start", host.calls)
@@ -410,7 +843,7 @@ class RunTests(Fixture):
     def assert_failed(self, message: str, change, row: int = 1) -> dict:
         shutil.rmtree(self.base, ignore_errors=True)
         self.base.mkdir()
-        host = self.host(row)
+        host = self.failed_host = self.host(row)
         change(host)
         record = self.run_row(host, row)
         self.assertEqual("failed", record["status"])
@@ -523,12 +956,11 @@ class RunTests(Fixture):
 
         record = self.assert_failed("status 409", refuse_signals)
         values = record["values"]
-        host_store = self.base / "store"
         self.assertEqual(4, values["execution_steps"])
         self.assertGreater(values["output_bytes"], 0)
         self.assertGreater(values["memory_bytes"], 2000 * 1024)
-        self.assertEqual(tool.tree_size(host_store), values["storage_bytes"])
-        self.assertEqual(tool.database_counts(host_store)[0] - 5, values["event_count"])
+        stopped = (values["storage_bytes"], values["event_count"] + 5)
+        self.assertEqual(stopped, self.failed_host.stopped)
         self.assertEqual(5, values["largest_timeline_events"])
 
     def test_a_failed_run_leaves_what_it_cannot_read_null(self) -> None:
@@ -711,6 +1143,11 @@ class ReplayTests(Fixture):
             with self.subTest(data), self.assertRaisesRegex(tool.RunFailed, "CBOR"):
                 tool.cbor_item(data)
         self.assertEqual(([None, True, 300], 6), tool.cbor_item(b"\x83\xf6\xf5\x19\x01\x2c"))
+        # A map is decoded only where one is asked for, at any depth.
+        nested = b"\x81\xa1\x61a\xa0"
+        self.assertEqual(([{"a": {}}], 5), tool.cbor_item(nested, maps=True))
+        with self.assertRaisesRegex(tool.RunFailed, "CBOR"):
+            tool.cbor_item(nested)
 
 
 class ListTests(unittest.TestCase):
@@ -790,10 +1227,16 @@ class ListTests(unittest.TestCase):
             (base / "store").mkdir()
             (base / "store/gateway.db").write_bytes(b"db")
             (base / "store/trust-state.db").write_bytes(b"trust")
+            (base / "place").mkdir()
             script = (LISTS / "setup-store.sh").read_text()
             # The test runs the script's own save stage on a temporary store, without root.
             for old, new in (
                 ("readonly STORE=/var/lib/pigloros", f"readonly STORE={base / 'store'}"),
+                ("readonly PLACE=/mnt/keys/gateway", f"readonly PLACE={base / 'place'}"),
+                (
+                    "readonly KEYS=/usr/local/sbin/piglor-gateway-resident-keys",
+                    f"readonly KEYS={base / 'bin/keys'}",
+                ),
                 ("[[ ${EUID} -eq 0 ]]", "true"),
             ):
                 self.assertIn(old, script)
@@ -815,6 +1258,31 @@ class ListTests(unittest.TestCase):
                 )
 
             command("systemctl", "exit 3")
+
+            def status(*lines: str) -> None:
+                command("keys", "\n".join(["cat <<'STATUS'", *lines, "STATUS"]))
+
+            def refused(reason: str) -> None:
+                done = save(str(base / "prepared"))
+                self.assertNotEqual(0, done.returncode)
+                self.assertIn(reason, done.stderr)
+                self.assertEqual(["bin", "place", "setup.sh", "store"], sorted(os.listdir(base)))
+
+            status("Check code: entered")
+            refused("there is no copy of the key file")
+            (base / "place" / tool.COPY).write_bytes(copy_of())
+            for unproven in (
+                ("Check code: not entered, so the backup isn't proven.",),
+                ("Check code: entered", "No proven backup of the key file."),
+                ("Backup: none. Set one up with set-up-backup.",),
+            ):
+                status(*unproven)
+                refused("the backup isn't proven")
+            command("keys", "echo 'Check code: entered'\nexit 1")
+            self.assertNotEqual(0, save(str(base / "prepared")).returncode)
+            self.assertFalse((base / "prepared").exists())
+            status("Confirmed copy: number 3", "Check code: entered")
+
             command("cp", "exit 1")
             self.assertNotEqual(0, save(str(base / "prepared")).returncode)
             self.assertFalse((base / "prepared").exists())
@@ -825,6 +1293,94 @@ class ListTests(unittest.TestCase):
             self.assertEqual(0, done.returncode, done.stderr)
             self.assertEqual(["gateway.db"], os.listdir(base / "prepared"))
             self.assertFalse((base / "prepared.partial").exists())
+
+    def test_a_host_with_a_local_principal_keeps_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            credential = base / "credstore/pigloros.local-principal.cred"
+            for path in (base / "store/gateway.db", credential):
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"a person's")
+            script = (LISTS / "setup-store.sh").read_text()
+            # The script's own principal stage, on made-up directories and without root.
+            for old, new in (
+                ("readonly STORE=/var/lib/pigloros", f"readonly STORE={base / 'store'}"),
+                (
+                    "readonly CREDSTORE=/etc/credstore.encrypted",
+                    f"readonly CREDSTORE={credential.parent}",
+                ),
+                ("[[ ${EUID} -eq 0 ]]", "true"),
+            ):
+                self.assertIn(old, script)
+                script = script.replace(old, new)
+            (base / "setup.sh").write_text(script)
+            (base / "bin").mkdir()
+            (base / "bin/systemctl").write_text("#!/bin/sh\nexit 3\n")
+            (base / "bin/systemctl").chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(base / "setup.sh"), "principal"],
+                env={**os.environ, "PATH": f"{base / 'bin'}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(0, done.returncode)
+            self.assertIn("already has a Local Principal", done.stderr)
+            self.assertEqual(b"a person's", credential.read_bytes())
+
+    def test_no_trial_principal_is_made_on_a_store_that_is_not_new(self) -> None:
+        for wrapper in (None, "epf1_parity", "epf1_acceptance"):
+            with self.subTest(wrapper), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                for name in ("store", "credstore", "bin", "scripts/epf1_budgets"):
+                    (base / name).mkdir(parents=True)
+                shutil.copyfile(tool.__file__, base / "scripts/epf1_budget_tool.py")
+                script = (LISTS / "setup-store.sh").read_text()
+                for old, new in (
+                    ("readonly STORE=/var/lib/pigloros", f"readonly STORE={base / 'store'}"),
+                    (
+                        "readonly CREDSTORE=/etc/credstore.encrypted",
+                        f"readonly CREDSTORE={base / 'credstore'}",
+                    ),
+                    ("[[ ${EUID} -eq 0 ]]", "true"),
+                ):
+                    self.assertIn(old, script)
+                    script = script.replace(old, new)
+                run = base / "scripts/epf1_budgets/setup-store.sh"
+                run.write_text(script)
+                if wrapper:
+                    (base / "scripts" / wrapper).mkdir()
+                    run = base / "scripts" / wrapper / "setup-store.sh"
+                    shutil.copyfile(ROOT / "scripts" / wrapper / "setup-store.sh", run)
+                for name, body in (
+                    ("systemctl", '[ "$1" != is-active ]'),
+                    ("systemd-creds", 'for last; do :; done; : >"$last"'),
+                ):
+                    (base / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+                    (base / "bin" / name).chmod(0o755)
+                (base / "bin/python3").symlink_to(sys.executable)
+
+                def principal(run=run, base=base) -> subprocess.CompletedProcess:
+                    return subprocess.run(
+                        ["bash", str(run), "principal"],
+                        env={**os.environ, "PATH": f"{base / 'bin'}:{os.environ['PATH']}"},
+                        capture_output=True,
+                        text=True,
+                    )
+
+                make_store(base / "store")
+                before = contents(base / "store")
+                done = principal()
+                self.assertNotEqual(0, done.returncode)
+                self.assertIn("records a Principal or holds a Timeline", done.stderr)
+                self.assertEqual([], list((base / "credstore").iterdir()))
+                self.assertEqual(before, contents(base / "store"))
+                provision(base / "store", none=True)
+                database = sqlite3.connect(base / "store/gateway.db")
+                with contextlib.closing(database), database:
+                    database.execute("DELETE FROM timelines")
+                done = principal()
+                self.assertEqual(0, done.returncode, done.stderr)
+                self.assertTrue((base / "credstore/pigloros.local-principal.cred").exists())
 
     def test_rows_use_the_shipped_unit_and_drop_in_of_their_mode(self) -> None:
         for name in LIST_NAMES:
@@ -896,6 +1452,7 @@ def record(row: int, run: int, **values) -> dict:
         "status": "passed",
         "failure": None,
         "identity": identity,
+        "copy_written": True,
         "claimed_maxima": {"horizon_ticks": 120},
         "values": {**measured, **values},
     }
@@ -960,6 +1517,11 @@ class SummaryTests(unittest.TestCase):
         cases = {
             "no records": [],
             "unknown record format": changed(0, ["format"], 1),
+            "made without a copy of the key file": changed(0, ["copy_written"], False),
+            "row 1 run of 0: made without a copy": [
+                {key: value for key, value in item.items() if key != "copy_written"}
+                for item in runs()
+            ],
             "failed: boom": [
                 {**item, "status": "failed", "failure": "boom"} for item in runs()
             ],
@@ -1104,7 +1666,7 @@ class HostTests(Fixture):
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA wal_autocheckpoint = 0")
         with connection:
-            connection.execute("INSERT INTO events VALUES ('host', 5)")
+            connection.execute("INSERT INTO events VALUES ('event-5', 'host', 5)")
         self.assertTrue((self.base / "live/gateway.db-wal").stat().st_size)
         self.assertEqual((6, 5), tool.database_counts(self.base / "live"))
         with connection:

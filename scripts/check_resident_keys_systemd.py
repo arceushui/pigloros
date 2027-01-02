@@ -281,12 +281,14 @@ def set_up_local_erasure(
     mode: str = "local",
     principal: str | None = LOCAL_PRINCIPAL,
     trust: dict | None = None,
+    trust_state: bool = True,
 ) -> None:
     """Gives the database an erasure identity as an operator does, with the
     shipped units, and leaves the credentials that serving under it needs.
     ``mode`` is the deployment scope of the host: ``local`` or ``air-gapped``.
     ``principal`` is ``None`` on a host whose Local Principal is provisioned
     already, and ``trust`` holds what ``make_trust`` made before this call.
+    ``trust_state`` is false on a host that keeps its trust state store.
     """
     trust = trust or make_trust(signer_tool, work, mode)
     credentials = [
@@ -294,10 +296,12 @@ def set_up_local_erasure(
         ("pigloros.local-erasure-signer", os.urandom(32)),
         ("pigloros.gateway-export-signer", os.urandom(32)),
     ]
-    steps = ["trust-state", "local-erasure", "export-signer"]
+    steps = ["local-erasure", "export-signer"]
     if principal is not None:
         credentials.append(("pigloros.local-principal", principal.encode()))
-        steps.insert(1, "local-principal")
+        steps.insert(0, "local-principal")
+    if trust_state:
+        steps.insert(0, "trust-state")
     root("mkdir", "-p", "-m", "0700", CREDENTIALS)
     for name, content in credentials:
         source = pathlib.Path(work, name)

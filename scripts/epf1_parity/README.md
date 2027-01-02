@@ -9,7 +9,7 @@ and is not part of the release binary.
 | List | Rows | What it does and requires |
 | --- | --- | --- |
 | `fork.json` | 5, 6 | One Fork and one ensemble with an adversarial condition, 3 Ticks each. Their content must equal `expected.json`. |
-| `replay.json` | 3, 4 | One export and one `replay-v1` Replay that ends `complete`, `verified-exact` and `exact`. |
+| `replay.json` | 3, 4 | One export whose records name the World Plugin, and one `replay-v1` Replay of it that ends `complete`, `verified-exact` and `exact`. |
 | `erasure.json` | 3, 4 | An export and a finished Replay, then the erasure of the person's data. |
 
 Each Fork, ensemble and Replay must report the digest of the row's EPF1.
@@ -23,6 +23,11 @@ state, last committed Tick and failure, and `replay_claim`. Equal content is rec
 `complete` fails its step and records no verdict. A Tick is one group of the three area Events in list
 order. The schema versions are read from a copy of the store after the stop, because
 `listEvents` does not state them. The program attests no trust, revocation or closure.
+
+**Replay.** Every member of the export is read, and every record in its `EXP1` member must have a
+`plugin_versions` list that names the World Plugin, `world`: ADR-142 Amendment 2 section 12 asks
+that "an export made by the deployed binary has a `plugin_versions` list that isn't empty and
+names the World Plugin, and its Replay is `verified-exact`".
 
 **Erasure.** In this order, and any other answer fails:
 
@@ -64,7 +69,9 @@ serves, and to the engine case `apps/pos-experiment/tests/fork_parity/ordinary.j
 Prepare as for the [budget runs](../epf1_budgets/README.md#preparing-a-vm), from a new first
 start, with `scripts/epf1_parity/setup-store.sh` in place of the budget `setup-store.sh`. It is
 that script with the `erasure.request` and `erasure.read` operations added; the budget store's
-grants stay as they are. Give a cloned VM its own machine ID before preparing it, or `judge`
+grants stay as they are. The store has
+[the backup of the trial key file](../epf1_budgets/README.md#the-backup-of-the-trial-key-file), as
+there. Give a cloned VM its own machine ID before preparing it, or `judge`
 refuses the pair. Save to a directory of its own, then install the positive-registration
 drop-in of the host's mode beside the Local erasure drop-in, as for the budget runs.
 
@@ -83,13 +90,19 @@ python3 scripts/epf1_parity_tool.py judge local-record.json air-gapped-record.js
 On the Air-Gapped host pass `--mode air-gapped`; the requests are then made from inside the
 service's network namespace.
 
+The program replaces and removes the database and the key file, so it refuses what the
+[budget runs](../epf1_budgets/README.md#preparing-a-vm) refuse: state that is not trial state, and
+a store with a Timeline or an Event that the prepared store lacks.
+
 Each list starts from the prepared store restored as a whole, the database and the resident key
-file together. **At the end the program removes both**, because an erasure also stays in the key
-file's deletion log. Set both up anew before the Gateway is used again.
+file together, with the copy at the second place removed; the Gateway writes it anew, and the list
+fails unless it has (`copy_written`). **At the end the program removes the database, the key file
+and the copy**, because an erasure also stays in the key file's deletion log. Set them up anew
+before the Gateway is used again.
 
 A run writes one record, failed runs included. Exit status: 0 passed, 1 failed, 2 refused
-(nothing changed). `SIGINT`, `SIGTERM` and `SIGHUP` end a run as failed, and the database and the
-key file are still removed; after a `SIGKILL` or a power loss, remove them by hand.
+(nothing changed). `SIGINT`, `SIGTERM` and `SIGHUP` end a run as failed, and the database, the key
+file and the copy are still removed; after a `SIGKILL` or a power loss, remove them by hand.
 
 A record names its machine by a SHA-256 of `/etc/machine-id` under a domain of this program,
 never by the ID itself. A host without one is refused.

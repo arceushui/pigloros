@@ -1,5 +1,6 @@
 # Runs the EPF1 budget workloads regularly, to notice a failed workload, unequal
-# values or a large rise early, and the release parity program on the same build.
+# values or a large rise early, and the release parity program and the release
+# acceptance cases on the same build.
 # It is never a required check. Its values choose no ceiling and are no release
 # evidence: the official runs are on the release VMs.
 #
@@ -102,6 +103,15 @@ jobs:
           --work "${RUNNER_TEMP}/epf1"
           --gateway target/release/piglor-gateway
           --signer target/debug/sign-conformance-report
+      - name: Run the release acceptance cases in Local and Air-Gapped mode
+        # A case that does not refuse, or a client run that does not finish, fails the job.
+        if: ${{ !cancelled() && steps.measure.outcome != 'skipped' }}
+        timeout-minutes: 10
+        run: >
+          python3 scripts/epf1_budgets_ci.py acceptance
+          --work "${RUNNER_TEMP}/epf1"
+          --gateway target/release/piglor-gateway
+          --signer target/debug/sign-conformance-report
       - name: Upload the run records
         if: ${{ !cancelled() && steps.measure.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -111,4 +121,5 @@ jobs:
             ${{ runner.temp }}/epf1/records
             ${{ runner.temp }}/epf1/proposed-baseline.json
             ${{ runner.temp }}/epf1/parity-records
+            ${{ runner.temp }}/epf1/acceptance-records
           if-no-files-found: warn

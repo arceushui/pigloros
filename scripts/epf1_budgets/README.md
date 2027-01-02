@@ -20,14 +20,41 @@ without the Local Fork socket, and copy the reviewed tree to it. `setup-store.sh
 the workloads need on top of those steps:
 
 1. Do the README's install and first start.
-2. `setup-store.sh principal` provisions the Local Principal and the World bodies of the lists.
-3. Do the README's trust state and erasure bundle steps. The owner signs with the
-   passphrase-encrypted keys of the signing tool those steps name.
+2. `setup-store.sh principal` provisions the Local Principal and the World bodies of the lists. It
+   refuses a host that already has a Local Principal, and a store that records one or holds a
+   Timeline.
+3. Do the README's trust state, erasure bundle and export signing key steps (Provision steps 4,
+   5 and 6). The owner signs with the passphrase-encrypted keys of the signing tool those steps
+   name. Without the export signing key the serve unit of step 6 does not start.
 4. The owner switches the resident keys on and installs `pigloros.gateway-revocation-signer`.
+   This store is new and holds nothing, so the keys go on before the Serve step.
 5. `setup-store.sh consent` runs `provision-local-principal` again.
-6. Do the README's Serve step, then `systemctl stop piglor-gateway.service`.
-7. `setup-store.sh save <directory>` copies the store, without the trust state store. It copies
-   to `<directory>.partial` and renames it, so a failed save leaves no `<directory>`.
+6. The owner mounts another disk at `/mnt/keys/gateway`, for `pigloros` alone, and sets the backup
+   up there with a recovery key made for the trial: steps 1 to 3 of
+   [Setting up the backup and proving it](../../docs/resident-keys-operator-guide.md#setting-up-the-backup-and-proving-it).
+7. Do the README's Serve step, which writes the copy, then
+   `systemctl stop piglor-gateway.service`.
+8. The owner proves the copy: steps 5 and 6 of that section.
+9. `setup-store.sh save <directory>` copies the store, without the trust state store. It refuses
+   without a copy at the second place and an entered check code. It copies to
+   `<directory>.partial` and renames it, so a failed save leaves no `<directory>`.
+
+## The backup of the trial key file
+
+Every measurement and test run on a release host is made with this backup, so the units and host
+facts that are approved already name the second place. The shipped erasure drop-ins name
+`/mnt/keys/gateway`, and `storage_bytes` doesn't count what is there.
+
+Each restore of the prepared store, by this tool, the parity program and the acceptance run,
+removes `resident-keys.v1.copy` there: a copy newer than the restored key file would stop the
+start. The Gateway then writes it anew, and a run fails unless it has: a record says
+`copy_written`. The mark `resident-keys.v1.place` stays, since the Gateway writes no copy to a
+directory without it. A tool removes a copy only if its clear header names a key file that the
+database notes, and refuses otherwise.
+
+At the switch to production, `reset_trial_host.py` removes the trial copy with the trial state.
+The new store then sets the backup up again with the real recovery key, as
+[the guide](../../docs/resident-keys-operator-guide.md#setting-up-the-backup-and-proving-it) says.
 
 **The workloads need recorded consent.** Rooms, exports, Replays and Forks depend on it;
 `live.json` and `deterministic.json` start by reading it from the Session.
@@ -51,6 +78,49 @@ the same name.
 Prepare from a new first start: a store that has run a workload holds its writes. The trust state
 store stays, and its README step is skipped when it exists.
 
+## Between phases
+
+`scripts/reset_trial_host.py` removes the state of a measurement VM. Stop the Gateway first. It
+shows what it would remove, and removes it only with `--remove`:
+
+```bash
+# A new first start under the same trust, which keeps the trust state store and its anchor.
+sudo python3 scripts/reset_trial_host.py --fresh-start --remove
+# Everything a qualification build left, before the real trust state store is made.
+sudo python3 scripts/reset_trial_host.py --trial-release-trust release-trust.toml --remove
+```
+
+It refuses unless the state is trial state, so it does not touch a store that was set up for a
+person: the host's Local Principal credential is that of `setup-store.sh`, and every grant the
+store records names its Principal and actor. A store that records none, or no database, passes only
+without a resident key file older than that credential. It also refuses a host whose
+`/var/lib/pigloros-owner-store` holds anything. The second form also needs an installed build with a
+provisional release table and the trial's own anchor. `--fresh-start --saved-stores` also removes
+the stores that `save` made under `/root`, which hold resident key files. Run records stay. Both
+forms remove the trial copy at the second place first, and refuse a copy there that the database
+doesn't name. They also refuse while `/mnt/keys/gateway` isn't a mount point and the key file has,
+or may have, a backup: the trial copy would stay on that disk.
+
+## Qualification build for the release VMs
+
+The first runs on the release VMs use a build with a provisional release table under the owner's
+trial keys. On the build computer, from a clean checkout, with the two trial release trust files:
+
+```bash
+cargo build -p pos-conformance --locked --example release_table_rows
+python3 scripts/make_provisional_table.py \
+  --release-trust-local release-trust-local.toml \
+  --release-trust-air-gapped release-trust-airgap.toml \
+  --row-writer target/debug/examples/release_table_rows \
+  --evaluator <evaluator> --notices <notices> --output /var/tmp/trial
+python3 scripts/release_build.py build --measurement --table /var/tmp/trial/table \
+  --closure /var/tmp/trial/closure --evaluator <evaluator> --notices <notices> \
+  --output /var/tmp/trial-release
+```
+
+The tool reads the two public anchors and no private key. Every record is marked provisional, so
+`make_release_table.py` and `check_release_table_tree.py` without `--measurement` refuse it.
+
 ## Before a run
 
 - The VM has no swap, no other service load and the other VM is shut down; nothing else runs on
@@ -70,10 +140,14 @@ The scheduled CI run passes `ci`. A set of records must have one origin. Final r
 origin of the runs that chose the ceilings.
 
 `--replace-store` allows the tool to replace the contents of `/var/lib/pigloros`, except
-`trust-state.db` and its companion files. It refuses while the service runs. Every started run
-writes one record, failed runs included; keep them all. Exit status: 0 passed, 1 failed, 2
-refused (nothing changed). A failed record keeps every raw value that could still be read; the
-rest are null. A row 3 to 6 run that counts no `execution_steps` fails.
+`trust-state.db` and its companion files. It refuses while the service runs, and replaces only
+trial state: it asks what [the reset](#between-phases) asks, and every Timeline and Event of the
+store must also be in the prepared store. A run restores the prepared store again when it ends,
+also after a failure, an interrupt or `SIGTERM`, so the next run starts from it; a host where that
+fails records a failed run. Every started run writes one record, failed runs included; keep them
+all. Exit status: 0 passed, 1 failed, 2 refused
+(nothing changed). A failed record keeps every raw value that could still be read; the rest are
+null. A row 3 to 6 run that counts no `execution_steps` fails.
 
 During a run the tool keeps a transient unit, `epf1-budget-holder.service`, ordered after the
 service, because systemd unloads a stopped unit that nothing refers to and forgets how it exited.

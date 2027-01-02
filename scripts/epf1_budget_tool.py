@@ -2,9 +2,14 @@
 """Measure the EPF1 budgets of the Gateway release rows, and judge a set of runs.
 
 `run` is one run of one row on its release VM, as root: it restores the prepared
-store, starts the shipped serve unit, sends the workload list, stops the unit and
-writes one JSON record. `summarize` takes records: without `--ceilings` it chooses
-the ceilings from a preliminary set, with it it judges a final set against them.
+store, starts the shipped serve unit, sends the workload list, stops the unit,
+restores the prepared store again and writes one JSON record. It refuses a host
+whose state is not trial state. Every run is made with a backup of the trial's key
+file: a restore removes the copy at the second place, and a run fails unless the
+Gateway writes it anew. `check-new-store` refuses a store that records a Principal
+or holds a Timeline, for `setup-store.sh`. `summarize` takes records: without
+`--ceilings` it chooses the ceilings from a
+preliminary set, with it it judges a final set against them.
 
 A value that cannot be read is recorded as null and fails the run; it is never 0.
 Needs Python 3.12 or newer, on Linux.
@@ -20,12 +25,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +49,20 @@ STORE_DIRECTORY = Path("/var/lib/pigloros")
 # The trust state store is provisioned once per build and never restored.
 TRUST_FILES = frozenset(f"trust-state.db{suffix}" for suffix in ("", "-wal", "-shm", "-journal"))
 DATABASE = "gateway.db"
+KEY_FILE = "resident-keys.v1"
+# The second place that the shipped erasure drop-ins name, and what a Gateway keeps there.
+SECOND_PLACE = Path("/mnt/keys/gateway")
+COPY = f"{KEY_FILE}.copy"
+# Left by setting the backup up; a Gateway writes no copy to a directory without it.
+MARK = f"{KEY_FILE}.place"
+COPIES = (COPY, f"{COPY}.new")
+CREDENTIAL_STORE = "/etc/credstore.encrypted"
+PRINCIPAL_CREDENTIAL = "pigloros.local-principal"
+# The Local Principal that epf1_budgets/setup-store.sh provisions, and no other setup.
+TRIAL_PRINCIPAL = "01JC0GATEWAYQ0CA1PR1NC1PA1"
+TRIAL_ACTORS = ["01JC0GATEWAYF1XTVREACT0R00"]
+# The signals that end a run as an interrupt does, so that it still cleans up.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 ADDRESS = ("127.0.0.1", 8080)
 CLONE_NEWNET = 0x40000000  # linux/sched.h
 RECORD_FORMAT = 2
@@ -82,11 +103,17 @@ PAIR_EQUAL = ("host_calls", "event_count", "execution_steps", "simulation_time_n
 
 
 class Refused(Exception):
-    """The run did not start, and nothing was changed."""
+    """The run did not start and nothing was changed, except after a removal or a reload
+    that failed in `reset_trial_host.py`.
+    """
 
 
 class RunFailed(Exception):
     """A started run failed, or a set of records does not pass."""
+
+
+# What reading a store that is damaged or of another layout raises.
+UNREADABLE = (OSError, sqlite3.Error, ValueError, TypeError, IndexError, KeyError, RunFailed)
 
 
 class Host:
@@ -102,6 +129,8 @@ class Host:
         self.proc = proc
         self.cgroups = cgroups
         self.machine_id = Path("/etc/machine-id")
+        self.principal = Path(CREDENTIAL_STORE, f"{PRINCIPAL_CREDENTIAL}.cred")
+        self.place = SECOND_PLACE
         self.python = sys.version_info[:2]
         self.sleep = time.sleep
         self.monotonic = time.monotonic
@@ -110,6 +139,10 @@ class Host:
         return subprocess.run(
             ["systemctl", *arguments], check=True, capture_output=True, text=True
         ).stdout
+
+    def run(self, *command: str) -> tuple[int, str, str]:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace")
+        return done.returncode, done.stdout, done.stderr
 
     def systemd_run(self, *arguments: str) -> None:
         subprocess.run(["systemd-run", *arguments], check=True, capture_output=True, text=True)
@@ -215,13 +248,13 @@ def tree_digest(directory: Path) -> str:
 
 
 @contextlib.contextmanager
-def database_copy(directory: Path):
-    """The database of a stopped store, opened read-only on a copy with its `-wal` file."""
+def database_copy(directory: Path, database_name: str = DATABASE):
+    """A database of a stopped store, opened read-only on a copy with its `-wal` file."""
     with tempfile.TemporaryDirectory() as scratch:
-        for name in (DATABASE, f"{DATABASE}-wal"):
-            if name == DATABASE or (directory / name).exists():
+        for name in (database_name, f"{database_name}-wal"):
+            if name == database_name or (directory / name).exists():
                 shutil.copyfile(directory / name, Path(scratch, name))
-        uri = f"{Path(scratch, DATABASE).as_uri()}?mode=ro"
+        uri = f"{Path(scratch, database_name).as_uri()}?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as database:
             yield database
 
@@ -241,10 +274,238 @@ def database_counts(directory: Path) -> tuple[int, int]:
     return events, longest
 
 
+@contextlib.contextmanager
+def handling(handler, *numbers: signal.Signals):
+    """`handler` for these signals, and the handlers of before afterwards."""
+    previous = [(number, signal.signal(number, handler)) for number in numbers]
+    try:
+        yield
+    finally:
+        for number, old in previous:
+            signal.signal(number, old)
+
+
+def interrupt(number: int, frame) -> None:
+    raise KeyboardInterrupt
+
+
 def check_swap_off(host: Host) -> None:
     lines = (host.proc / "swaps").read_text(encoding="utf-8").split("\n")
     if any(line.strip() for line in lines[1:]):
         raise RunFailed("swap is on")
+
+
+def credential_document(run, credential: Path, name: str) -> dict:
+    """The TOML of the encrypted credential ``name``; ``run`` runs one command of the host."""
+    code, out, err = run("systemd-creds", "decrypt", f"--name={name}", str(credential), "-")
+    if code != 0:
+        raise Refused(f"can't open the credential {name}: {err.strip()}")
+    try:
+        return tomllib.loads(out)
+    except tomllib.TOMLDecodeError as error:
+        raise Refused(f"the credential {name} is not TOML: {error}") from error
+
+
+def recorded_grants(store: Path) -> list[tuple[str, str, list[str]]]:
+    """The grantor, the grantee and the actors of each grant that a stopped store records."""
+    with database_copy(store) as database:
+        states = database.execute("SELECT state_cbor FROM authority_state").fetchall()
+    grants = []
+    for (state,) in states:
+        magic, version, encoded = cbor_item(state)[0][:3]
+        if (magic, version) != (b"APS1", 1):
+            raise ValueError("an unknown authority record")
+        for each in encoded:
+            fields = cbor_item(each)[0]
+            grantor, (_, grantee), scope = fields[3], fields[4], fields[6]
+            actors = [ulid_text(actor) for actor in scope[4]]
+            grants.append((ulid_text(grantor[2]), ulid_text(grantee[2]), actors))
+    return grants
+
+
+def check_trial_store(store: Path, credential: Path) -> None:
+    """Refuse a store provisioned with another Principal or other actors.
+
+    A store that is provisioned with none passes only without a key file older than the
+    trial setup's ``credential``.
+    """
+    try:
+        names = sorted(path.name for path in store.iterdir()) if store.is_dir() else []
+        if f"{DATABASE}-journal" in names:
+            raise Refused(f"{store / DATABASE} has a leftover journal")
+        grants = recorded_grants(store) if DATABASE in names else []
+        older = [
+            name
+            for name in names
+            if not grants
+            and name.startswith(KEY_FILE)
+            and (store / name).lstat().st_mtime < credential.stat().st_mtime
+        ]
+    except UNREADABLE as error:
+        raise Refused(
+            f"can't read which Principal {store} is provisioned with:"
+            f" {type(error).__name__}: {error}"
+        ) from error
+    trial = (TRIAL_PRINCIPAL, TRIAL_PRINCIPAL, TRIAL_ACTORS)
+    if any(grant != trial for grant in grants):
+        raise Refused(
+            f"{store} is provisioned with another Principal or actor: this is not trial state"
+        )
+    if older:
+        raise Refused(
+            f"{store} records no Local Principal and holds {', '.join(older)}, older than the"
+            " trial setup: this is not trial state"
+        )
+
+
+def check_trial_state(run, credential: Path, store: Path) -> None:
+    """Refuse a host whose credential or whose stopped store is not the trial setup's.
+
+    Every tool that replaces or removes a store asks this first.
+    """
+    if not credential.exists():
+        raise Refused(
+            f"there is no credential {PRINCIPAL_CREDENTIAL}, so nothing shows that this state"
+            " is trial state; remove it by hand"
+        )
+    principal = credential_document(run, credential, PRINCIPAL_CREDENTIAL)
+    stated = (principal.get("principal_id"), principal.get("actor_entity_ids"))
+    if stated != (TRIAL_PRINCIPAL, TRIAL_ACTORS):
+        raise Refused(
+            "the Local Principal of this host is not the one of the workload lists' setup"
+            " script: this is not trial state"
+        )
+    check_trial_store(store, credential)
+
+
+def store_ids(directory: Path) -> set[tuple[str, str]]:
+    """The Timeline and Event IDs of the database of a stopped store."""
+    with database_copy(directory) as database:
+        return {
+            *(("Timeline", each) for (each,) in database.execute("SELECT id FROM timelines")),
+            *(("Event", each) for (each,) in database.execute("SELECT event_id FROM events")),
+        }
+
+
+def check_only_prepared(store: Path, prepared: Path) -> None:
+    """Refuse a database that holds a Timeline or an Event that ``prepared`` lacks.
+
+    A store without a database and a key file passes.
+    """
+    database_files = (f"{DATABASE}-", KEY_FILE)
+    try:
+        if not any(
+            path.name == DATABASE or path.name.startswith(database_files)
+            for path in store.iterdir()
+        ):
+            return
+        lacking = store_ids(store) - store_ids(prepared)
+    except UNREADABLE as error:
+        raise Refused(
+            f"{store} can't be compared with {prepared}: {type(error).__name__}: {error}"
+        ) from error
+    if lacking:
+        raise Refused(
+            f"{store} holds {len(lacking)} Timelines and Events that {prepared} lacks:"
+            " it is not the prepared store's trial state"
+        )
+
+
+def check_new_store(store: Path) -> None:
+    """Refuse a store that records a Principal or holds a Timeline."""
+    try:
+        grants = recorded_grants(store)
+        with database_copy(store) as database:
+            timelines = database.execute("SELECT COUNT(*) FROM timelines").fetchone()[0]
+    except UNREADABLE as error:
+        raise Refused(f"can't read {store}: {type(error).__name__}: {error}") from error
+    if grants or timelines:
+        raise Refused(f"{store} records a Principal or holds a Timeline: it is not new")
+
+
+def noted_key_files(store: Path) -> set[bytes]:
+    """The ids of the Gateway's key files that the database of a stopped store notes."""
+    with database_copy(store) as database:
+        # The notes of the key files, under the Gateway's holder code.
+        found = database.execute(
+            "SELECT record FROM resident_records WHERE kind = 1 AND record_key = x'00'"
+        ).fetchall()
+    return {
+        bytes(note["file_id"])
+        for (record,) in found
+        for note in cbor_item(record, maps=True)[0]
+    }
+
+
+def copy_file_id(path: Path) -> bytes | None:
+    """The key file id in the clear header of the copy at `path`; None for anything else."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    with path.open("rb") as copy:
+        head = copy.read(64)
+    fields, at = [], 1
+    try:
+        # An `RKC1` of the Gateway: magic, version, suite, holder and file id come first.
+        for _ in range(5):
+            field, at = cbor_item(head, at)
+            fields.append(field)
+    except UNREADABLE:
+        return None
+    magic, version, _, holder, file_id = fields
+    if (head[:1], magic, version, holder) != (b"\x8a", b"RKC1", 1, 0) or len(file_id) != 16:
+        return None
+    return file_id
+
+
+def trial_copies(place: Path, trial_store: Path) -> list[Path]:
+    """The copies at the second place, each of a key file that `trial_store` notes.
+
+    Refuses anything else under a copy's name: nothing then shows that it is the trial's.
+    """
+    found = [place / name for name in COPIES if os.path.lexists(place / name)]
+    if not found:
+        return found
+    try:
+        noted = noted_key_files(trial_store)
+        ids = [copy_file_id(path) for path in found]
+    except UNREADABLE as error:
+        raise Refused(
+            f"can't tell whose copy is at {place}: {type(error).__name__}: {error};"
+            " nothing there is removed"
+        ) from error
+    for path, file_id in zip(found, ids):
+        if file_id not in noted:
+            raise Refused(
+                f"{path} is not provably a copy of the trial's key file, so it is left;"
+                " see what it is and remove it by hand"
+            )
+    return found
+
+
+def check_second_place(host: Host, prepared: Path) -> None:
+    """Refuse a second place that isn't set up, or that holds a copy that isn't the trial's."""
+    mark = host.place / MARK
+    if mark.is_symlink() or not mark.is_file():
+        raise Refused(
+            f"{host.place} holds no {MARK}: mount the second place's disk there and set the"
+            " backup up"
+        )
+    trial_copies(host.place, prepared)
+
+
+def await_copy(host: Host, prepared: Path, timeout: float) -> None:
+    """Wait for the running Gateway's copy of the trial's key file at the second place.
+
+    The restore removed the earlier one, so the Gateway has written this one since.
+    """
+    noted = noted_key_files(prepared)
+    deadline = host.monotonic() + timeout
+    while copy_file_id(host.place / COPY) not in noted:
+        if host.monotonic() >= deadline:
+            raise RunFailed(
+                f"no copy of the trial's key file was written to {host.place} in {timeout} s"
+            )
+        host.sleep(0.1)
 
 
 def check_restore(host: Host, prepared: Path, replace_store: bool) -> None:
@@ -268,7 +529,13 @@ def check_restore(host: Host, prepared: Path, replace_store: bool) -> None:
 
 
 def restore(host: Host, prepared: Path) -> None:
-    """Replace the store's contents, keeping the trust state store and the owner."""
+    """Replace the store's contents, keeping the trust state store and the owner.
+
+    The copy of the trial's key file goes first: it may be newer than the prepared key file,
+    which the Gateway then refuses to start with.
+    """
+    for copy in trial_copies(host.place, prepared):
+        copy.unlink()
     owner = host.store.stat()
     for entry in host.store.iterdir():
         if entry.name in TRUST_FILES:
@@ -422,8 +689,11 @@ def resolve(document, pointer: str):
     return value
 
 
-def cbor_item(data: bytes, at: int = 0):
-    """Decode the CBOR item at `at`: the subset an `EXP1` member or an EPF1 record uses."""
+def cbor_item(data: bytes, at: int = 0, *, maps: bool = False):
+    """Decode the CBOR item at `at`: the subset an `EXP1` member or an EPF1 record uses.
+
+    With ``maps``, also maps: a `ReproManifestV1` is one.
+    """
     major, info = data[at] >> 5, data[at] & 31
     at += 1
     if info >= 28:
@@ -439,9 +709,15 @@ def cbor_item(data: bytes, at: int = 0):
     if major == 4:
         items = []
         for _ in range(argument):
-            item, at = cbor_item(data, at)
+            item, at = cbor_item(data, at, maps=maps)
             items.append(item)
         return items, at
+    if major == 5 and maps:
+        pairs = {}
+        for _ in range(argument):
+            key, at = cbor_item(data, at, maps=maps)
+            pairs[key], at = cbor_item(data, at, maps=maps)
+        return pairs, at
     if major == 7 and argument in (20, 21, 22):
         return (False, True, None)[argument - 20], at
     raise RunFailed("unsupported CBOR")
@@ -453,12 +729,17 @@ def ulid_text(identifier: bytes) -> str:
     return "".join(alphabet[number >> shift & 31] for shift in range(125, -1, -5))
 
 
+def exp1_entries(member: bytes) -> list:
+    """The Timeline entries of an `EXP1` member; none for any other member."""
+    if not member.startswith(b"\x86\x64EXP1"):
+        return []
+    record, _ = cbor_item(member)
+    return record[4]
+
+
 def replay_records(member: bytes) -> dict[str, int]:
     """The `event_count` of each Timeline, if `member` is an `EXP1` member."""
-    if not member.startswith(b"\x86\x64EXP1"):
-        return {}
-    record, _ = cbor_item(member)
-    return {ulid_text(entry[0]): entry[1] for entry in record[4]}
+    return {ulid_text(entry[0]): entry[1] for entry in exp1_entries(member)}
 
 
 def complete_ticks(kind: str, document: dict) -> int:
@@ -632,6 +913,8 @@ def measure(host: Host, plan: dict, row: int, prepared: Path, record: dict) -> N
             service.check()
             workload.run()
             values.update(workload.values(row))
+            await_copy(host, prepared, workload.timeout)
+            record["copy_written"] = True
             check_swap_off(host)
             values["memory_bytes"] = service.peak_memory()
             service.check()
@@ -676,6 +959,9 @@ def run(
         check_swap_off(host)
         identity = check_unit(host, row, drop_ins)
         check_restore(host, prepared, replace_store)
+        check_trial_state(host.run, host.principal, host.store)
+        check_only_prepared(host.store, prepared)
+        check_second_place(host, prepared)
     except RunFailed as error:
         raise Refused(str(error)) from error
     if Path(os.path.realpath(records)).is_relative_to(host.store):
@@ -693,6 +979,7 @@ def run(
         "status": "failed",
         "failure": "interrupted",
         "identity": identity,
+        "copy_written": False,
         "claimed_maxima": plan.get("claimed_maxima", {}),
         "values": dict.fromkeys((*MEASURED, "largest_timeline_events")),
     }
@@ -705,12 +992,22 @@ def run(
     except Exception as error:  # every failure of a started run is recorded
         record["failure"] = f"{type(error).__name__}: {error}"
     finally:
-        if record["status"] != "passed":
+        # A second signal must not cut the restore short.
+        with handling(signal.SIG_IGN, signal.SIGINT, *STOP_SIGNALS):
+            if record["status"] != "passed":
+                try:
+                    host.systemctl("stop", SERVICE)
+                except (OSError, subprocess.CalledProcessError) as error:
+                    record["failure"] += f"; the service was not stopped: {error}"
+            # The next run refuses a store that holds what this one wrote.
             try:
-                host.systemctl("stop", SERVICE)
-            except (OSError, subprocess.CalledProcessError) as error:
-                record["failure"] += f"; the service was not stopped: {error}"
-        write_record(target, record)
+                check_restore(host, prepared, True)
+                restore(host, prepared)
+            except Exception as error:  # a host that keeps the written state does not pass
+                earlier = f"; {record['failure']}" if record["failure"] else ""
+                record["status"] = "failed"
+                record["failure"] = f"the prepared store was not restored: {error}{earlier}"
+            write_record(target, record)
     return record
 
 
@@ -766,6 +1063,8 @@ def set_problems(records: list[dict], runs: int) -> list[str]:
             problems.append(f"{name}: unknown record format or row")
         if record["status"] != "passed":
             problems.append(f"{name}: failed: {record['failure']}")
+        elif record.get("copy_written") is not True:
+            problems.append(f"{name}: made without a copy of the key file")
         needed = (*MEASURED, "largest_timeline_events")
         unread = [key for key in needed if not isinstance(record["values"].get(key), int)]
         if unread:
@@ -893,6 +1192,8 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
         choices=ORIGINS,
         help="where this run is made: the row's release VM, or the scheduled CI run",
     )
+    new = commands.add_parser("check-new-store", help="refuse a store that is not new")
+    new.add_argument("store", type=Path, help="the stopped store directory")
     summary = commands.add_parser("summarize", help="choose ceilings, or judge a final set")
     summary.add_argument("--ceilings", type=Path, help="judge 10 runs per row against these")
     summary.add_argument("records", type=Path, nargs="+")
@@ -926,16 +1227,20 @@ def summarize_files(options: argparse.Namespace) -> int:
 def main(arguments: list[str], host: Host | None = None) -> int:
     options = parse_arguments(arguments)
     try:
+        if options.command == "check-new-store":
+            check_new_store(options.store)
+            return 0
         if options.command == "run":
-            record = run(
-                host or Host(),
-                options.list,
-                options.row,
-                options.prepared,
-                options.records,
-                options.replace_store,
-                options.origin,
-            )
+            with handling(interrupt, *STOP_SIGNALS):
+                record = run(
+                    host or Host(),
+                    options.list,
+                    options.row,
+                    options.prepared,
+                    options.records,
+                    options.replace_store,
+                    options.origin,
+                )
             print(f"row {record['row']}: {record['status']} {record['failure'] or ''}".rstrip())
             return 0 if record["status"] == "passed" else 1
         return summarize_files(options)
@@ -944,6 +1249,9 @@ def main(arguments: list[str], host: Host | None = None) -> int:
         return 2
     except RunFailed as error:
         print(error, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
         return 1
 
 

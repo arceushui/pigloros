@@ -146,7 +146,7 @@
         "limits": "No code compares an evaluator with it."
       },
       "plugin_roster": {
-        "claim": "The release composes four Plugins, all at version 0.1.0: gateway-world-actions, society-area-a, society-area-b and society-area-c.",
+        "claim": "The release composes four Plugins, all at version 0.1.0: gateway-world-actions, society-area-a, society-area-b and society-area-c. The World Plugin is not one of them: the program uses its code to approve actions and fold Projections, and builds its Reducer as world 0.1.0 for export creation and Replay. An export that can be replayed names it in plugin_versions.",
         "evidence": "ADR-041 society areas amendment D1; the built launch composition.",
         "limits": "No community Plugin runs in this release. No Plugin-source pin is claimed beyond the reviewed tree and the program."
       }

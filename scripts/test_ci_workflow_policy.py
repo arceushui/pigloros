@@ -471,10 +471,22 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_epf1_parity_tool.py",
         },
         {
+            "name": "Test the release acceptance program",
+            "run": "python scripts/test_epf1_acceptance_tool.py",
+        },
+        {
             "name": "Test the release table generator and the host facts collector",
             "run": (
                 "python scripts/test_make_release_table.py\n"
                 "python scripts/test_collect_host_facts.py\n"
+            ),
+        },
+        {
+            "name": "Test the release VM tools and the release build command",
+            "run": (
+                "python scripts/test_make_provisional_table.py\n"
+                "python scripts/test_reset_trial_host.py\n"
+                "python scripts/test_release_build.py\n"
             ),
         },
         {

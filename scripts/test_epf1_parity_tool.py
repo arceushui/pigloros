@@ -8,6 +8,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -25,7 +26,23 @@ import epf1_budget_tool as tool
 import epf1_parity_tool as parity
 from check_gateway_contract import OPENAPI, PROBLEM_TYPES, Contract, load, parameter_errors
 from generate_pmf1_golden_vectors import blake3
-from test_epf1_budget_tool import DIGEST, PID, ULID, FakeHost, drop_ins
+from test_epf1_budget_tool import (
+    DIGEST,
+    KEY_FILE_ID,
+    OTHER_KEY_FILE_ID,
+    OTHER_PRINCIPAL,
+    PID,
+    ULID,
+    FakeHost,
+    authority_state,
+    contents,
+    copy_of,
+    drop_ins,
+    grant,
+    note_key_files,
+    principal_document,
+    provision,
+)
 
 ROOT = parity.ROOT
 LISTS = ROOT / parity.DIRECTORY
@@ -49,6 +66,37 @@ EPF1S = {
 
 def text(value: str) -> bytes:
     return bytes([0x60 + len(value)]) + value.encode()
+
+
+def cbor(value: object) -> bytes:
+    """The CBOR of an export member: the items that the program decodes."""
+
+    def head(major: int, argument: int) -> bytes:
+        if argument < 24:
+            return bytes([major << 5 | argument])
+        return bytes([major << 5 | 25]) + argument.to_bytes(2, "big")
+
+    if value is None:
+        return b"\xf6"
+    if isinstance(value, int):
+        return head(0, value)
+    if isinstance(value, bytes):
+        return head(2, len(value)) + value
+    if isinstance(value, str):
+        return head(3, len(value.encode())) + value.encode()
+    if isinstance(value, dict):
+        pairs = b"".join(cbor(key) + cbor(each) for key, each in value.items())
+        return head(5, len(value)) + pairs
+    return head(4, len(value)) + b"".join(map(cbor, value))
+
+
+def replay_inputs(*plugins: dict) -> bytes:
+    """An `EXP1` member with one record for each of these `plugin_versions`."""
+    records = [
+        {"format_version": 1, "input_digest": [7, 300], "plugin_versions": each} for each in plugins
+    ]
+    entries = [[bytes(16), 3, cbor(record), 0, bytes(32)] for record in records]
+    return cbor(["EXP1", 1, bytes(16), None, entries, []])
 
 
 def signal(dimension: str, value: float) -> bytes:
@@ -103,9 +151,12 @@ def problem(status: int, code: str, retryable: bool = False) -> tuple[int, dict]
 def make_store(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(directory / "gateway.db")) as database, database:
+        database.execute("CREATE TABLE timelines (id TEXT)")
         database.execute("CREATE TABLE events (event_id TEXT, schema_version INTEGER)")
-    (directory / parity.KEY_FILE).write_bytes(b"keys")
-    (directory / f"{parity.KEY_FILE}.lock").write_bytes(b"")
+    provision(directory)
+    note_key_files(directory, KEY_FILE_ID)
+    (directory / tool.KEY_FILE).write_bytes(b"keys")
+    (directory / f"{tool.KEY_FILE}.lock").write_bytes(b"")
 
 
 class ParityGateway:
@@ -256,7 +307,7 @@ class ParityGateway:
         if parts[-2] == "members":
             name = "member-after" if self.erased else "member"
             if parts[-1] == "0":
-                return name, 200, b"manifest"
+                return name, 200, replay_inputs({"world": "1.0.0"})
             if self.erased:
                 return name, *problem(403, "deleted")
             return name, 200, b"".join(bytes.fromhex(e["payload_hex"]) for e in self.factual)
@@ -413,7 +464,29 @@ class RunTests(Fixture):
         self.assertEqual("passed", self.run_host(host)["status"])
         self.assertEqual([tool.tree_digest(host.prepared)] * len(parity.LISTS), host.started)
         self.assertEqual(["trust-state.db"], [path.name for path in host.store.iterdir()])
+        # The copy went with the key file; the second place stays set up.
+        self.assertEqual([tool.MARK], os.listdir(host.place))
         self.assertFalse(host.held)
+
+    def test_each_list_has_to_write_the_copy(self) -> None:
+        record = self.run_host(self.host())
+        self.assertEqual(
+            [True] * len(parity.LISTS),
+            [entry["copy_written"] for entry in record["lists"].values()],
+        )
+        record["lists"]["replay"]["copy_written"] = False
+        self.assertIn(
+            "local: the replay list was run without a copy of the key file",
+            parity.judge([record]),
+        )
+        host = self.host()
+        (host.place / tool.COPY).write_bytes(copy_of())
+        host.writes_copy = False
+        record = self.run_host(host)
+        self.assertEqual("failed", record["status"])
+        for entry in record["lists"].values():
+            self.assertIn("no copy of the trial's key file was written", entry["failure"])
+            self.assertIs(False, entry["copy_written"])
 
     def test_air_gapped_requests_are_made_in_the_service_namespace(self) -> None:
         for mode, expected in (("local", {None}), ("air-gapped", {PID})):
@@ -437,7 +510,7 @@ class RunTests(Fixture):
             host.unit.write_text("changed")
 
         def keys(host):
-            (host.prepared / parity.KEY_FILE).unlink()
+            (host.prepared / tool.KEY_FILE).unlink()
 
         def table(host):
             (self.table / "replay-local.epf1").rename(self.table / "kept")
@@ -498,6 +571,35 @@ class RunTests(Fixture):
         record = json.loads(written.read_text())
         self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
 
+    def test_a_production_store_under_a_trial_credential_survives(self) -> None:
+        def principal(host):
+            provision(host.store, authority_state(grant(principal=OTHER_PRINCIPAL)))
+
+        def events(host):
+            with contextlib.closing(sqlite3.connect(host.store / "gateway.db")) as base, base:
+                base.execute("INSERT INTO events VALUES ('its own', 1)")
+
+        def copy(host):
+            (host.place / tool.COPY).write_bytes(copy_of(OTHER_KEY_FILE_ID))
+
+        def unmarked(host):
+            (host.place / tool.MARK).unlink()
+
+        for message, make in (
+            ("another Principal or actor", principal),
+            ("1 Timelines and Events that", events),
+            ("not provably a copy of the trial's", copy),
+            ("holds no resident-keys.v1.place", unmarked),
+        ):
+            host = self.host()
+            make(host)
+            before = contents(host.store)
+            with self.subTest(message), self.assertRaisesRegex(tool.Refused, message):
+                self.run_host(host)
+            self.assertEqual(before, contents(host.store))
+            self.assertEqual([], host.started)
+            self.assertFalse((self.base / "records").exists())
+
     def test_a_stop_signal_removes_the_database_and_the_key_file(self) -> None:
         arguments = ["run", "--mode", "local", "--release-table", str(self.table)]
         arguments += ["--replace-store", "--origin", "ci", "--records"]
@@ -508,7 +610,7 @@ class RunTests(Fixture):
             with self.subTest(first_signal.name):
                 host = self.host()
                 records = self.base / first_signal.name
-                previous = [getsignal(each) for each in parity.STOP_SIGNALS]
+                previous = [getsignal(each) for each in tool.STOP_SIGNALS]
                 shut_down = host.shut_down
 
                 def stopped_again() -> None:
@@ -532,7 +634,7 @@ class RunTests(Fixture):
                 (written,) = records.glob("*.json")
                 record = json.loads(written.read_text())
                 self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
-                self.assertEqual(previous, [getsignal(each) for each in parity.STOP_SIGNALS])
+                self.assertEqual(previous, [getsignal(each) for each in tool.STOP_SIGNALS])
 
     def test_a_record_names_its_machine_only_by_a_digest(self) -> None:
         record = self.run_host(self.host())
@@ -544,6 +646,15 @@ class RunTests(Fixture):
         self.assertEqual(identifier, self.run_host(self.host())["identity"]["host_sha256"])
         other = self.run_host(self.host("air-gapped"), "air-gapped")["identity"]["host_sha256"]
         self.assertNotEqual(identifier, other)
+
+    def test_a_host_that_is_not_trial_state_is_refused(self) -> None:
+        host = self.host()
+        host.principal.write_text(principal_document("01JC0GATEWAY0THERPR1NC1PA1"))
+        before = tool.tree_digest(host.store)
+        with self.assertRaisesRegex(tool.Refused, "not the one of the workload"):
+            self.run_host(host)
+        self.assertEqual(before, tool.tree_digest(host.store))
+        self.assertEqual([], host.started)
 
     def test_a_host_without_a_machine_id_is_refused(self) -> None:
         for content in (None, "", "uninitialized\n", "0" * 32, "1A" * 16):
@@ -612,7 +723,7 @@ class RunTests(Fixture):
         self.assertEqual("failed", record["status"])
         self.assertIn("were not removed", record["failure"])
         self.assertIn("was not stopped", record["lists"]["fork"]["failure"])
-        self.assertTrue((host.store / parity.KEY_FILE).exists())
+        self.assertTrue((host.store / tool.KEY_FILE).exists())
 
 
 def steps_of(entry: dict) -> list[str]:
@@ -963,6 +1074,19 @@ class ContentTests(Fixture):
                 with self.subTest(route=route, key=key):
                     change = replace(execution_profile={**served, key: value})
                     self.assert_fails(name, "the execution profile is", {route: change})
+
+    def test_an_export_whose_records_do_not_all_name_the_world_plugin(self) -> None:
+        world = {"world": "1.0.0"}
+        for member in (
+            replay_inputs({}),
+            replay_inputs({"society": "1.0.0"}),
+            replay_inputs(world, {}),
+            replay_inputs(),
+            b"no records",
+        ):
+            with self.subTest(member):
+                message = "export-names-world-plugin: the export's records do not all name"
+                self.assert_fails("replay", message, {"member": answer(200, member)})
 
     def test_a_replay_that_is_not_verified_exact(self) -> None:
         for pointer, values in (
