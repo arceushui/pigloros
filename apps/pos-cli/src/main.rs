@@ -12,6 +12,7 @@
 //!   pos experiment run|verify|reproduce …
 //!   pos starter-worlds list|show|verify|bind …
 //!   pos authoring-helper sanitize|check-config|validate-draft|spend-check …
+//!   pos report export …
 //!   pos web … (serve the web client, check its folder, write a host's setup files)
 //!   pos version
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
@@ -115,6 +116,8 @@ macro_rules! output_stderr {
 
 // The `pos web` command; `pub` only so its `pub(crate)` items pass Clippy.
 pub mod web;
+// The `pos report` command; `pub` only so its `pub(crate)` items pass Clippy.
+pub mod shareable_report;
 // The `pos starter-worlds` command; `pub` only so its `pub(crate)` items pass Clippy.
 pub mod starter_worlds;
 // The untrusted NL/document authoring helper core; `pub` only so its `pub(crate)` items pass Clippy.
@@ -293,15 +296,18 @@ fn handle_web_or_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     if args.get(1).is_some_and(|command| command == "web") {
         return web::handle_web(&args[2..]);
     }
-    handle_starter_worlds_or_usage(args)
+    handle_auxiliary_or_usage(args)
 }
 
-fn handle_starter_worlds_or_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn handle_auxiliary_or_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args
         .get(1)
         .is_some_and(|command| command == "starter-worlds")
     {
         return starter_worlds::handle_cli(&args[2..]);
+    }
+    if args.get(1).is_some_and(|command| command == "report") {
+        return shareable_report::handle_cli(&args[2..]);
     }
     handle_authoring_helper_or_usage(args)
 }
@@ -314,7 +320,7 @@ fn handle_authoring_helper_or_usage(args: &[String]) -> Result<(), Box<dyn std::
         return authoring_helper::handle_cli(&args[2..]);
     }
     output_stderr!(
-        "Usage: pos <store|timeline|events|experiment|starter-worlds|authoring-helper|web|version>"
+        "Usage: pos <store|timeline|events|experiment|starter-worlds|authoring-helper|report|web|version>"
     );
     Ok(())
 }
