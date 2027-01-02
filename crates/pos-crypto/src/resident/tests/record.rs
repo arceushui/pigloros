@@ -211,7 +211,7 @@ fn a_record_that_breaks_a_rule_is_not_read() -> TestResult {
 }
 
 #[test]
-fn a_record_names_its_role_and_keys() -> TestResult {
+fn a_record_names_its_role_and_keys() {
     let ids = vec![[0x11; 16], [0x22; 16], [0x33; 16]];
     assert_eq!(
         resident_record_keys_v1(&hex(THREE_KEY_RECORD)),
@@ -227,7 +227,6 @@ fn a_record_names_its_role_and_keys() -> TestResult {
         resident_record_keys_v1(&vec![0; MAX_RESIDENT_RECORD_BYTES + 1]),
         Err(ResidentErrorV1::BoundsExceeded)
     );
-    Ok(())
 }
 
 #[test]
