@@ -6,6 +6,7 @@
 
 use std::{
     collections::VecDeque,
+    ffi::OsStr,
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -132,13 +133,14 @@ impl MockWorkbench {
 }
 
 fn content_type_for(path: &str) -> &'static str {
-    if path.ends_with(".html") {
+    let ext = Path::new(path).extension().and_then(OsStr::to_str);
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("html")) {
         "text/html; charset=utf-8"
-    } else if path.ends_with(".js") {
+    } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("js")) {
         "application/javascript; charset=utf-8"
-    } else if path.ends_with(".css") {
+    } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("css")) {
         "text/css; charset=utf-8"
-    } else if path.ends_with(".json") {
+    } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("json")) {
         "application/json; charset=utf-8"
     } else {
         "application/octet-stream"
@@ -274,14 +276,13 @@ async fn handle_authoring(state: &MockAuthoringState, request: Request) -> Respo
                     &json!({ "code": "unauthenticated", "detail": "missing or invalid token" }),
                 );
             }
-            let reply = state
-                .session_reply
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or(MockReply {
+            let reply = state.session_reply.lock().map_or_else(
+                |_| MockReply {
                     status: 500,
                     body: json!({ "code": "internal-safe-failure" }),
-                });
+                },
+                |guard| guard.clone(),
+            );
             json_response(reply.status, &reply.body)
         }
         "POST /authoring/draft" => {
@@ -302,7 +303,7 @@ async fn handle_authoring(state: &MockAuthoringState, request: Request) -> Respo
                         queue.front().cloned()
                     }
                 })
-                .unwrap_or(MockReply {
+                .unwrap_or_else(|| MockReply {
                     status: 500,
                     body: json!({ "code": "provider-unavailable" }),
                 });
@@ -317,7 +318,6 @@ fn sample_draft_bundle(max_ticks: u64) -> Value {
         "schema_version": 1,
         "source_kind": "nl-draft",
         "template_digest": null,
-        "llm_prose": RAW_PROSE_SENTINEL,
         "preference_draft": {
             "schema_version": 1,
             "weights": [
@@ -333,7 +333,8 @@ fn sample_draft_bundle(max_ticks: u64) -> Value {
                         "key": "opt-a",
                         "label": HOSTILE_LABEL,
                         "tags": ["housing"],
-                        "lean_hint_micro": 250_000
+                        "lean_hint_micro": 250_000,
+                        "coordinates": { "x_micro": 1_200_000, "z_micro": 400_000 }
                     },
                     {
                         "key": "opt-b",
@@ -349,7 +350,8 @@ fn sample_draft_bundle(max_ticks: u64) -> Value {
                         "key": "transit-first",
                         "label": "Invest in rail transit",
                         "tags": ["transit", "urban"],
-                        "lean_hint_micro": 500_000
+                        "lean_hint_micro": 500_000,
+                        "coordinates": { "x_micro": 800_000, "z_micro": -200_000 }
                     },
                     {
                         "key": "bus-rapid",
@@ -425,6 +427,10 @@ fn authoring_js_prechecks_and_ast_validator_fail_closed() -> TestResult {
 
             const base = {valid_bundle};
             if (!validateDraftBundle(base).ok) return false;
+            const badExtra = structuredClone(base); badExtra.llm_prose = 'extra prose';
+            if (validateDraftBundle(badExtra).ok) return false;
+            const badCoord = structuredClone(base); badCoord.option_spec_drafts[0].options[0].coordinates = {{ x_micro: 'bad', z_micro: 0 }};
+            if (validateDraftBundle(badCoord).ok) return false;
             const badVer = structuredClone(base); badVer.schema_version = 2;
             if (validateDraftBundle(badVer).ok) return false;
             const badSrc = structuredClone(base); badSrc.source_kind = 'starter-template';
@@ -437,6 +443,8 @@ fn authoring_js_prechecks_and_ast_validator_fail_closed() -> TestResult {
             if (validateDraftBundle(badOpt).ok) return false;
             const badWarn = structuredClone(base); badWarn.warnings = new Array(17).fill('w');
             if (validateDraftBundle(badWarn).ok) return false;
+            const badWarnLen = structuredClone(base); badWarnLen.warnings = ['w'.repeat(257)];
+            if (validateDraftBundle(badWarnLen).ok) return false;
             return true;
         }})()"
     ))?;
@@ -460,10 +468,18 @@ fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestRe
             }),
         },
     )?;
-    workbench.state.set_draft_replies(vec![MockReply {
-        status: 200,
-        body: sample_draft_bundle(420),
-    }]);
+    let mut prose_bundle = sample_draft_bundle(420);
+    prose_bundle["llm_prose"] = json!(RAW_PROSE_SENTINEL);
+    workbench.state.set_draft_replies(vec![
+        MockReply {
+            status: 200,
+            body: prose_bundle,
+        },
+        MockReply {
+            status: 200,
+            body: sample_draft_bundle(420),
+        },
+    ]);
 
     let directory = tempfile::tempdir()?;
     let mut browser = Browser::start(directory.path())?;
@@ -488,9 +504,12 @@ fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestRe
     browser.run(&["t.sees('Local loopback authoring server active.')"])?;
     assert!(workbench.state.seen("GET /authoring/session").len() >= 2);
 
-    // Generate a draft and inspect the AST-only review panel.
+    // First response includes uncontracted `llm_prose` -> rejected closed-schema, never rendered.
+    // Second response is valid -> rendered strictly from AST, hostile HTML stays text.
     browser.run(&[
         "t.fill('Plain-language prompt or document text', 'Compare transit vs status quo over 420 ticks.')",
+        "t.click('Generate draft')",
+        "t.sees('invalid or non-closed draft bundle')",
         "t.click('Generate draft')",
         "t.sees('Structured draft review')",
         "t.sees('stripped-external-url')",
@@ -507,7 +526,8 @@ fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestRe
     assert!(stub.seen("POST /v1/preferences").is_empty());
     assert!(stub.seen("POST /v1/option-specs").is_empty());
 
-    // Select OptionSpec draft 2, load into forms, then explicitly save all 3 via Gateway v1.
+    // Select OptionSpec draft 2, load into forms, then save in recommended 3-step order:
+    // 1. Preference -> 2. OptionSpec -> 3. Scenario Room.
     browser.run(&[
         "t.pick('OptionSpec draft to load', 'OptionSpec draft 2')",
         "t.sees('Invest in rail transit')",
@@ -517,12 +537,12 @@ fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestRe
     assert!(stub.seen("POST /v1/scenario-rooms").is_empty());
 
     browser.run(&[
-        "t.click('Save Scenario Room', 'Scenario Room')",
-        "t.sees('Saved as revision 1', 'Scenario Room')",
         "t.click('Save Preference', 'Preference')",
         "t.sees('Saved as revision 1', 'Preference')",
         "t.click('Save OptionSpec', 'OptionSpec')",
         "t.sees('Saved as revision 1', 'OptionSpec')",
+        "t.click('Save Scenario Room', 'Scenario Room')",
+        "t.sees('Saved as revision 1', 'Scenario Room')",
     ])?;
 
     let room_req: Value = serde_json::from_str(&stub.seen("POST /v1/scenario-rooms")[0].body)?;
@@ -531,6 +551,22 @@ fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestRe
     assert_eq!(pref_req["weights"][0]["dimension"], json!("affordability"));
     let opt_req: Value = serde_json::from_str(&stub.seen("POST /v1/option-specs")[0].body)?;
     assert_eq!(opt_req["options"][0]["key"], json!("transit-first"));
+    assert_eq!(
+        opt_req["options"][0]["coordinates"],
+        json!({ "x_micro": 800_000, "z_micro": -200_000 })
+    );
+
+    // Loading OptionSpec draft 1 alone does not overwrite edits in Scenario Room.
+    browser.run(&[
+        "t.fill('Number of Ticks', '777', 'Scenario Room')",
+        "t.pick('OptionSpec draft to load', 'OptionSpec draft 1')",
+        "t.click('Load selected OptionSpec only')",
+        "t.sees('Loaded OptionSpec draft 1 into the OptionSpec form')",
+    ])?;
+    browser.holds(
+        "document.querySelector('form[aria-label=\"Scenario Room\"]')\
+         .querySelectorAll('input[type=text]')[1].value === '777'",
+    )?;
 
     // Every authoring request carried same-origin Sec-Fetch-Site, zero Cookie headers,
     // and the exact browser token on authenticated routes.
@@ -716,6 +752,27 @@ fn authoring_helper_unavailable_and_air_gapped_mode_fail_closed() -> TestResult 
     browser.reload_by("location.reload()")?;
     browser.run(&["t.sees('Hosted authoring is prohibited in Air-Gapped mode.')"])?;
     assert!(workbench.state.seen("POST /authoring/draft").is_empty());
+
+    // Missing or mismatched actor_entity_id fails closed; 401 clears sessionStorage token.
+    workbench.state.set_session(
+        200,
+        json!({
+            "active_provider": "local_http"
+        }),
+    );
+    browser.reload_by("location.reload()")?;
+    browser.run(&["t.sees('Authoring helper session actor (missing) does not match')"])?;
+
+    workbench.state.set_session(
+        401,
+        json!({ "code": "unauthenticated", "detail": "token expired" }),
+    );
+    browser.reload_by("location.reload()")?;
+    browser.run(&[
+        "t.sees('(code: unauthenticated)')",
+        "t.sees('Connect helper')",
+    ])?;
+    browser.holds("sessionStorage.getItem('piglor.authoring.token') === null")?;
 
     browser.assert_clean(&url);
     Ok(())

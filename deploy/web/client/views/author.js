@@ -443,8 +443,31 @@ function authoringHelperSection(ctx, forms) {
   };
 
   const applyDraft = (bundle, optionIndex) => {
-    forms.room.fill(bundle.scenario_room_draft.descriptor, true);
+    const descriptor = bundle.scenario_room_draft.descriptor;
+    forms.room.fill(descriptor, true);
     forms.preference.fill(bundle.preference_draft, true);
+    forms.option.fill(bundle.option_spec_drafts[optionIndex] ?? bundle.option_spec_drafts[0], true);
+    const consentAvailable = ctx
+      .session()
+      .consents.some((consent) => consent.state === "granted" && consent.consent_ref === descriptor.privacy_export_ref);
+    replace(
+      status,
+      h(
+        "p",
+        { class: "state-line" },
+        provenanceBadge(bundle.source_kind),
+        " Loaded draft into the forms below. Nothing has been saved yet: save Preference, OptionSpec(s), then Scenario Room.",
+      ),
+      !consentAvailable &&
+        h(
+          "p",
+          { class: "warning" },
+          `Note: the draft named consent ${descriptor.privacy_export_ref}, which is not an active granted consent on this session; review the Consent field before saving.`,
+        ),
+    );
+  };
+
+  const applyOptionOnly = (bundle, optionIndex) => {
     forms.option.fill(bundle.option_spec_drafts[optionIndex] ?? bundle.option_spec_drafts[0], true);
     replace(
       status,
@@ -452,7 +475,7 @@ function authoringHelperSection(ctx, forms) {
         "p",
         { class: "state-line" },
         provenanceBadge(bundle.source_kind),
-        " Loaded draft into the forms below. Nothing has been saved yet: review or edit every field and save each form.",
+        ` Loaded OptionSpec draft ${optionIndex + 1} into the OptionSpec form without changing Scenario Room or Preference.`,
       ),
     );
   };
@@ -470,6 +493,9 @@ function authoringHelperSection(ctx, forms) {
       {
         type: "button",
         onclick: async () => {
+          if (connectButton.getAttribute("aria-disabled") === "true") {
+            return;
+          }
           const code = codeInput.value.trim();
           if (!code) {
             showAlert("Enter the one-time bootstrap code shown by the local authoring helper.");
@@ -487,7 +513,10 @@ function authoringHelperSection(ctx, forms) {
               replace(status, authoringProblemNode(answer));
               return;
             }
-            saveBrowserToken(answer.data.browser_token);
+            if (!saveBrowserToken(answer.data.browser_token)) {
+              showAlert("Could not store the authoring session token in sessionStorage.");
+              return;
+            }
             codeInput.value = "";
             await refreshSession();
           } finally {
@@ -527,17 +556,17 @@ function authoringHelperSection(ctx, forms) {
       "Disconnect helper",
     );
 
-    if (
-      typeof helperSession?.actor_entity_id === "string" &&
-      helperSession.actor_entity_id !== "" &&
-      helperSession.actor_entity_id !== ctx.actor
-    ) {
+    if (typeof helperSession?.actor_entity_id !== "string" || helperSession.actor_entity_id !== ctx.actor) {
+      const reported =
+        typeof helperSession?.actor_entity_id === "string" && helperSession.actor_entity_id !== ""
+          ? helperSession.actor_entity_id
+          : "missing";
       replace(
         body,
         h(
           "p",
           { role: "alert", class: "problem" },
-          `Authoring helper session actor (${helperSession.actor_entity_id}) does not match the signed-in actor (${ctx.actor}).`,
+          `Authoring helper session actor (${reported}) does not match the signed-in actor (${ctx.actor}).`,
         ),
         disconnectButton,
       );
@@ -629,16 +658,27 @@ function authoringHelperSection(ctx, forms) {
         fileInput.value = "";
         return;
       }
-      const buffer = await file.arrayBuffer();
-      const decoded = decodeUploadedDocument(file.name, buffer);
-      if (!decoded.ok) {
-        showAlert(decoded.message);
-        fileInput.value = "";
-        return;
+      const current = turn();
+      try {
+        const buffer = await file.arrayBuffer();
+        if (!current()) {
+          return;
+        }
+        const decoded = decodeUploadedDocument(file.name, buffer);
+        if (!decoded.ok) {
+          showAlert(decoded.message);
+          fileInput.value = "";
+          return;
+        }
+        promptInput.value = decoded.text;
+        updateCounter();
+        replace(status, h("p", { class: "hint" }, `Loaded "${file.name}" (${decoded.bytes} UTF-8 bytes).`));
+      } catch {
+        if (current()) {
+          showAlert("Could not read the selected document.");
+          fileInput.value = "";
+        }
       }
-      promptInput.value = decoded.text;
-      updateCounter();
-      replace(status, h("p", { class: "hint" }, `Loaded "${file.name}" (${decoded.bytes} UTF-8 bytes).`));
     });
 
     const strictNoUrls = h("input", { type: "checkbox" });
@@ -698,6 +738,7 @@ function authoringHelperSection(ctx, forms) {
               reviewHost,
               renderDraftReview(validated.bundle, {
                 onApply: applyDraft,
+                onApplyOptionOnly: applyOptionOnly,
                 onDiscard: () => {
                   replace(reviewHost);
                   replace(status, h("p", { class: "hint" }, "Draft discarded."));
@@ -746,10 +787,8 @@ function authoringHelperSection(ctx, forms) {
     if (!answer.ok || answer.data === null) {
       if (answer.status === 401 || answer.status === 403) {
         clearBrowserToken();
-        renderConnect();
-      } else {
-        renderConnect();
       }
+      renderConnect();
       replace(status, authoringProblemNode(answer));
       return;
     }

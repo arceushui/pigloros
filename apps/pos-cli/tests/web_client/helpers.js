@@ -44,9 +44,14 @@
     });
   };
   // The bytes of an export member are read without being read as text.
+  // Local File uploads (File extends Blob) are not network responses and must not alter `answered`.
   const readBytes = Blob.prototype.arrayBuffer;
   Blob.prototype.arrayBuffer = function () {
-    return readBytes.call(this).finally(() => {
+    const promise = readBytes.call(this);
+    if (this instanceof File) {
+      return promise;
+    }
+    return promise.finally(() => {
       answered += 1;
     });
   };

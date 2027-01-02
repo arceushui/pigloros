@@ -7,6 +7,46 @@ export const MAX_USER_TEXT_BYTES = 65_536;
 export const BROWSER_TOKEN_KEY = "piglor.authoring.token";
 
 const ALLOWED_EXTENSIONS = [".txt", ".md", ".markdown"];
+const HEX64 = /^[0-9a-f]{64}$/;
+const PARTICIPANT_KINDS = new Set(["persona", "agent", "society", "world-body"]);
+const MICRO_BOUND = 1_000_000;
+const MAX_U32 = 4_294_967_295;
+const MAX_TICKS = 65_535;
+const MAX_WARNING_BYTES = 256;
+
+const BUNDLE_KEYS = new Set([
+  "schema_version",
+  "source_kind",
+  "template_digest",
+  "preference_draft",
+  "option_spec_drafts",
+  "scenario_room_draft",
+  "warnings",
+]);
+const PREFERENCE_KEYS = new Set(["schema_version", "weights", "parent"]);
+const WEIGHT_KEYS = new Set(["dimension", "weight_micro"]);
+const OPTION_SPEC_KEYS = new Set(["schema_version", "options", "parent"]);
+const OPTION_KEYS = new Set(["key", "label", "tags", "lean_hint_micro", "coordinates"]);
+const COORDINATES_KEYS = new Set(["x_micro", "z_micro"]);
+const ROOM_DRAFT_KEYS = new Set(["descriptor"]);
+const DESCRIPTOR_KEYS = new Set([
+  "schema_version",
+  "tick_duration_ms",
+  "max_ticks",
+  "scheduler_seed",
+  "scheduler_policy",
+  "intervention_policy",
+  "plugins",
+  "rules",
+  "participants",
+  "initial_conditions",
+  "governance_ref",
+  "privacy_export_ref",
+]);
+const PLUGIN_KEYS = new Set(["plugin_id", "version"]);
+const RULE_KEYS = new Set(["rule_id", "value_micro"]);
+const PARTICIPANT_KEYS = new Set(["entity_id", "kind"]);
+const CONDITION_KEYS = new Set(["entity_id", "dimension", "value_micro"]);
 
 const AUTHORING_PROBLEMS = {
   "air-gapped-hosted-refused":
@@ -43,7 +83,12 @@ export function loadBrowserToken() {
 }
 
 export function saveBrowserToken(token) {
-  sessionStorage.setItem(BROWSER_TOKEN_KEY, token);
+  try {
+    sessionStorage.setItem(BROWSER_TOKEN_KEY, token);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function clearBrowserToken() {
@@ -101,13 +146,33 @@ export function decodeUploadedDocument(fileName, buffer) {
   }
 }
 
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasOnlyKeys(obj, allowed) {
+  return Object.keys(obj).every((key) => allowed.has(key));
+}
+
+function isFiniteInt(value) {
+  return typeof value === "number" && Number.isInteger(value) && Number.isSafeInteger(value);
+}
+
+function inRangeInt(value, min, max) {
+  return isFiniteInt(value) && value >= min && value <= max;
+}
+
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 export function validHostedDisclosure(disclosure) {
-  if (typeof disclosure !== "object" || disclosure === null || Array.isArray(disclosure)) {
+  if (!isPlainObject(disclosure)) {
     return null;
   }
   const fields = ["vendor_id", "endpoint_origin", "model_id", "vendor_terms_digest"];
   for (const name of fields) {
-    if (typeof disclosure[name] !== "string" || disclosure[name].trim().length === 0) {
+    if (!nonEmptyString(disclosure[name])) {
       return null;
     }
   }
@@ -119,91 +184,166 @@ export function validHostedDisclosure(disclosure) {
   };
 }
 
-function isPlainObject(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function validPreferenceDraft(pref) {
+  if (!isPlainObject(pref) || !hasOnlyKeys(pref, PREFERENCE_KEYS) || pref.schema_version !== 1) {
+    return false;
+  }
+  if (!Array.isArray(pref.weights) || pref.weights.length < 1 || pref.weights.length > 64) {
+    return false;
+  }
+  return pref.weights.every(
+    (weight) =>
+      isPlainObject(weight) &&
+      hasOnlyKeys(weight, WEIGHT_KEYS) &&
+      nonEmptyString(weight.dimension) &&
+      inRangeInt(weight.weight_micro, -MICRO_BOUND, MICRO_BOUND),
+  );
 }
 
-function isFiniteInt(value) {
-  return typeof value === "number" && Number.isInteger(value) && Number.isSafeInteger(value);
+function validOption(opt) {
+  if (!isPlainObject(opt) || !hasOnlyKeys(opt, OPTION_KEYS)) {
+    return false;
+  }
+  if (!nonEmptyString(opt.key) || !nonEmptyString(opt.label)) {
+    return false;
+  }
+  if (!Array.isArray(opt.tags) || !opt.tags.every((tag) => typeof tag === "string")) {
+    return false;
+  }
+  if (opt.lean_hint_micro !== undefined && !inRangeInt(opt.lean_hint_micro, -MICRO_BOUND, MICRO_BOUND)) {
+    return false;
+  }
+  if (opt.coordinates !== undefined) {
+    if (
+      !isPlainObject(opt.coordinates) ||
+      !hasOnlyKeys(opt.coordinates, COORDINATES_KEYS) ||
+      !isFiniteInt(opt.coordinates.x_micro) ||
+      !isFiniteInt(opt.coordinates.z_micro)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validOptionSpecDraft(spec) {
+  return (
+    isPlainObject(spec) &&
+    hasOnlyKeys(spec, OPTION_SPEC_KEYS) &&
+    spec.schema_version === 1 &&
+    Array.isArray(spec.options) &&
+    spec.options.length >= 2 &&
+    spec.options.length <= 16 &&
+    spec.options.every(validOption)
+  );
+}
+
+function validScenarioRoomDraft(roomDraft) {
+  if (!isPlainObject(roomDraft) || !hasOnlyKeys(roomDraft, ROOM_DRAFT_KEYS)) {
+    return false;
+  }
+  const d = roomDraft.descriptor;
+  if (!isPlainObject(d) || !hasOnlyKeys(d, DESCRIPTOR_KEYS) || d.schema_version !== 1) {
+    return false;
+  }
+  if (
+    !inRangeInt(d.tick_duration_ms, 1, MAX_U32) ||
+    !inRangeInt(d.max_ticks, 1, MAX_TICKS) ||
+    typeof d.scheduler_seed !== "string" ||
+    !HEX64.test(d.scheduler_seed) ||
+    !inRangeInt(d.scheduler_policy, 0, 255) ||
+    (d.intervention_policy !== 0 && d.intervention_policy !== 1) ||
+    !nonEmptyString(d.governance_ref) ||
+    !nonEmptyString(d.privacy_export_ref)
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(d.plugins) ||
+    d.plugins.length < 1 ||
+    d.plugins.length > 32 ||
+    !d.plugins.every(
+      (plugin) =>
+        isPlainObject(plugin) &&
+        hasOnlyKeys(plugin, PLUGIN_KEYS) &&
+        nonEmptyString(plugin.plugin_id) &&
+        nonEmptyString(plugin.version),
+    )
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(d.rules) ||
+    d.rules.length > 64 ||
+    !d.rules.every(
+      (rule) =>
+        isPlainObject(rule) &&
+        hasOnlyKeys(rule, RULE_KEYS) &&
+        nonEmptyString(rule.rule_id) &&
+        isFiniteInt(rule.value_micro),
+    )
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(d.participants) ||
+    d.participants.length < 1 ||
+    d.participants.length > 64 ||
+    !d.participants.every(
+      (part) =>
+        isPlainObject(part) &&
+        hasOnlyKeys(part, PARTICIPANT_KEYS) &&
+        nonEmptyString(part.entity_id) &&
+        PARTICIPANT_KINDS.has(part.kind),
+    )
+  ) {
+    return false;
+  }
+  return (
+    Array.isArray(d.initial_conditions) &&
+    d.initial_conditions.length <= 64 &&
+    d.initial_conditions.every(
+      (cond) =>
+        isPlainObject(cond) &&
+        hasOnlyKeys(cond, CONDITION_KEYS) &&
+        nonEmptyString(cond.entity_id) &&
+        nonEmptyString(cond.dimension) &&
+        isFiniteInt(cond.value_micro),
+    )
+  );
 }
 
 export function validateDraftBundle(bundle) {
-  if (!isPlainObject(bundle)) {
-    return { ok: false, message: "The authoring helper returned a non-object draft bundle." };
+  if (!isPlainObject(bundle) || !hasOnlyKeys(bundle, BUNDLE_KEYS)) {
+    return { ok: false, message: "The authoring helper returned an invalid or non-closed draft bundle." };
   }
   if (bundle.schema_version !== 1 || bundle.source_kind !== "nl-draft" || bundle.template_digest !== null) {
     return { ok: false, message: "The draft bundle header did not match expected nl-draft v1 provenance." };
   }
-  if (
-    !isPlainObject(bundle.preference_draft) ||
-    !Array.isArray(bundle.preference_draft.weights) ||
-    !bundle.preference_draft.weights.every(
-      (weight) => isPlainObject(weight) && typeof weight.dimension === "string" && isFiniteInt(weight.weight_micro),
-    )
-  ) {
-    return { ok: false, message: "The draft bundle is missing a valid Preference draft." };
+  if (!validPreferenceDraft(bundle.preference_draft)) {
+    return { ok: false, message: "The draft bundle is missing a valid closed Preference draft." };
   }
   if (
     !Array.isArray(bundle.option_spec_drafts) ||
     bundle.option_spec_drafts.length < 1 ||
-    bundle.option_spec_drafts.length > 8
+    bundle.option_spec_drafts.length > 8 ||
+    !bundle.option_spec_drafts.every(validOptionSpecDraft)
   ) {
-    return { ok: false, message: "The draft bundle must include between 1 and 8 OptionSpec drafts." };
+    return { ok: false, message: "The draft bundle must include between 1 and 8 valid closed OptionSpec drafts." };
   }
-  for (const spec of bundle.option_spec_drafts) {
-    if (
-      !isPlainObject(spec) ||
-      !Array.isArray(spec.options) ||
-      spec.options.length < 2 ||
-      !spec.options.every(
-        (opt) =>
-          isPlainObject(opt) &&
-          typeof opt.key === "string" &&
-          typeof opt.label === "string" &&
-          Array.isArray(opt.tags) &&
-          opt.tags.every((tag) => typeof tag === "string") &&
-          (opt.lean_hint_micro === undefined || isFiniteInt(opt.lean_hint_micro)),
-      )
-    ) {
-      return { ok: false, message: "Each OptionSpec draft must contain at least 2 valid options." };
-    }
-  }
-  const descriptor = bundle.scenario_room_draft?.descriptor;
-  if (
-    !isPlainObject(descriptor) ||
-    !isFiniteInt(descriptor.tick_duration_ms) ||
-    !isFiniteInt(descriptor.max_ticks) ||
-    typeof descriptor.scheduler_seed !== "string" ||
-    !isFiniteInt(descriptor.scheduler_policy) ||
-    !isFiniteInt(descriptor.intervention_policy) ||
-    (descriptor.intervention_policy !== 0 && descriptor.intervention_policy !== 1) ||
-    !Array.isArray(descriptor.plugins) ||
-    !descriptor.plugins.every(
-      (plugin) => isPlainObject(plugin) && typeof plugin.plugin_id === "string" && typeof plugin.version === "string",
-    ) ||
-    !Array.isArray(descriptor.rules) ||
-    !descriptor.rules.every(
-      (rule) => isPlainObject(rule) && typeof rule.rule_id === "string" && isFiniteInt(rule.value_micro),
-    ) ||
-    !Array.isArray(descriptor.participants) ||
-    !descriptor.participants.every(
-      (part) => isPlainObject(part) && typeof part.entity_id === "string" && typeof part.kind === "string",
-    ) ||
-    !Array.isArray(descriptor.initial_conditions) ||
-    !descriptor.initial_conditions.every(
-      (cond) =>
-        isPlainObject(cond) &&
-        typeof cond.entity_id === "string" &&
-        typeof cond.dimension === "string" &&
-        isFiniteInt(cond.value_micro),
-    )
-  ) {
-    return { ok: false, message: "The draft bundle is missing required Scenario Room descriptor fields." };
+  if (!validScenarioRoomDraft(bundle.scenario_room_draft)) {
+    return { ok: false, message: "The draft bundle is missing a valid closed Scenario Room descriptor." };
   }
   if (
     !Array.isArray(bundle.warnings) ||
     bundle.warnings.length > 16 ||
-    !bundle.warnings.every((item) => typeof item === "string")
+    !bundle.warnings.every((item) => {
+      if (typeof item !== "string") {
+        return false;
+      }
+      const len = utf8ByteLength(item);
+      return len >= 1 && len <= MAX_WARNING_BYTES;
+    })
   ) {
     return { ok: false, message: "The draft bundle warnings list is invalid." };
   }
@@ -249,13 +389,9 @@ export function authoringProblemNode(answer) {
 }
 
 function interventionPolicyText(policy) {
-  if (policy === 0) {
-    return "0 (simulated interventions disabled)";
-  }
-  if (policy === 1) {
-    return "1 (simulated interventions only — inert proposals, no real-world actuation)";
-  }
-  return `${policy} (non-standard policy value)`;
+  return policy === 0
+    ? "0 (simulated interventions disabled)"
+    : "1 (simulated interventions only — inert proposals, no real-world actuation)";
 }
 
 function simpleTable(headers, bodyRows) {
@@ -274,7 +410,7 @@ function simpleTable(headers, bodyRows) {
 }
 
 // Renders strictly the validated JSON AST fields of a DraftBundleV1 (never raw LLM prose).
-export function renderDraftReview(bundle, { onApply, onDiscard }) {
+export function renderDraftReview(bundle, { onApply, onApplyOptionOnly, onDiscard }) {
   const descriptor = bundle.scenario_room_draft.descriptor;
   const optionIndex = select(
     bundle.option_spec_drafts.map((spec, index) => [
@@ -293,7 +429,7 @@ export function renderDraftReview(bundle, { onApply, onDiscard }) {
         chosen.options.map((opt) => [
           opt.key,
           opt.label,
-          Array.isArray(opt.tags) ? opt.tags.join(", ") : "",
+          opt.tags.join(", "),
           opt.lean_hint_micro === undefined ? "—" : fromMicro(opt.lean_hint_micro),
           opt.coordinates
             ? `${fromMicro(opt.coordinates.x_micro)}, ${fromMicro(opt.coordinates.z_micro)}`
@@ -313,6 +449,18 @@ export function renderDraftReview(bundle, { onApply, onDiscard }) {
     },
     "Load draft into forms",
   );
+  const applyOptionButton =
+    bundle.option_spec_drafts.length > 1 &&
+    onApplyOptionOnly &&
+    h(
+      "button",
+      {
+        type: "button",
+        class: "quiet",
+        onclick: () => onApplyOptionOnly(bundle, Number(optionIndex.value) || 0),
+      },
+      "Load selected OptionSpec only",
+    );
   const discardButton = h(
     "button",
     {
@@ -335,7 +483,7 @@ export function renderDraftReview(bundle, { onApply, onDiscard }) {
     h(
       "p",
       { class: "hint" },
-      "Generated strictly from the validated schema AST — raw model prose is never shown. Nothing has been saved to the Gateway yet.",
+      "Generated strictly from the validated schema AST — raw model prose is never shown. Nothing has been saved to the Gateway yet. Recommended commit order: 1. Save Preference, 2. Save OptionSpec(s), 3. Save Scenario Room.",
     ),
     bundle.warnings.length > 0 && [
       h("p", { class: "warning" }, "Validator warnings:"),
@@ -354,8 +502,8 @@ export function renderDraftReview(bundle, { onApply, onDiscard }) {
         ["Scheduler policy", descriptor.scheduler_policy],
         ["Intervention policy", interventionPolicyText(descriptor.intervention_policy)],
         ["Scheduler seed", descriptor.scheduler_seed],
-        ["Governance ref", descriptor.governance_ref ?? "—"],
-        ["Privacy export ref", descriptor.privacy_export_ref ?? "—"],
+        ["Governance ref", descriptor.governance_ref],
+        ["Privacy export ref", descriptor.privacy_export_ref],
       ],
     ),
     h("h5", {}, "Plugins"),
@@ -386,7 +534,7 @@ export function renderDraftReview(bundle, { onApply, onDiscard }) {
     h("h5", {}, "OptionSpecs"),
     bundle.option_spec_drafts.length > 1 && field("OptionSpec draft to load", optionIndex),
     optionPreview,
-    h("div", { class: "review-actions" }, applyButton, discardButton),
+    h("div", { class: "review-actions" }, applyButton, applyOptionButton, discardButton),
   );
 }
 
