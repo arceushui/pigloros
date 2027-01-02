@@ -7,14 +7,14 @@
 //! (`SRB1`, `SRP1`, `SRT1`), builds a zero-CDN CSP3-locked static HTML viewer,
 //! and writes a directory bundle or deterministic Stored-ZIP archive.
 
-pub(crate) mod archive;
-pub(crate) mod cbor;
-pub(crate) mod gateway_fetch;
-pub(crate) mod redact;
+pub mod archive;
+pub mod cbor;
+pub mod gateway_fetch;
+pub mod redact;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
-pub(crate) mod viewer;
+pub mod viewer;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
@@ -558,18 +558,25 @@ fn collect_mode_profiles(
     snapshot: &FetchedPreviewSnapshot,
 ) -> Result<Vec<ModeProfileEntry>, ReportError> {
     let mut by_key: BTreeMap<(u64, String), [u8; 32]> = BTreeMap::new();
-    for resource in [
-        &snapshot.preview,
-        &snapshot.evidence,
-        &snapshot.room_revision,
-        &snapshot.ensemble,
-    ] {
+    let resources = [
+        Some(&snapshot.preview),
+        Some(&snapshot.evidence),
+        Some(&snapshot.room_revision),
+        Some(&snapshot.ensemble),
+        snapshot.replay.as_ref(),
+    ];
+    for resource in resources.into_iter().flatten() {
         if let Some(mp) = resource.get("mode_profile") {
             let entry = parse_one_mode_profile(mp)?;
-            by_key.insert(
-                (entry.binding_epoch, entry.mode_profile_id),
-                entry.mode_profile_digest,
-            );
+            let key = (entry.binding_epoch, entry.mode_profile_id);
+            if let Some(existing) = by_key.insert(key.clone(), entry.mode_profile_digest) {
+                if existing != entry.mode_profile_digest {
+                    return Err(ReportError::new(
+                        "conflicting-mode-profile",
+                        format!("conflicting mode_profile_digest for {}", key.1),
+                    ));
+                }
+            }
         }
     }
     if by_key.is_empty() {
@@ -703,10 +710,21 @@ fn collect_embedded_claims(snapshot: &FetchedPreviewSnapshot) -> Result<Vec<u64>
             .evidence
             .get("calibration")
             .and_then(|c| c.get("replay_claim")),
+        snapshot
+            .evidence
+            .get("claims")
+            .and_then(|c| c.get("replay_claim")),
         snapshot.replay.as_ref().and_then(|r| r.get("replay_claim")),
     ] {
         if let Some(text) = source.and_then(JsonValue::as_str) {
             claims.push(parse_replay_claim(text)?);
+        }
+    }
+    if let Some(forks) = snapshot.evidence.get("forks").and_then(JsonValue::as_array) {
+        for fork in forks {
+            if let Some(text) = fork.get("replay_claim").and_then(JsonValue::as_str) {
+                claims.push(parse_replay_claim(text)?);
+            }
         }
     }
     Ok(claims)

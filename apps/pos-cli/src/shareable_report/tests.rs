@@ -251,3 +251,96 @@ async fn non_loopback_gateway_is_rejected() {
     let err = fetch_preview_snapshot(remote, SAMPLE_ULID, SAMPLE_ULID, None).await;
     assert_eq!(err.err().map(|e| e.code), Some("gateway-not-loopback"));
 }
+
+#[test]
+fn cbor_and_archive_edge_limits_and_redaction_fallbacks() {
+    let uid = parse_ulid_bytes(SAMPLE_ULID).unwrap_or([0; 16]);
+    // SRP1 covers Null, Bool(true/false), negative i64, u32/u64 heads, and Installed profile.
+    let valid_srp = Srp1Closure {
+        preview_id: uid,
+        produced_under_mode_profiles: vec![ModeProfileEntry {
+            mode_profile_id: "local".to_string(),
+            mode_profile_digest: SAMPLE_DIGEST,
+            binding_epoch: 1,
+        }],
+        execution_profile: ExecutionProfileWire::Installed {
+            profile_id: "epf1".to_string(),
+            profile_digest: SAMPLE_DIGEST,
+        },
+        calibration_status: 2,
+        availability_state: 1,
+        preview_degraded: true,
+        room_revision: json!({ "n": null, "t": true, "f": false, "neg": -42, "big": 70_000_u64, "huge": 5_000_000_000_u64 }),
+        preview_and_ensemble: json!({}),
+        optional_replay_outcome: Some(json!({ "ok": true })),
+    };
+    assert!(encode_srp1(&valid_srp).is_ok());
+
+    // Duplicate/unsorted mode profiles and empty profile_id fail closed.
+    let dup_mp = Srp1Closure {
+        produced_under_mode_profiles: vec![
+            ModeProfileEntry {
+                mode_profile_id: "b".to_string(),
+                mode_profile_digest: SAMPLE_DIGEST,
+                binding_epoch: 1,
+            },
+            ModeProfileEntry {
+                mode_profile_id: "a".to_string(),
+                mode_profile_digest: SAMPLE_DIGEST,
+                binding_epoch: 1,
+            },
+        ],
+        ..valid_srp.clone()
+    };
+    assert_eq!(
+        encode_srp1(&dup_mp).err().map(|e| e.code),
+        Some("invalid-mode-profiles")
+    );
+    let empty_ep = Srp1Closure {
+        execution_profile: ExecutionProfileWire::Unavailable {
+            reason: String::new(),
+        },
+        ..valid_srp
+    };
+    assert_eq!(
+        encode_srp1(&empty_ep).err().map(|e| e.code),
+        Some("invalid-execution-profile")
+    );
+
+    // Archive > MAX_ARCHIVE_ENTRIES fails closed.
+    let too_many: Vec<BundleFile> = (0..1020)
+        .map(|i| BundleFile {
+            rel_path: format!("evidence/timelines/T{i:04}.cbor"),
+            bytes: vec![1],
+        })
+        .collect();
+    assert_eq!(
+        validate_bundle_files(&too_many).err().map(|e| e.code),
+        Some("archive-too-many-entries")
+    );
+
+    // Redaction: non-object recommendation -> null; unmatched option_key -> option-{score_count}.
+    let pe_null = redact_preview_and_ensemble(
+        &json!({ "recommendation": "pending" }),
+        &json!({}),
+        &json!({}),
+        RedactOptions::default(),
+    );
+    assert!(pe_null["decision_preview"]["recommendation"].is_null());
+
+    let pe_fallback = redact_preview_and_ensemble(
+        &json!({
+            "recommendation": {
+                "option_key": "unmatched-key",
+                "scores": [{ "option_key": "first", "score_micro": 1 }]
+            }
+        }),
+        &json!({}),
+        &json!({}),
+        RedactOptions::default(),
+    );
+    assert_eq!(
+        pe_fallback["decision_preview"]["recommendation"]["option_key"],
+        json!("option-1")
+    );
+}

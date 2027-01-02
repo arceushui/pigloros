@@ -145,11 +145,24 @@ impl<'a> LoopbackGateway<'a> {
                 }
             }
             match page.get("next_from_seq").and_then(JsonValue::as_u64) {
-                Some(seq) if seq <= at_seq => next_from = Some(seq),
-                _ => break,
+                Some(seq) if seq <= at_seq => {
+                    if next_from.is_some_and(|prev| seq <= prev) {
+                        return Err(ReportError::new(
+                            "timeline-pagination-stalled",
+                            format!("non-advancing next_from_seq {seq} for {timeline_id}"),
+                        ));
+                    }
+                    next_from = Some(seq);
+                }
+                _ => return Ok(Some(collected)),
             }
         }
-        Ok(Some(collected))
+        Err(ReportError::new(
+            "timeline-pagination-limit",
+            format!(
+                "timeline {timeline_id} exceeded {MAX_EVENT_PAGES} pages before at_seq {at_seq}"
+            ),
+        ))
     }
 }
 

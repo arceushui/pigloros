@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Map, Value as JsonValue};
+use serde_json::{Map, Value as JsonValue};
 
 use super::cbor::ReportError;
 
@@ -14,7 +14,7 @@ pub(crate) const EXTERNAL_COPY_DISCLOSURE: &str = "copies-outside-pigloros-canno
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RedactOptions {
     /// When `false` (default), `recommendation.option_key`,
-    /// `recommendation.scores[].option_key`, and OptionSpec labels are replaced
+    /// `recommendation.scores[].option_key`, and `OptionSpec` labels are replaced
     /// with deterministic ordinals (`"option-0"`, `"option-1"`, ...).
     pub(crate) include_option_keys: bool,
 }
@@ -68,12 +68,7 @@ pub(crate) fn build_redaction_preview(
 #[must_use]
 pub(crate) fn redact_room_revision(raw: &JsonValue) -> JsonValue {
     let mut out = Map::new();
-    for key in [
-        "room_id",
-        "revision",
-        "descriptor",
-        "produced_under_mode_profiles",
-    ] {
+    for key in ["id", "revision", "descriptor", "mode_profile"] {
         if let Some(val) = raw.get(key) {
             if key == "descriptor" {
                 out.insert(key.to_string(), redact_room_descriptor(val));
@@ -136,13 +131,11 @@ pub(crate) fn redact_preview_and_ensemble(
 fn redact_decision_preview(preview: &JsonValue, options: RedactOptions) -> JsonValue {
     let mut out = Map::new();
     for key in [
-        "preview_id",
-        "room_id",
-        "room_revision",
+        "id",
         "state",
         "availability",
         "execution_profile",
-        "produced_under_mode_profiles",
+        "mode_profile",
         "calibration",
         "replay_claim",
     ] {
@@ -163,7 +156,7 @@ fn redact_decision_preview(preview: &JsonValue, options: RedactOptions) -> JsonV
 }
 
 /// Strip unblinded `inputs.preference.digest`, `inputs.option_spec.digest`,
-/// `blind` fields, private weights, and default OptionSpec labels.
+/// `blind` fields, private weights, and default `OptionSpec` labels.
 fn redact_preview_inputs(inputs: &Map<String, JsonValue>) -> JsonValue {
     let mut out = Map::new();
     for (key, val) in inputs {
