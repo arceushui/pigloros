@@ -7,7 +7,7 @@ use std::io::Read as _;
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, sync_channel, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -947,6 +947,70 @@ fn a_look_that_comes_late_still_leads_to_a_copy() -> TestResult {
     late();
     sent.recv_timeout(WAIT)?();
     client.copy_is_confirmed()
+}
+
+/// Hands the connection its next event, which it takes on this thread.
+fn step(connection: &mut ConnectionV1<'_>, received: &Receiver<EventV1>) -> TestResult {
+    connection
+        .step(received)
+        .map_err(|end| end.to_string().into())
+}
+
+/// A look taken for the start that waits for it, and one that comes after its
+/// start and leads to a copy. Nothing here runs beside the test.
+#[test]
+fn a_look_is_taken_on_time_or_for_a_copy() -> TestResult {
+    let host = Host::backed_up()?;
+    let (jobs, sent) = channel::<PlaceJobV1>();
+    let mut service = host.service();
+    service.jobs.run = Box::new(move |job| drop(jobs.send(job)));
+
+    // The look has answered before the connection turns to it.
+    {
+        let (ours, theirs) = UnixStream::pair()?;
+        ours.set_read_timeout(Some(WAIT))?;
+        let mut client = Client(ours);
+        let (events, received) = sync_channel(1);
+        let mut connection = ConnectionV1::new(&mut service, &theirs, events.clone());
+        events.send(EventV1::Heard(Ok(Request::Start)))?;
+        step(&mut connection, &received)?;
+        sent.try_recv()?();
+        step(&mut connection, &received)?;
+        assert_eq!(client.file()?.1, Some(EMPTY));
+    }
+
+    // The start is answered without the look, and finished before it comes.
+    service.jobs.start_limit = TICK;
+    let (ours, theirs) = UnixStream::pair()?;
+    ours.set_read_timeout(Some(WAIT))?;
+    let mut client = Client(ours);
+    let (events, received) = sync_channel(1);
+    let mut connection = ConnectionV1::new(&mut service, &theirs, events.clone());
+    events.send(EventV1::Heard(Ok(Request::Start)))?;
+    step(&mut connection, &received)?;
+    step(&mut connection, &received)?;
+    let (file, second_place) = client.file()?;
+    assert_eq!(second_place, Some(ResidentChannelPlaceV1::Away));
+    let late = sent.try_recv()?;
+    events.send(EventV1::Heard(Ok(Request::Begin(plan(&file)))))?;
+    step(&mut connection, &received)?;
+    assert_eq!(client.answer()?, Answer::Begun { left: Vec::new() });
+    events.send(EventV1::Heard(Ok(Request::Finish)))?;
+    step(&mut connection, &received)?;
+    assert!(matches!(client.answer()?, Answer::Finished { .. }));
+
+    // The late look starts the copy, which the next state says is confirmed.
+    late();
+    step(&mut connection, &received)?;
+    sent.try_recv()?();
+    step(&mut connection, &received)?;
+    events.send(EventV1::Heard(Ok(sync(None))))?;
+    step(&mut connection, &received)?;
+    let Answer::State(state) = client.answer()? else {
+        return Err("no state".into());
+    };
+    assert!(state.receipt.is_some());
+    Ok(())
 }
 
 /// What a copy changed is in the status without a question from the Gateway.

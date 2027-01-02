@@ -675,7 +675,7 @@ The key of a person protects their [Preferences and OptionSpecs](#preferences-an
 the purposes of their [consents](#consents), and
 `getErasure` answers `deletion_final`: `true` once the erasure has its receipt and a confirmed copy of
 the key file, or the key file while no copy is begun, holds its entry of the deletion log. An erasure
-that deleted no key gets that entry at the next start.
+that deletes no key gets that entry soon after it freezes.
 
 An erasure destroys the person key first. If the key file refuses, because its deletion log is full
 or the file can't be written, the rest of the person's data is erased at once and the key deletion is

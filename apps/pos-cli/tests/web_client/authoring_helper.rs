@@ -592,7 +592,9 @@ fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestRe
     assert_authoring_request_invariants(&workbench);
 
     // Signing out clears the browser authoring token from sessionStorage.
-    browser.run(&["t.click('Sign out')", "t.sees('Sign in')"])?;
+    // Signing out loads the page again, so wait for the new document before reading it.
+    browser.reload_by("t.click('Sign out')")?;
+    browser.run(&["t.sees('Sign in')"])?;
     browser.holds("sessionStorage.getItem('piglor.authoring.token') === null")?;
 
     browser.assert_clean(&url);

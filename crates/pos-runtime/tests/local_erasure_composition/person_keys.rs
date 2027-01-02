@@ -11,10 +11,10 @@ use super::*;
 
 use pos_core::{
     ConsentGrantAppendV1, CoreError, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1, ResidentKeyStorePortV1,
-    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
-    ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentStartFactsV1, ResidentStartQueryV1,
-    WallTime,
+    ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRecordStateV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1,
+    ResidentStartFactsV1, ResidentStartQueryV1, WallTime,
 };
 use zeroize::Zeroizing;
 use ResidentKeyRemovalErrorV1::{DoesNotFit, Unavailable};
@@ -229,6 +229,17 @@ fn assigned(
     ))
 }
 
+/// A person key's id and epoch.
+type ActiveKey = Option<([u8; 16], u64)>;
+
+/// What the host answers when asked for the active person key of `person`.
+fn active(
+    host: &mut ErasureExecutionHostV1,
+    person: EntityId,
+) -> TestResult<Result<ActiveKey, ErasureHostErrorV1>> {
+    Ok(host.command_sender()?.active_resident_person_key(person))
+}
+
 /// A frozen erasure holds its subject until its receipt, also once the key is
 /// destroyed. Another subject is free.
 #[test]
@@ -243,7 +254,51 @@ fn a_held_subject_is_assigned_no_person_key() -> TestResult {
         Err(ErasureHostErrorV1::Conflict)
     );
     assert_eq!(states(&path)?, [(1, Destroyed)]);
+    assert_eq!(
+        active(&mut host, actor())?,
+        Err(ErasureHostErrorV1::Conflict)
+    );
+    assert_eq!(active(&mut host, other_actor())?, Ok(None));
     assert_eq!(assigned(&mut host, 0x7d, other_actor())?, Ok(()));
+    assert_eq!(active(&mut host, other_actor())?, Ok(Some(([0x7d; 16], 1))));
+    // Another person's key is not handed to someone without one.
+    let third = EntityId::from_ulid(ulid::Ulid::from_bytes([0x33; 16]));
+    assert_eq!(active(&mut host, third)?, Ok(None));
+    // Room keys: a held subject has none, and the room's own speech does.
+    let room = other_actor();
+    let speech = ResidentKeyAssignmentV1::RoomSpeech { room };
+    let held = ResidentKeyAssignmentV1::PersonSpeech {
+        room,
+        person: actor(),
+    };
+    let free = ResidentKeyAssignmentV1::PersonSpeech {
+        room,
+        person: other_actor(),
+    };
+    {
+        let mut sender = host.command_sender()?;
+        assert_eq!(
+            sender.resident_room_key(held),
+            Err(ErasureHostErrorV1::Conflict)
+        );
+        assert_eq!(
+            sender.assign_resident_room_key([0x11; 16], held, false),
+            Err(ErasureHostErrorV1::Conflict)
+        );
+        for (key_id, assignment) in [([0x12; 16], speech), ([0x13; 16], free)] {
+            assert_eq!(sender.resident_room_key(assignment), Ok(None));
+            assert_eq!(
+                sender.assign_resident_room_key(key_id, assignment, false),
+                Ok(Ok(()))
+            );
+            let row = sender.resident_room_key(assignment)?.ok_or("no row")?;
+            assert_eq!((row.key_id, row.assignment), (key_id, assignment));
+        }
+        assert_eq!(
+            sender.assign_resident_room_key([0x12; 16], speech, false),
+            Ok(Err(ResidentKeyStoreErrorV1::Conflict))
+        );
+    }
     // The store refuses a second key of a person, and the host says so.
     assert_eq!(
         assigned(&mut host, 0x7e, other_actor())?,

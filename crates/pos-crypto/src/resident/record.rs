@@ -110,17 +110,16 @@ pub(crate) fn seal_with_salt(
         })
 }
 
-/// Opens a record that must have the given type, id, role and keys.
-///
-/// # Errors
-/// Returns an encoding, bounds or field error for bytes that are no `RSR1`,
-/// [`ResidentErrorV1::ContextMismatch`] for another type, id, role or key set,
-/// and [`ResidentErrorV1::AuthenticationFailed`] when the tag does not verify.
-pub fn open_resident_record_v1(
-    bytes: &[u8],
-    context: ResidentRecordContextV1<'_>,
-    keys: &[ResidentKeyV1],
-) -> Result<OpenedResidentRecordV1, ResidentErrorV1> {
+/// A record before anything in it is authenticated.
+struct ResidentRecordHeader<'a> {
+    found: ResidentRecordContextV1<'a>,
+    ids: Vec<[u8; 16]>,
+    salt: [u8; 32],
+    header_end: usize,
+    sealed: &'a [u8],
+}
+
+fn header(bytes: &[u8]) -> Result<ResidentRecordHeader<'_>, ResidentErrorV1> {
     if bytes.len() > MAX_RESIDENT_RECORD_BYTES {
         return Err(ResidentErrorV1::BoundsExceeded);
     }
@@ -141,6 +140,47 @@ pub fn open_resident_record_v1(
         role,
     };
     check(found, &ids)?;
+    Ok(ResidentRecordHeader {
+        found,
+        ids,
+        salt,
+        header_end,
+        sealed,
+    })
+}
+
+/// The role and key ids that a record names, so that a holder knows which keys
+/// to open it with. Nothing is authenticated until the record opens.
+///
+/// # Errors
+/// Returns [`ResidentErrorV1::BoundsExceeded`] for a record above 256 KiB and
+/// [`ResidentErrorV1::InvalidField`] or an encoding error for bytes that are
+/// no record.
+pub fn resident_record_keys_v1(
+    bytes: &[u8],
+) -> Result<(ResidentRoleV1, Vec<[u8; 16]>), ResidentErrorV1> {
+    header(bytes).map(|record| (record.found.role, record.ids))
+}
+
+/// Opens a record that must have the given type, id, role and keys.
+///
+/// # Errors
+/// Returns an encoding, bounds or field error for bytes that are no `RSR1`,
+/// [`ResidentErrorV1::ContextMismatch`] for another type, id, role or key set,
+/// and [`ResidentErrorV1::AuthenticationFailed`] when the tag does not verify.
+pub fn open_resident_record_v1(
+    bytes: &[u8],
+    context: ResidentRecordContextV1<'_>,
+    keys: &[ResidentKeyV1],
+) -> Result<OpenedResidentRecordV1, ResidentErrorV1> {
+    let ResidentRecordHeader {
+        found,
+        ids,
+        salt,
+        header_end,
+        sealed,
+    } = header(bytes)?;
+    let role = found.role;
     expected(&found, &context)?;
     let keys = by_id(keys);
     let given: Vec<[u8; 16]> = keys.iter().map(|key| key.id()).collect();
