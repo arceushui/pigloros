@@ -39,6 +39,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SESSION_LOCAL_EXAMPLE: &str =
     include_str!("../../../../contracts/gateway/v1/examples/session-local.json");
+const SESSION_AIR_GAPPED_EXAMPLE: &str =
+    include_str!("../../../../contracts/gateway/v1/examples/session-air-gapped.json");
 const CONTEXT_LOCAL_EXAMPLE: &str =
     include_str!("../../../../contracts/gateway/v1/examples/authoring-context-local.json");
 const VALID_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -101,7 +103,12 @@ fn private_dir() -> TestResult<tempfile::TempDir> {
 }
 
 fn sample_gateway_bodies(mode: &str, network: &str) -> TestResult<(JsonValue, JsonValue)> {
-    let session_env: JsonValue = serde_json::from_str(SESSION_LOCAL_EXAMPLE)?;
+    let raw_session = if mode == "air-gapped" {
+        SESSION_AIR_GAPPED_EXAMPLE
+    } else {
+        SESSION_LOCAL_EXAMPLE
+    };
+    let session_env: JsonValue = serde_json::from_str(raw_session)?;
     let context_env: JsonValue = serde_json::from_str(CONTEXT_LOCAL_EXAMPLE)?;
     let mut session = session_env["response"]["body"].clone();
     session["mode_profile"]["mode"] = json!(mode);
