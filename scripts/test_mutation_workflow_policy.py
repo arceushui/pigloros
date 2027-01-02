@@ -403,7 +403,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
                 "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
             },
             {
-                "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
+                "uses": "taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908",
                 "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
             },
             MUTATION_DIFF_STEP,
@@ -430,7 +430,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
                 "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
             },
             {
-                "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
+                "uses": "taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908",
                 "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
             },
             {
@@ -504,7 +504,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
         },
         {
-            "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
+            "uses": "taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908",
             "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
         },
         MUTATION_DIFF_STEP,
