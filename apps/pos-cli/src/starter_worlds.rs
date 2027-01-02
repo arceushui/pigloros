@@ -6,11 +6,11 @@
 //! `starter-template` provenance. This module performs zero network calls and
 //! holds no mutating Gateway HTTP client code.
 
-mod bind;
-mod cbor;
+pub mod bind;
+pub mod cbor;
 mod cli;
-mod draft_bundle;
-mod template;
+pub mod draft_bundle;
+pub mod template;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -31,7 +31,7 @@ pub(crate) fn handle_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
 /// Structured fail-closed error returned by starter-world verification and
 /// binding operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct StarterWorldError {
+pub(crate) struct StarterWorldError {
     code: &'static str,
     detail: String,
 }
@@ -42,6 +42,14 @@ impl StarterWorldError {
             code,
             detail: detail.into(),
         }
+    }
+
+    pub(crate) const fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub(crate) fn detail(&self) -> &str {
+        &self.detail
     }
 }
 

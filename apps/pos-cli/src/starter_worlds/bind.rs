@@ -67,7 +67,7 @@ pub(super) struct AdmittedPlugin {
 
 /// Gateway v1 read-only context snapshot used to bind starter templates.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct GatewayBindingContext {
+pub(crate) struct GatewayBindingContext {
     pub(super) actor_entity_ids: Vec<String>,
     pub(super) consents: Vec<SessionConsent>,
     pub(super) governance_record_id: Option<String>,
@@ -93,7 +93,7 @@ impl GatewayBindingContext {
     /// # Errors
     /// Returns [`StarterWorldError`] if either JSON snapshot is malformed,
     /// violates its Gateway v1 `OpenAPI` schema, or names a different Principal.
-    pub(super) fn from_gateway_json(
+    pub(crate) fn from_gateway_json(
         session_json: &[u8],
         authoring_context_json: &[u8],
     ) -> Result<Self, StarterWorldError> {
