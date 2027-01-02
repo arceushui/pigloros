@@ -995,14 +995,17 @@ async fn only_an_erasure_that_takes_no_key_is_logged_without_one() -> TestResult
     let (person, other) = (actor()?, other_actor()?);
 
     // The key step of this one takes the person's key and logs it.
-    let frozen_at = |number, micros| {
-        unlogged(number, person, PrivateSubjectData).map(|erasure| ResidentStoredErasureV1 {
+    let frozen_at = |number, person, class, micros| {
+        unlogged(number, person, class).map(|erasure| ResidentStoredErasureV1 {
             time: Some(WallTime::from_micros(micros)),
             ..erasure
         })
     };
     let read = row.highest_time_read.as_micros();
-    let taking = facts_of(vec![row], vec![frozen_at(1, read + 1)?]);
+    let taking = facts_of(
+        vec![row],
+        vec![frozen_at(1, person, PrivateSubjectData, read + 1)?],
+    );
     keys.log_keyless(&taking);
     assert_eq!(logged_erasures(&host)?, Vec::<u8>::new());
 
@@ -1014,16 +1017,22 @@ async fn only_an_erasure_that_takes_no_key_is_logged_without_one() -> TestResult
     let without = facts_of(
         vec![row],
         vec![
-            unlogged(2, person, ConsentedSharedData)?,
-            unlogged(3, other, PrivateSubjectData)?,
+            frozen_at(2, person, ConsentedSharedData, read + 1)?,
+            frozen_at(3, other, PrivateSubjectData, read + 1)?,
             told,
         ],
     );
     keys.log_keyless(&without);
-    let gone = facts_of(vec![destroyed], vec![frozen_at(4, read + 1)?]);
+    let gone = facts_of(
+        vec![destroyed],
+        vec![frozen_at(4, person, PrivateSubjectData, read + 1)?],
+    );
     keys.log_keyless(&gone);
     // A key assigned after an erasure froze is not one that it takes.
-    let later = facts_of(vec![row], vec![frozen_at(6, read)?]);
+    let later = facts_of(
+        vec![row],
+        vec![frozen_at(6, person, PrivateSubjectData, read)?],
+    );
     keys.log_keyless(&later);
     assert_eq!(logged_erasures(&host)?, [2, 3, 4, 6]);
 
