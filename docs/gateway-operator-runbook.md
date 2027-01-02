@@ -301,7 +301,7 @@ Then:
    erasure was provisioned needs the same. If the export signing key was first registered or
    replaced after the backup, start `piglor-gateway-export-signer-provision.service` before the
    Gateway. It registers the host's seed again. Give whoever checks your exports the line that it
-   prints if it differs from the one that they have.
+   prints if it differs from the one that they have. They keep the old line for what it signed.
 2. **Repeat every erasure made after the backup.** The restore has undone them: only what was
    sealed under a destroyed person key stays unreadable. For each one on
    your record sheet, the person asks for the erasure again through their client, whether or not
@@ -593,7 +593,8 @@ The limits of the API are in [`openapi.json`](../contracts/gateway/v1/openapi.js
 | Simulated action attempts in a minute, for each Principal | 60 |
 | Fork depth | 64 |
 | Decision previews in one database | 5,000 |
-| Subject exports in one database | 1,024 |
+| Subject exports in one database (a series of volumes counts once) | 1,024 |
+| New subject exports in a minute, for each Principal (later volumes of a series don't count) | 8 |
 | One command on the database | 5 seconds |
 | Receipt and retry key of an action | 7 days |
 | Journal | about 7 days and 64 MiB |

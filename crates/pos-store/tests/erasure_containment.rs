@@ -136,6 +136,7 @@ fn assert_unbound_fails_closed<S: EventStore>(
                 &ErasureContainmentGateV1::new_test_open().host_timeline_read_permit(),
                 EntityId::new(),
                 &[],
+                None,
                 1,
             )
             .err()
@@ -288,7 +289,7 @@ fn subject_scope_list<S: EventStore>(
     maximum: usize,
 ) -> Result<Vec<HostTimelineScopeRowV1>, pos_core::CoreError> {
     let permit = gate.host_timeline_read_permit();
-    store.list_subject_timeline_scope_for_host(&permit, owner, excluded, maximum)
+    store.list_subject_timeline_scope_for_host(&permit, owner, excluded, None, maximum)
 }
 
 fn subject_scope_row(
@@ -299,7 +300,7 @@ fn subject_scope_row(
 }
 
 fn assert_subject_scope_ids(rows: &[HostTimelineScopeRowV1], fixture: &SubjectScopeFixture) {
-    let mut expected = vec![fixture.open, fixture.frozen, fixture.child];
+    let mut expected = [fixture.open, fixture.frozen, fixture.child];
     expected.sort();
     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
     assert!(rows.iter().all(|row| !row.withheld));
@@ -386,6 +387,35 @@ fn assert_subject_scope_fails_on_an_unavailable_fence<S: EventStore>(
         Some("erasure containment boundary is unavailable".to_owned())
     );
     Ok(())
+}
+
+fn assert_subject_scope_starts_from_a_timeline<S: EventStore>(
+    mut store: S,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = subject_scope_fixture(&mut store)?;
+    let mut expected = [fixture.open, fixture.frozen, fixture.child];
+    expected.sort();
+    let permit = fixture.gate.host_timeline_read_permit();
+    let rows = store.list_subject_timeline_scope_for_host(
+        &permit,
+        fixture.owner,
+        &[],
+        Some(expected[1]),
+        10,
+    )?;
+    let listed = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(listed, expected[1..]);
+    Ok(())
+}
+
+#[test]
+fn memory_subject_scope_starts_from_a_timeline() -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_starts_from_a_timeline(MemoryStore::new())
+}
+
+#[test]
+fn sqlite_subject_scope_starts_from_a_timeline() -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_starts_from_a_timeline(SqliteStore::open_in_memory()?)
 }
 
 fn assert_subject_scope_needs_the_bound_gates_permit<S: EventStore>(

@@ -26,6 +26,8 @@ ACTION_RESEND_LIMIT = 6 * 24 * 3600
 KEY_PATTERN = re.compile(r"[!-~]{1,128}\Z")
 # A non-loopback listener serves only the public Ledger; everything else is unauthenticated.
 PUBLIC_LISTENER = ("getHealth", "getLedger")
+# These build or rebuild a whole export on the Gateway before they answer.
+SLOW = ("createExport", "getExport", "getExportMember", "createReplay")
 # What --all may collect in memory, counted in answer bytes.
 MAX_COLLECTED_BYTES = 32 * 1048576
 # 503 codes by which the contract says nothing was done ("Erasure"): (code, operation or any).
@@ -101,6 +103,7 @@ def replay_id(receipt):
 
 class ProblemError(ClientError):
     reported = False  # set once its JSON has been printed
+    retry_after = None
 
     def __init__(self, op, status, code, retryable, title, detail, instance, exit_code, note=""):
         self.op, self.status, self.code, self.retryable = op, status, code, retryable
@@ -157,6 +160,7 @@ class Client:
         self.mode = None
         self._mode_tried = False
         self.max_collected = MAX_COLLECTED_BYTES
+        self.slow_timeout = 0  # least seconds for a SLOW operation
         self.hide_server_text = False  # set when a secret is too short to redact
 
     # ----- mode -------------------------------------------------------------
@@ -289,7 +293,8 @@ class Client:
         raw = b""
         try:
             status, got, raw = transport.exchange(self.target, op.method, path, headers, body,
-                                                  self.timeout, limit)
+                                                  max(self.timeout, self.slow_timeout) if name in SLOW
+                                                  else self.timeout, limit)
             answer.status, answer.size = status, len(raw)
             retry_after = got.get("retry-after", "")
             if re.fullmatch(r"[0-9]{1,9}", retry_after):
@@ -423,8 +428,10 @@ class Client:
                 code = EXIT_RETRY_LATER
             else:
                 code = EXIT_REFUSED
-            raise ProblemError(name, a.status, p["code"], p["retryable"], p["title"], p["detail"],
-                               p["instance"], code, note)
+            error = ProblemError(name, a.status, p["code"], p["retryable"], p["title"], p["detail"],
+                                 p["instance"], code, note)
+            error.retry_after = a.retry_after
+            raise error
         note = ""
         if write and unknown:
             note = " " + self._unknown_note(op, entry)
@@ -536,7 +543,10 @@ class Client:
                                expect={"id": export_id})
             page, size = result.data, size + result.size
             first = first or page
-            if any(page.get(k) != first.get(k) for k in same):
+            # next_export_id may appear at any time; the rest of the volume's place may not move.
+            place = [{k: v for k, v in (p.get("series") or {}).items() if k != "next_export_id"}
+                     for p in (page, first)]
+            if any(page.get(k) != first.get(k) for k in same) or place[0] != place[1]:
                 raise _Changed
             for member in page["members"]:
                 if member["index"] <= last:

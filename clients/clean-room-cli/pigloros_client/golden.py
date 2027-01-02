@@ -29,8 +29,12 @@ def society_id(run_id):
 def add_parser(groups, common, seconds):
     p = groups.add_parser("golden-path", parents=[common],
                           help="run the whole walkthrough, from session to erasure",
-                          description="Runs the whole walkthrough. It ENDS BY ERASING your private data "
-                                      "on the Gateway, including data made before this run.")
+                          description="Runs the whole walkthrough. It exports the classes events, "
+                                      "revisions and ensemble, then ENDS BY ERASING your private data "
+                                      "on the Gateway, including data made before this run. An export "
+                                      "does not hold all your data (for instance no Scenario Room "
+                                      "Timelines or Decision Previews; see README.md), so erasing can "
+                                      "destroy data you have no copy of.")
     p.add_argument("--acknowledge-erasure", action="store_true")
     p.add_argument("--acknowledge-external-copies", action="store_true")
     p.add_argument("--consent", help="consent reference from the operator")
@@ -38,7 +42,8 @@ def add_parser(groups, common, seconds):
     p.add_argument("--run-id", help="repeat an interrupted run")
     p.add_argument("--wait-timeout", type=seconds, default=60.0)
     p.add_argument("--save-export", metavar="DIR",
-                   help="write the export to this new or empty directory, your only chance to keep a copy")
+                   help="write the export to this new or empty directory, your only chance to keep a copy "
+                        "of what an export holds")
     p.set_defaults(func=run)
 
 
@@ -82,7 +87,9 @@ class Run:
 
     def post(self, step, name, body, params=None, simulated=False, notes=()):
         self.at(step, name, simulated)
-        data = self.client.call(name, params, body=body, key=self.key(step)).data
+        data = exporting.patient(self.client, lambda: self.client.call(
+            name, params, body=body, key=self.key(step))).data if name == "createExport" else \
+            self.client.call(name, params, body=body, key=self.key(step)).data
         self.done(step, name, data, simulated=simulated, notes=notes,
                   made=data.get("request_id") or data.get("id") or data.get("event_id"))
         return data
@@ -253,40 +260,68 @@ class Run:
         self.done("comparison", "compareForks", data, simulated=True,
                   notes=["The second Fork is the " + ADVERSARIAL_LABEL])
 
-    def read_members(self, export_id, export):
+    def read_members(self, export, prefix):
+        export_id = export["id"]
         for member in export["members"]:
-            step = "export-member-%d" % member["index"]
+            step = "%smember-%d" % (prefix, member["index"])
             if member["state"] == "evidence-missing":
                 self.record(step, "unavailable")
                 continue
             self.at(step, "getExportMember", True)
-            data = self.client.call("getExportMember",
-                                    {"export_id": export_id, "member_index": member["index"]}).data
+            data = exporting.patient(self.client, lambda: self.client.call(
+                "getExportMember", {"export_id": export_id, "member_index": member["index"]})).data
             self.done(step, "getExportMember", {"member_index": member["index"], "byte_size": len(data)},
                       simulated=True)
 
-    def export_revoke_erase(self, consent):
-        client = self.client
-        receipt = self.post("export", "createExport", {
-            "schema_version": 1, "include": ["events", "revisions"], "external_copy_acknowledged": True})
-        export_id = receipt["request_id"]
-        self.at("export-status", "getExport")
-        export = client.export(export_id)
+    def export_status(self, step, export_id):
+        self.at(step, "getExport")
+        export = exporting.read(self.client, export_id)
         usable = export["state"] in ("exported", "degraded")
-        self.done("export-status", "getExport", export, made=export_id,
-                  status="done" if usable else export["state"])
+        self.done(step, "getExport", export, made=export_id, status="done" if usable else export["state"])
         if not usable:
             self.stop("the export is %s" % export["state"])
-        if self.args.save_export:
+        return export
+
+    def export_all(self):
+        """Every volume, before anything is revoked or erased."""
+        client, directory = self.client, self.args.save_export
+        receipt = self.post("export", "createExport", {
+            "schema_version": 1, "include": list(exporting.DEFAULT_INCLUDE),
+            "external_copy_acknowledged": True})
+        export = self.export_status("export-status", receipt["request_id"])
+        if directory:
             self.at("export-save", "saveExport", True)
-            report = exporting.save(client, export_id, self.args.save_export)
-            missing = report["missing"]
+            if exporting.series_of(export)["more"]:
+                report = exporting.save_series(client, export["id"], directory)
+                whole = report["complete"]
+            else:
+                report = exporting.save(client, export["id"], directory)
+                whole = not report["missing"]
             self.done("export-save", "saveExport", report, simulated=True, notes=exporting.notes(report),
-                      status="incomplete" if missing else "done", made=export_id)
-            if missing:
-                self.stop("the saved export is incomplete; nothing was revoked or erased")
-        else:
-            self.read_members(export_id, export)
+                      status="done" if whole else "incomplete", made=export["id"])
+            if not whole:
+                self.stop("the saved export is incomplete (see its notes); nothing was revoked or erased. "
+                          "Run again with the same --run-id%s" % (
+                              "" if "volumes" in report else " and a new --save-export directory"))
+            return
+        prefix = "export-"
+        while True:
+            self.read_members(export, prefix)
+            series = exporting.series_of(export)
+            if not series["more"]:
+                return
+            number = series["volume"] + 1
+            self.at("export-volume-%d" % number, "createExport")
+            export = exporting.next_volume(client, export, self.key("export-%d" % number))
+            prefix = "export-v%d-" % number
+            self.done("export-volume-%d" % number, "getExport", export, made=export["id"],
+                      status="done" if export["state"] in ("exported", "degraded") else export["state"])
+            if export["state"] not in ("exported", "degraded"):
+                self.stop("volume %d of the export is %s" % (number, export["state"]))
+
+    def export_revoke_erase(self, consent):
+        client = self.client
+        self.export_all()
 
         self.post("consent-revocation", "revokeConsent", {"consent_ref": consent})
         receipt = self.post("erasure", "requestErasure",
@@ -304,13 +339,14 @@ class Run:
 
 def run(context, args):
     if not (args.acknowledge_erasure and args.acknowledge_external_copies):
-        raise UsageError("golden-path exports your data and then ERASES it, including data made before "
-                         "this run. Confirm with --acknowledge-erasure --acknowledge-external-copies")
+        raise UsageError("golden-path exports part of your data and then ERASES your private data, "
+                         "including data made before this run; an export does not hold all of it (see "
+                         "README.md). Confirm with --acknowledge-erasure --acknowledge-external-copies")
     if not context.client.actor:
         raise UsageError("name the acting entity with --actor or PIGLOROS_ACTOR")
     context.client.require_loopback("golden-path")
     if args.save_export:
-        exporting.check_directory(args.save_export)
+        exporting.check_directory(args.save_export, series=True)
     args.run_id = args.run_id or secrets.token_hex(8)
     for value in (args.consent, args.world_body):
         if value and not re.fullmatch(r"[0-7][0-9A-HJKMNP-TV-Z]{25}", value):
