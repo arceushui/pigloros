@@ -554,11 +554,16 @@ async fn drive(
         // A request that this wake froze has its log entry written when the
         // key file is looked after. One that is frozen later waits for the
         // next look.
-        if let Some(keys) = keys.as_ref().filter(|_| admitted) {
-            keys.nudge();
-        }
+        nudge_keys(keys.as_ref().filter(|_| admitted));
         log_wake(&telemetry, deferred);
         show_unfinished(&telemetry, unfinished);
+    }
+}
+
+/// Have the key file of `keys`, if there are any to tell, looked after.
+fn nudge_keys(keys: Option<&Arc<ResidentKeysV1>>) {
+    if let Some(keys) = keys {
+        keys.nudge();
     }
 }
 

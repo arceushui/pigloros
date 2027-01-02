@@ -151,7 +151,7 @@ impl ResidentKeysV1 {
         if assigned.is_some() {
             return assigned;
         }
-        let key_id = active_person_key(store, person).await??;
+        let key_id = active_person_key(store, person).await.flatten()?;
         self.hand_out(key_id).await
     }
 
