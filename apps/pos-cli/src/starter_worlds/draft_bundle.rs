@@ -280,6 +280,22 @@ fn check_provenance_and_warnings(bundle: &JsonValue) -> Result<(), StarterWorldE
     Ok(())
 }
 
+fn check_option_label(label: &str) -> Result<(), StarterWorldError> {
+    if label.len() > MAX_LABEL_BYTES {
+        return Err(StarterWorldError::new(
+            "schema-validation-failed",
+            "OptionSpec option label exceeds 128 UTF-8 bytes",
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(StarterWorldError::new(
+            "schema-validation-failed",
+            "OptionSpec option label contains control characters",
+        ));
+    }
+    Ok(())
+}
+
 fn check_preference_and_options_admission(bundle: &JsonValue) -> Result<(), StarterWorldError> {
     let mut dimensions = BTreeSet::new();
     for weight in bundle["preference_draft"]["weights"]
@@ -309,19 +325,7 @@ fn check_preference_and_options_admission(bundle: &JsonValue) -> Result<(), Star
                     format!("duplicate OptionSpec option key: {key}"),
                 ));
             }
-            let label = option["label"].as_str().unwrap_or_default();
-            if label.len() > MAX_LABEL_BYTES {
-                return Err(StarterWorldError::new(
-                    "schema-validation-failed",
-                    "OptionSpec option label exceeds 128 UTF-8 bytes",
-                ));
-            }
-            if label.chars().any(char::is_control) {
-                return Err(StarterWorldError::new(
-                    "schema-validation-failed",
-                    "OptionSpec option label contains control characters",
-                ));
-            }
+            check_option_label(option["label"].as_str().unwrap_or_default())?;
         }
     }
     Ok(())
