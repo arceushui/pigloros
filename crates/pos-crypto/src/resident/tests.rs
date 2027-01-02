@@ -3,6 +3,7 @@
 //! published layouts, not by this code.
 
 mod authorization;
+mod channel;
 mod copy;
 mod key_file;
 mod record;

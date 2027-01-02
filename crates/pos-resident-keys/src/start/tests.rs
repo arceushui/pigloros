@@ -6,10 +6,14 @@ use pos_core::{
     ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
     ResidentPersonRecordV1, ResidentRepeatV1, ResidentRetentionEndV1, ResidentRoleV1, TimelineId,
 };
+use pos_crypto::resident::channel::{
+    ResidentChannelFilePlanV1, ResidentChannelFileV1, ResidentChannelKeyV1,
+    ResidentChannelRequestV1, ResidentInferenceFactsV1,
+};
 use ulid::Ulid;
 
 use super::*;
-use crate::{ResidentKeyFactV1, ResidentLogFactV1};
+use crate::{ResidentKeyFactV1, ResidentLogFactV1, ResidentStartLeftV1};
 
 mod person;
 
@@ -458,9 +462,9 @@ fn missing_entries_are_written_and_their_keys_finished_on_both_sides() -> TestRe
         ),
         (retained(0x77, vec![key(4)]), at(80)),
     ];
-    assert_eq!(plan.file.log, entries);
-    assert_eq!(plan.file.destroy, [key(2), key(3), key(4), key(5)]);
-    assert_eq!(plan.file.mark, [key(6)]);
+    assert_eq!(plan.file.actions.log, entries);
+    assert_eq!(plan.file.actions.destroy, [key(2), key(3), key(4), key(5)]);
+    assert_eq!(plan.file.actions.mark, [key(6)]);
     assert_eq!(plan.store.destroyed, [key(2), key(3), key(4)]);
     assert!(plan.store.lost.is_empty());
     let registry: Vec<_> = plan
@@ -486,10 +490,31 @@ fn the_debug_forms_of_a_start_name_no_key_or_person() -> TestResult {
     assert!(!text.contains("EntityId"), "{text}");
     assert_eq!(
         format!("{plan:?} {:?}", plan.with_registry),
-        "ResidentStartPlanV1 { file: ResidentFileActionsV1 { log: 3, destroy: 4, mark: 1 }, \
+        "ResidentStartPlanV1 { file: ResidentFilePlanV1 { number: 5, \
+         actions: ResidentFileActionsV1 { log: 3, destroy: 4, mark: 1 }, .. }, \
          destroyed: 3, lost: 0, with_registry: 1, revoke: 0, .. } \
          [ResidentRegistryActionV1 { lost: false, logged: false, .. }]"
     );
+    Ok(())
+}
+
+#[test]
+fn a_plan_leaves_out_the_rows_of_keys_that_stay() -> TestResult {
+    let (facts, store) = unfinished()?;
+    let plan = plan(facts, &store)?;
+    let file = plan.file.clone();
+    let plan = plan.without_kept_keys(&[]);
+    assert_eq!(plan.store.destroyed, [key(2), key(3), key(4)]);
+    assert_eq!(plan.with_registry.len(), 1);
+    let plan = plan.without_kept_keys(&[key(3), key(9)]);
+    assert_eq!(plan.store.destroyed, [key(2), key(4)]);
+    assert_eq!(plan.with_registry.len(), 1);
+    let plan = plan.without_kept_keys(&[key(7)]);
+    assert_eq!(plan.store.destroyed, [key(2), key(4)]);
+    assert!(plan.with_registry.is_empty());
+    // The part of the file is as the check made it.
+    assert_eq!(plan.file, file);
+    assert_eq!((file.file_id, file.number), (FILE, 5));
     Ok(())
 }
 
@@ -502,7 +527,7 @@ fn what_is_noted_as_logged_is_not_written_again() -> TestResult {
     store.erasures[0].logged = true;
     store.ended_grants[0].logged = true;
     let plan = plan(facts, &store)?;
-    assert!(plan.file.log.is_empty());
+    assert!(plan.file.actions.log.is_empty());
     assert!(plan.store.destroyed.is_empty());
     Ok(())
 }
@@ -515,9 +540,105 @@ fn the_inference_service_logs_only_ended_retentions() -> TestResult {
         ..facts
     });
     let plan = check_start(ResidentHolderV1::Inference, &file, None, &store)?.ok_or("none")?;
-    assert_eq!(plan.file.log, [(retained(0x77, vec![key(4)]), at(80))]);
+    assert_eq!(
+        plan.file.actions.log,
+        [(retained(0x77, vec![key(4)]), at(80))]
+    );
     assert_eq!(plan.store.holder, ResidentHolderV1::Inference);
     assert!(plan.store.repeats.is_empty() && plan.revoke.is_empty());
+    Ok(())
+}
+
+/// The facts of a key file in another process, as that process tells them.
+fn from_channel(file: ResidentChannelFileV1) -> ResidentFileFactsV1 {
+    let held: BTreeSet<u64> = file.held_numbers.into_iter().collect();
+    let keys = file.keys.into_iter().map(|key| ResidentKeyFactV1 {
+        key_id: key.key_id,
+        role: key.role,
+        handed_out: key.handed_out,
+        kept_out_of_copy: key.kept_out_of_copy,
+    });
+    let log = file.log.into_iter().map(|entry| ResidentLogFactV1 {
+        held: held.contains(&entry.number),
+        entry,
+    });
+    ResidentFileFactsV1 {
+        holder: ResidentHolderV1::Inference,
+        file_id: file.file_id,
+        number: file.number,
+        dropped_through: file.dropped_through,
+        just_restored: file.just_restored,
+        keys: keys.collect(),
+        log: log.collect(),
+        confirmed_number: file.confirmed_number,
+        stands_in: file.stands_in,
+        backup: file.backup,
+    }
+}
+
+#[test]
+fn a_start_is_planned_from_what_another_process_tells_of_its_file() -> TestResult {
+    let provenance = |room| ResidentKeyAssignmentV1::Provenance { room: entity(room) };
+    let store = ResidentInferenceFactsV1 {
+        keys: vec![
+            row(1, provenance(0x55), ResidentKeyStateV1::Active),
+            for_retention(pending(4, provenance(0x77)), 0x77),
+        ],
+        retentions: vec![(entity(0x77), at(80))],
+        files: vec![noted(FILE, 5)],
+        highest_time: at(80),
+    };
+    let key_of = |n, handed_out| ResidentChannelKeyV1 {
+        key_id: key(n),
+        role: ResidentRoleV1::Provenance,
+        handed_out,
+        kept_out_of_copy: false,
+    };
+    let file = from_channel(ResidentChannelFileV1 {
+        file_id: FILE,
+        number: 5,
+        dropped_through: 0,
+        just_restored: false,
+        stands_in: true,
+        backup: false,
+        confirmed_number: None,
+        keys: vec![key_of(1, false), key_of(4, true)],
+        log: vec![ResidentLogEntryV1 {
+            number: 3,
+            time: at(7),
+            deletion: retained(0x78, vec![key(9)]),
+        }],
+        held_numbers: vec![3],
+    });
+    assert!(file.log[0].held);
+    let file = ResidentFileStateV1::Read(file);
+    let store = store.into_start_facts();
+    let plan = check_start(ResidentHolderV1::Inference, &file, None, &store)?.ok_or("none")?;
+    // The file part crosses to that process and is the same there.
+    let sent = ResidentChannelFilePlanV1 {
+        file_id: plan.file.file_id,
+        number: plan.file.number,
+        log: plan.file.actions.log.clone(),
+        destroy: plan.file.actions.destroy.clone(),
+        mark: plan.file.actions.mark.clone(),
+    };
+    let bytes = ResidentChannelRequestV1::Begin(sent.clone()).to_bytes()?;
+    let received = ResidentChannelRequestV1::from_bytes(&bytes)?;
+    assert_eq!(received, ResidentChannelRequestV1::Begin(sent));
+    assert_eq!((plan.file.file_id, plan.file.number), (FILE, 5));
+    let deletion = retained(0x77, vec![key(4)]);
+    assert_eq!(plan.file.actions.log, [(deletion.clone(), at(80))]);
+    assert_eq!(plan.file.actions.destroy, [key(4)]);
+    assert_eq!(plan.file.actions.mark, [key(1)]);
+    assert_eq!(plan.store.destroyed, [key(4)]);
+    // That deletion doesn't fit there, so the row of its key is left alone.
+    let left = ResidentStartLeftV1::of(vec![deletion]);
+    assert_eq!(left.keys, [key(4)]);
+    assert!(plan
+        .without_kept_keys(&left.keys)
+        .store
+        .destroyed
+        .is_empty());
     Ok(())
 }
 
@@ -677,7 +798,7 @@ fn held_entries_are_noted_with_the_file_and_without_a_backup_its_number() -> Tes
         .map(|erasure| (erasure.person, erasure.time))
         .collect();
     assert_eq!(logged, [(entity(0x66), at(7))]);
-    assert!(plan.file.log.is_empty());
+    assert!(plan.file.actions.log.is_empty());
     Ok(())
 }
 
@@ -838,7 +959,7 @@ fn an_ended_grant_gets_its_entry_while_unlogged_or_its_key_is_left() -> TestResu
     let plan = plan(facts, &store)?;
     let cause = ResidentEndCauseV1::Revoked;
     assert_eq!(
-        plan.file.log,
+        plan.file.actions.log,
         [
             (ended(1, 0x66, Some(key(2)), cause), at(90)),
             (ended(2, 0x44, Some(key(3)), cause), at(91)),
@@ -866,8 +987,8 @@ fn a_lost_key_of_a_grant_leaves_the_entry_to_the_key_that_followed_it() -> TestR
         };
         let plan = plan(facts, &store)?;
         let entry = ended(1, 0x66, Some(key(3)), ResidentEndCauseV1::Revoked);
-        assert_eq!(plan.file.log, [(entry.clone(), at(90))]);
-        assert_eq!(plan.file.destroy, [key(3)]);
+        assert_eq!(plan.file.actions.log, [(entry.clone(), at(90))]);
+        assert_eq!(plan.file.actions.destroy, [key(3)]);
         assert_eq!(plan.store.destroyed, [key(3)]);
         let new = log_for_new_file(GATEWAY, &[], &store);
         let entries: Vec<_> = new.into_iter().map(|entry| entry.deletion).collect();
@@ -881,7 +1002,7 @@ fn a_lost_key_of_a_grant_leaves_the_entry_to_the_key_that_followed_it() -> TestR
     )];
     store.ended_grants = vec![ending(1, 0x66, 90, false)];
     let entry = ended(1, 0x66, Some(key(2)), ResidentEndCauseV1::Revoked);
-    assert_eq!(plan(file(), &store)?.file.log, [(entry, at(90))]);
+    assert_eq!(plan(file(), &store)?.file.actions.log, [(entry, at(90))]);
     Ok(())
 }
 
@@ -898,7 +1019,7 @@ fn an_ended_retention_names_only_the_keys_that_wait_for_it() -> TestResult {
         for_grant(pending(3, memory(0x66, 1)), 1),
     ];
     assert_eq!(
-        plan(file(), &store)?.file.log,
+        plan(file(), &store)?.file.actions.log,
         [
             (erased(3, 0x66, vec![key(2)])?, at(30)),
             (
@@ -916,7 +1037,10 @@ fn an_erasure_of_someone_without_a_key_is_logged_at_the_start() -> TestResult {
     let mut store = store();
     store.erasures = vec![frozen(1, 0x66, Some(100))?];
     let plan = plan(file(), &store)?;
-    assert_eq!(plan.file.log, [(erased(1, 0x66, Vec::new())?, at(100))]);
+    assert_eq!(
+        plan.file.actions.log,
+        [(erased(1, 0x66, Vec::new())?, at(100))]
+    );
     Ok(())
 }
 
@@ -937,7 +1061,7 @@ fn an_ended_grant_without_a_key_is_logged_with_its_cause() -> TestResult {
     };
     let ran_out = ended(1, 0x66, None, ResidentEndCauseV1::RanOut);
     let plan = plan(facts, &store)?;
-    assert_eq!(plan.file.log, [(ran_out, at(90))]);
+    assert_eq!(plan.file.actions.log, [(ran_out, at(90))]);
     // A new log has the revoked ones only, also one noted as logged.
     let log: Vec<_> = log_for_new_file(GATEWAY, &[], &store)
         .into_iter()
@@ -1074,7 +1198,7 @@ fn a_waiting_key_goes_only_into_the_entry_of_its_reason() -> TestResult {
         class: shared.identity.class,
     };
     assert_eq!(
-        plan(file(), &store)?.file.log,
+        plan(file(), &store)?.file.actions.log,
         [
             (shared_entry, at(20)),
             (erased(3, 0x66, vec![key(2)])?, at(30)),

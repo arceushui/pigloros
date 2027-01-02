@@ -1,9 +1,11 @@
-//! The terminal that a private recovery key is shown on and typed at.
+//! The terminal that a private recovery key is shown on and typed at, for the
+//! commands of both holders.
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd};
 
+use pos_crypto::resident::keys::ResidentRecoveryKeyV1;
 use rustix::termios::{
     isatty, tcgetattr, tcsetattr, LocalModes, OptionalActions, SpecialCodeIndex, Termios,
 };
@@ -14,6 +16,9 @@ const TYPED_LIMIT: usize = 256;
 
 /// The byte that Ctrl-C types.
 const INTERRUPT: u8 = 3;
+
+/// How often a private recovery key may be typed.
+const ATTEMPTS: usize = 3;
 
 /// Shows text to the operator and reads what they type without echo.
 pub trait ResidentTerminalV1 {
@@ -129,3 +134,33 @@ impl ResidentTerminalV1 for ResidentTtyV1 {
         })
     }
 }
+
+/// Reads private recovery keys until one passes `accept`, at most three times.
+///
+/// # Errors
+/// Returns the error of the terminal.
+pub fn typed_recovery_key(
+    terminal: &mut dyn ResidentTerminalV1,
+    accept: impl Fn(&ResidentRecoveryKeyV1) -> bool,
+) -> io::Result<Option<ResidentRecoveryKeyV1>> {
+    for attempt in 1..=ATTEMPTS {
+        let typed =
+            terminal.read_hidden("Type the private recovery key (spaces don't matter): ")?;
+        let mut text = Zeroizing::new(String::with_capacity(typed.len()));
+        text.extend(typed.chars().filter(|character| !character.is_whitespace()));
+        let key = ResidentRecoveryKeyV1::from_text(&text)
+            .ok()
+            .filter(|key| accept(key));
+        if key.is_some() {
+            return Ok(key);
+        }
+        if attempt < ATTEMPTS {
+            terminal.show("That isn't it. Try again.")?;
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

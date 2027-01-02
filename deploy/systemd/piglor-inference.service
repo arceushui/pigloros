@@ -1,0 +1,52 @@
+# Needs the system users pigloros-inference and pigloros.
+[Unit]
+Description=Piglor inference service, which holds the provenance keys
+# A path that does not exist yet is not hidden, so start after its daemon.
+After=nscd.service docker.service containerd.service crio.service k3s.service
+
+[Service]
+Type=exec
+User=pigloros-inference
+Group=pigloros-inference
+UMask=0077
+StateDirectory=pigloros-inference
+StateDirectoryMode=0700
+RuntimeDirectory=pigloros-inference
+RuntimeDirectoryMode=0750
+# A relative path: a host without provenance keys has no such file and still starts.
+LoadCredentialEncrypted=pigloros.provenance-keys:pigloros.provenance-keys.cred
+# A drop-in that names a second place adds --second-place and ReadWritePaths= for it.
+ExecStart=/usr/bin/piglor-inference serve
+Restart=on-failure
+RestartSec=5
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateMounts=yes
+# The Gateway's socket is a file, which a private network leaves open.
+PrivateNetwork=yes
+InaccessiblePaths=-/run/systemd/resolve -/run/avahi-daemon -/run/nscd -/run/dbus
+InaccessiblePaths=-/run/docker.sock -/run/docker -/run/cri-dockerd.sock -/run/containerd -/run/buildkit -/run/podman -/run/crio -/run/k3s
+InaccessiblePaths=-/run/lxd-installer.socket -/var/snap/lxd -/var/lib/lxd -/run/incus -/var/lib/incus -/run/snapd.socket -/run/snapd-snap.socket
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -397,6 +397,7 @@ def drill_host(database: Path, program: Path):
         euid=lambda: 0,
         become=lambda _user: None,
         systemctl=systemctl,
+        provenance_run=database.parent / "provenance-keys",
     )
 
 

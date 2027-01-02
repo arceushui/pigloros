@@ -47,6 +47,8 @@ pub enum ResidentKeyStoreErrorV1 {
     GrantEnded,
     #[error("the grant already has a memory key that is not destroyed")]
     GrantHasKey,
+    #[error("the room already has a provenance key that is not destroyed")]
+    RoomHasKey,
     #[error("the person was erased after the given time was read")]
     ErasedSince,
     #[error("the given time is above the store's highest time")]
@@ -812,6 +814,8 @@ pub trait ResidentKeyStorePortV1 {
     /// key of a grant whose ending is noted,
     /// [`ResidentKeyStoreErrorV1::GrantHasKey`] for a memory key of a grant,
     /// by its reference, that has a key that is not destroyed,
+    /// [`ResidentKeyStoreErrorV1::RoomHasKey`] for a provenance key of a room
+    /// that has one that is not destroyed, which the caller uses instead,
     /// [`ResidentKeyStoreErrorV1::TimeNotRead`] for a time above the store's
     /// highest one and [`ResidentKeyStoreErrorV1::ErasedSince`] for a person
     /// erased since that time.

@@ -17,6 +17,8 @@ simulation and plugin runtimes, a local HTTP Gateway, and prediction evaluation.
   the root selector (`pos-root-selector`), the plugin worker (`pos-plugin-worker`), and the
   world client (`piglor-world-client`).
 - `piglor-ledger` provides the Prediction Ledger command line and public read view.
+- `piglor-inference` holds the provenance keys of rooms with model residents and answers the Gateway
+  over a Unix socket (Linux; see the [operator's guide](docs/provenance-keys-operator-guide.md)).
 - [`pos-sandboxd`](apps/pos-sandboxd/README.md) implements the Linux systemd sandbox provider,
   including attempt execution, launch barriers, and recovery.
 

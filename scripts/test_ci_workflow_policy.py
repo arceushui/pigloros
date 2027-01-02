@@ -3185,7 +3185,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
-        self.assertEqual(job["steps"][-10:], [
+        self.assertEqual(job["steps"][-12:], [
             {"name": "Build the Gateway as deployed",
              "run": "cargo build -p piglor-gateway --locked"},
             {"name": "Load credentials through systemd as a non-root user and as root",
@@ -3207,6 +3207,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             {"name": "Back up, restore and roll back an installed Gateway under systemd",
              "run": "scripts/check_gateway_restore_systemd.py target/debug/piglor-gateway "
                     "target/debug/sign-conformance-report\n"},
+            {"name": "Build the inference service",
+             "run": "cargo build -p piglor-inference --locked"},
+            {"name": "Run the provenance key script and its units under systemd",
+             "run": "scripts/check_provenance_keys_systemd.py target/debug/piglor-gateway "
+                    "target/debug/piglor-inference target/debug/sign-conformance-report\n"},
             {"name": "Refuse a release build of the hand-built credential feature",
              "run": "set -euo pipefail\n"
                     'if output="$(cargo check --color=never --release -p pos-local-erasure-loader \\\n'
