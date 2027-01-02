@@ -365,18 +365,10 @@ pub fn load_bundle_zip(zip: &[u8]) -> Result<LoadedBundle, ArchiveError> {
     let mut raw_entries: Vec<RawZipEntry> = Vec::with_capacity(cd_entries);
     let mut cursor = cd_off;
     let mut expected_lfh_off: usize = 0;
-    let mut total_bytes: usize = 0;
 
     for _ in 0..cd_entries {
         let hdr = parse_cd_header(zip, cursor, eocd_off)?;
         let (data, data_end) = verify_lfh_and_extract(zip, &hdr, expected_lfh_off, cd_off)?;
-        total_bytes = total_bytes.saturating_add(data.len());
-        if total_bytes > MAX_SRB1_BUNDLE_BYTES {
-            return Err(ArchiveError::new(
-                "bundle-too-large",
-                "decompressed zip exceeds 16 MiB",
-            ));
-        }
         raw_entries.push(RawZipEntry {
             name: hdr.name.to_string(),
             is_dir: hdr.name.ends_with('/'),
