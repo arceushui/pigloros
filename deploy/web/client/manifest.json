@@ -59,8 +59,8 @@
     },
     {
       "path": "authoring.js",
-      "size": 19210,
-      "blake3": "10e237819f2e98179e63ed62646edfefcdacf17142f02b75d9c71d938efbbd29"
+      "size": 19596,
+      "blake3": "99261e8a3c58d2b1b9854084ca2d1b22f9924f81006f5381632314c79bd6609d"
     },
     {
       "path": "dom.js",

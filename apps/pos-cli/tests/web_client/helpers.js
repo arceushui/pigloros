@@ -57,7 +57,11 @@
   };
   const readText = Blob.prototype.text;
   Blob.prototype.text = function () {
-    return readText.call(this).finally(() => {
+    const promise = readText.call(this);
+    if (this instanceof File) {
+      return promise;
+    }
+    return promise.finally(() => {
       answered += 1;
     });
   };

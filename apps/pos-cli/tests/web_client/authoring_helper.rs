@@ -453,6 +453,36 @@ fn authoring_js_prechecks_and_ast_validator_fail_closed() -> TestResult {
     Ok(())
 }
 
+fn assert_saved_v1_payloads(stub: &Stub) -> TestResult {
+    let room_req: Value = serde_json::from_str(&stub.seen("POST /v1/scenario-rooms")[0].body)?;
+    assert_eq!(room_req["descriptor"]["max_ticks"], json!(420));
+    let pref_req: Value = serde_json::from_str(&stub.seen("POST /v1/preferences")[0].body)?;
+    assert_eq!(pref_req["weights"][0]["dimension"], json!("affordability"));
+    let opt_req: Value = serde_json::from_str(&stub.seen("POST /v1/option-specs")[0].body)?;
+    assert_eq!(opt_req["options"][0]["key"], json!("transit-first"));
+    assert_eq!(
+        opt_req["options"][0]["coordinates"],
+        json!({ "x_micro": 800_000, "z_micro": -200_000 })
+    );
+    Ok(())
+}
+
+fn assert_authoring_request_invariants(workbench: &MockWorkbench) {
+    for seen in workbench.state.all_seen() {
+        assert!(
+            !seen.had_cookie,
+            "unexpected Cookie header on {}",
+            seen.route
+        );
+        assert_eq!(seen.sec_fetch_site, "same-origin");
+        if seen.route == "POST /authoring/bootstrap" {
+            assert!(seen.token.is_empty());
+        } else {
+            assert_eq!(seen.token, BROWSER_TOKEN);
+        }
+    }
+}
+
 #[test]
 fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestResult {
     let stub = Stub::start()?;
@@ -545,16 +575,7 @@ fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestRe
         "t.sees('Saved as revision 1', 'Scenario Room')",
     ])?;
 
-    let room_req: Value = serde_json::from_str(&stub.seen("POST /v1/scenario-rooms")[0].body)?;
-    assert_eq!(room_req["descriptor"]["max_ticks"], json!(420));
-    let pref_req: Value = serde_json::from_str(&stub.seen("POST /v1/preferences")[0].body)?;
-    assert_eq!(pref_req["weights"][0]["dimension"], json!("affordability"));
-    let opt_req: Value = serde_json::from_str(&stub.seen("POST /v1/option-specs")[0].body)?;
-    assert_eq!(opt_req["options"][0]["key"], json!("transit-first"));
-    assert_eq!(
-        opt_req["options"][0]["coordinates"],
-        json!({ "x_micro": 800_000, "z_micro": -200_000 })
-    );
+    assert_saved_v1_payloads(&stub)?;
 
     // Loading OptionSpec draft 1 alone does not overwrite edits in Scenario Room.
     browser.run(&[
@@ -568,21 +589,7 @@ fn authoring_helper_local_bootstrap_ast_review_and_gateway_v1_commit() -> TestRe
          .querySelectorAll('input[type=text]')[1].value === '777'",
     )?;
 
-    // Every authoring request carried same-origin Sec-Fetch-Site, zero Cookie headers,
-    // and the exact browser token on authenticated routes.
-    for seen in workbench.state.all_seen() {
-        assert!(
-            !seen.had_cookie,
-            "unexpected Cookie header on {}",
-            seen.route
-        );
-        assert_eq!(seen.sec_fetch_site, "same-origin");
-        if seen.route == "POST /authoring/bootstrap" {
-            assert!(seen.token.is_empty());
-        } else {
-            assert_eq!(seen.token, BROWSER_TOKEN);
-        }
-    }
+    assert_authoring_request_invariants(&workbench);
 
     // Signing out clears the browser authoring token from sessionStorage.
     browser.run(&["t.click('Sign out')", "t.sees('Sign in')"])?;

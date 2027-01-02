@@ -23,6 +23,7 @@ const BUNDLE_KEYS = new Set([
   "scenario_room_draft",
   "warnings",
 ]);
+const PARENT_KEYS = new Set(["id", "revision"]);
 const PREFERENCE_KEYS = new Set(["schema_version", "weights", "parent"]);
 const WEIGHT_KEYS = new Set(["dimension", "weight_micro"]);
 const OPTION_SPEC_KEYS = new Set(["schema_version", "options", "parent"]);
@@ -184,8 +185,23 @@ export function validHostedDisclosure(disclosure) {
   };
 }
 
+function validOptionalParent(parent) {
+  return (
+    parent === undefined ||
+    (isPlainObject(parent) &&
+      hasOnlyKeys(parent, PARENT_KEYS) &&
+      nonEmptyString(parent.id) &&
+      inRangeInt(parent.revision, 1, MAX_U32))
+  );
+}
+
 function validPreferenceDraft(pref) {
-  if (!isPlainObject(pref) || !hasOnlyKeys(pref, PREFERENCE_KEYS) || pref.schema_version !== 1) {
+  if (
+    !isPlainObject(pref) ||
+    !hasOnlyKeys(pref, PREFERENCE_KEYS) ||
+    pref.schema_version !== 1 ||
+    !validOptionalParent(pref.parent)
+  ) {
     return false;
   }
   if (!Array.isArray(pref.weights) || pref.weights.length < 1 || pref.weights.length > 64) {
@@ -231,6 +247,7 @@ function validOptionSpecDraft(spec) {
     isPlainObject(spec) &&
     hasOnlyKeys(spec, OPTION_SPEC_KEYS) &&
     spec.schema_version === 1 &&
+    validOptionalParent(spec.parent) &&
     Array.isArray(spec.options) &&
     spec.options.length >= 2 &&
     spec.options.length <= 16 &&
