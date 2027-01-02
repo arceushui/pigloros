@@ -1093,13 +1093,18 @@ async fn a_full_log_is_not_asked_again_before_the_next_write() -> TestResult {
 #[tokio::test]
 async fn a_held_subject_is_handed_no_key_that_they_have() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let key_id = serving.person_key(actor()?).await?;
-    let Serving {
-        gateway,
-        driver,
-        app,
-    } = serving;
+    let (
+        Serving {
+            gateway,
+            driver,
+            app,
+        },
+        key_id,
+    ) = {
+        let serving = host.serve()?;
+        let key_id = serving.person_key(actor()?).await?;
+        (serving, key_id)
+    };
     driver.stop().await;
     // Nothing drives the request now, so the key stays.
     let stopped = {

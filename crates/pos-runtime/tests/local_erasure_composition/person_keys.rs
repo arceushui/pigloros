@@ -229,11 +229,14 @@ fn assigned(
     ))
 }
 
+/// A person key's id and epoch.
+type ActiveKey = Option<([u8; 16], u64)>;
+
 /// What the host answers when asked for the active person key of `person`.
 fn active(
     host: &mut ErasureExecutionHostV1,
     person: EntityId,
-) -> TestResult<Result<Option<([u8; 16], u64)>, ErasureHostErrorV1>> {
+) -> TestResult<Result<ActiveKey, ErasureHostErrorV1>> {
     Ok(host.command_sender()?.active_resident_person_key(person))
 }
 

@@ -252,16 +252,18 @@ async fn a_room_without_a_backup_keeps_its_keys_out_of_the_copy() -> TestResult 
 #[tokio::test]
 async fn a_held_subject_is_sealed_nothing() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
     let person = actor()?;
-    serving
-        .sealed(&[said_by(1, person)], "before", "quokka")
-        .await?;
     let Serving {
         gateway,
         driver,
         app,
-    } = serving;
+    } = {
+        let serving = host.serve()?;
+        serving
+            .sealed(&[said_by(1, person)], "before", "quokka")
+            .await?;
+        serving
+    };
     driver.stop().await;
     // Nothing drives the request now, so it stays open.
     let stopped = {
@@ -308,6 +310,7 @@ async fn a_gateway_without_resident_keys_seals_nothing() -> TestResult {
     assert_eq!(opened.map(|_| ()), Err(unavailable));
     let end = ResidentRoomKeyEndV1::Retention { room: entity(1) };
     assert_eq!(gateway.end_resident_room_keys(end).await, Err(unavailable));
+    drop(gateway);
     Ok(())
 }
 
