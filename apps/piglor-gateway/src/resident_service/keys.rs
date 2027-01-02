@@ -259,10 +259,11 @@ impl ResidentKeysV1 {
                 Err(error) => {
                     running.log_full_at = (error == ResidentKeyErrorV1::DeletionDoesNotFit)
                         .then(|| running.holder.writes());
-                    return;
+                    break;
                 }
             }
         }
+        drop(running);
     }
 
     /// Whether the deletion log has no entry of this request's erasure that

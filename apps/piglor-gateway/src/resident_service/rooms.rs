@@ -379,7 +379,8 @@ impl ResidentKeysV1 {
                 let reason = ResidentDestructionReasonV1::Erasure(*request);
                 let mut begun = Ok(());
                 for &key_id in keys {
-                    begun = begun.and(begin(host, key_id, reason));
+                    let next = begin(host, key_id, reason);
+                    begun = begun.and(next);
                 }
                 (keys.clone(), begun)
             }
