@@ -1,11 +1,12 @@
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
+use pos_conformance::shareable_report::zip_reader::MAX_SRB1_BUNDLE_BYTES_U64;
 use pos_conformance::shareable_report::{
     verify_shareable_report_dir, verify_shareable_report_zip, CheckVerdict,
     ShareableReportVerifyOptions,
 };
 use pos_conformance::{
-    verify_archive_release_filename, verify_release_tree_independently,
+    decode_hex_digest, verify_archive_release_filename, verify_release_tree_independently,
     MAX_CONFORMANCE_BUNDLE_BYTES_V1,
 };
 use std::env;
@@ -54,19 +55,17 @@ fn run_shareable_report(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         match args[idx].to_str() {
             Some("--expected-evidence-digest") => {
                 idx += 1;
-                let hex = args
-                    .get(idx)
-                    .and_then(|v| v.to_str())
-                    .ok_or("--expected-evidence-digest requires a 64-char hex digest")?;
-                opts.expected_evidence_digest = Some(parse_hex32(hex)?);
+                opts.expected_evidence_digest = Some(parse_flag_digest(
+                    args.get(idx),
+                    "--expected-evidence-digest",
+                )?);
             }
             Some("--expected-viewer-digest") => {
                 idx += 1;
-                let hex = args
-                    .get(idx)
-                    .and_then(|v| v.to_str())
-                    .ok_or("--expected-viewer-digest requires a 64-char hex digest")?;
-                opts.expected_viewer_digest = Some(parse_hex32(hex)?);
+                opts.expected_viewer_digest = Some(parse_flag_digest(
+                    args.get(idx),
+                    "--expected-viewer-digest",
+                )?);
             }
             other => return Err(format!("unknown flag: {other:?}").into()),
         }
@@ -82,10 +81,7 @@ fn run_shareable_report(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         verify_shareable_report_dir(path, &opts)
     } else {
         let (file, len) = open_regular_file(path)?;
-        let limit =
-            u64::try_from(pos_conformance::shareable_report::zip_reader::MAX_SRB1_BUNDLE_BYTES)
-                .unwrap_or(u64::MAX);
-        let bytes = read_bounded(file, len, limit)?;
+        let bytes = read_bounded(file, len, MAX_SRB1_BUNDLE_BYTES_U64)?;
         verify_shareable_report_zip(&bytes, &opts)
     };
     writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&verdict)?)?;
@@ -98,17 +94,10 @@ fn run_shareable_report(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn parse_hex32(hex: &str) -> Result<[u8; 32], Box<dyn Error>> {
-    if hex.len() != 64 {
-        return Err("expected 64-char hex BLAKE3 digest".into());
-    }
-    let mut out = [0_u8; 32];
-    for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-        let hi = u8::from_str_radix(std::str::from_utf8(&pair[0..1])?, 16)?;
-        let lo = u8::from_str_radix(std::str::from_utf8(&pair[1..2])?, 16)?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
+fn parse_flag_digest(arg: Option<&OsString>, flag: &str) -> Result<[u8; 32], Box<dyn Error>> {
+    arg.and_then(|v| v.to_str())
+        .and_then(decode_hex_digest)
+        .ok_or_else(|| format!("{flag} requires a 64-char lowercase hex digest").into())
 }
 
 fn read_verified_archive(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -181,4 +170,86 @@ fn read_bounded(
         .into());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::{parse_flag_digest, run};
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn os(s: &str) -> OsString {
+        OsString::from(s)
+    }
+
+    #[test]
+    fn shareable_report_cli_flags_and_error_paths() {
+        // Missing target path.
+        assert!(run([os("bin"), os("--shareable-report")].into_iter()).is_err());
+
+        // parse_flag_digest accepts 64 lowercase hex chars and rejects bad input.
+        let zero_hex = "0".repeat(64);
+        assert_eq!(
+            parse_flag_digest(Some(&os(&zero_hex)), "--f").ok(),
+            Some([0; 32])
+        );
+        assert!(parse_flag_digest(None, "--f").is_err());
+        assert!(parse_flag_digest(Some(&os("not-hex")), "--f").is_err());
+
+        let base = std::env::temp_dir().join(format!("pos-verify-cli-srb1-{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        assert!(fs::create_dir_all(&base).is_ok());
+
+        // Unknown flag rejected.
+        assert!(run([
+            os("bin"),
+            os("--shareable-report"),
+            base.as_os_str().to_os_string(),
+            os("--unknown-flag"),
+        ]
+        .into_iter())
+        .is_err());
+
+        // Directory with missing bundle-index fails verification cleanly (covers dir branch + flags).
+        assert!(run([
+            os("bin"),
+            os("--shareable-report"),
+            base.as_os_str().to_os_string(),
+            os("--expected-evidence-digest"),
+            os(&zero_hex),
+            os("--expected-viewer-digest"),
+            os(&zero_hex),
+        ]
+        .into_iter())
+        .is_err());
+
+        // Regular file (.zip) fails verification cleanly (covers file branch).
+        let zip_path: PathBuf = base.join("bad.zip");
+        assert!(fs::write(&zip_path, b"not-a-zip").is_ok());
+        assert!(run([
+            os("bin"),
+            os("--shareable-report"),
+            zip_path.as_os_str().to_os_string(),
+        ]
+        .into_iter())
+        .is_err());
+
+        // Symlink target rejected.
+        #[cfg(unix)]
+        {
+            let link_path = base.join("link.zip");
+            assert!(std::os::unix::fs::symlink(&zip_path, &link_path).is_ok());
+            assert!(run([
+                os("bin"),
+                os("--shareable-report"),
+                link_path.as_os_str().to_os_string(),
+            ]
+            .into_iter())
+            .is_err());
+        }
+
+        drop(fs::remove_dir_all(&base));
+    }
 }
