@@ -195,7 +195,17 @@ impl Browser {
     /// Run `step`, which loads the page again, and wait for the new document.
     pub(super) fn reload_by(&mut self, step: &str) -> TestResult {
         self.eval("window.stale = true")?;
-        self.eval(step)?;
+        // A synchronous navigation (such as `location.reload()`) can tear down
+        // the execution context before `Runtime.evaluate` replies; `loaded()`
+        // still verifies the replacement document finishes loading.
+        if let Err(err) = self.eval(step) {
+            let msg = err.to_string();
+            if !msg.contains("Inspected target navigated or closed")
+                && !msg.contains("Execution context was destroyed")
+            {
+                return Err(err);
+            }
+        }
         self.loaded()
     }
 
