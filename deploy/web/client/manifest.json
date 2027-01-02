@@ -69,8 +69,8 @@
     },
     {
       "path": "events.js",
-      "size": 1647,
-      "blake3": "3f1bf9655d3618080fd6be6db887c4251f563c363bc9eaa8626d7a66d0359313"
+      "size": 1765,
+      "blake3": "98f9a30cafed25f7a9eef7212167010fa72438026a4721271dfe02fe6317e6d1"
     },
     {
       "path": "gateway.js",
@@ -89,8 +89,8 @@
     },
     {
       "path": "shareable-report.js",
-      "size": 29587,
-      "blake3": "d303bde34870e3306cd76946a0191abd80f7544703b0047ed56f2de229737f36"
+      "size": 30288,
+      "blake3": "104e46fb4b44180b7fb52f73fdfa84cb03142e5a06d6e446e2adf4a2b0f4df7d"
     },
     {
       "path": "starter-worlds/bind.js",
@@ -144,8 +144,8 @@
     },
     {
       "path": "views/compare.js",
-      "size": 15985,
-      "blake3": "c279ada374d44ac160bae37059978b818cf98ed8386859fab20fe99889d56f7e"
+      "size": 16129,
+      "blake3": "d978a597df4f32a4afd329a16252558095db7fa4c27e58c9604aeb3c0206f445"
     },
     {
       "path": "views/finish.js",

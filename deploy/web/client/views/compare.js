@@ -281,8 +281,8 @@ export function render(root, ctx) {
     const summary = buildRedactionPreview(activeRoomRevision, optKeyBox.checked);
     const ulidLine =
       summary.persistent_ulids.length > 0
-        ? `Persistent store ULIDs included: ${summary.persistent_ulids.join(", ")}.`
-        : "Persistent store ULIDs in Scenario Room participants and governance/privacy refs remain linkable across shared reports.";
+        ? `Persistent store ULIDs included (remain linkable across shared reports from the same store): ${summary.persistent_ulids.join(", ")}.`
+        : "Persistent store ULIDs in Scenario Room participants and governance/privacy refs remain linkable across shared reports from the same store.";
     replace(
       exportPreview,
       h("p", {}, `Comparison ${activeEnsemble.id} ready. ${ulidLine}`),
@@ -312,10 +312,16 @@ export function render(root, ctx) {
     }
     activeEnsemble = ensemble;
     const prevAns = await ctx.read(requests.preview(ensemble.preview_id));
-    if (current() && prevAns.ok && prevAns.data?.inputs?.scenario_room) {
+    if (!current()) {
+      return;
+    }
+    if (prevAns.ok && prevAns.data?.inputs?.scenario_room) {
       const ref = prevAns.data.inputs.scenario_room;
       const roomAns = await ctx.read(requests.room(ref.id, ref.revision));
-      if (current() && roomAns.ok) {
+      if (!current()) {
+        return;
+      }
+      if (roomAns.ok) {
         activeRoomRevision = roomAns.data;
       }
     }

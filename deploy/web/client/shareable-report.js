@@ -4,6 +4,7 @@
 // zero-CDN CSP3-locked static HTML viewer, and Stored-ZIP archive download.
 
 import { blake3, blake3Hex } from "./starter-worlds/blake3.js";
+import { eventPayloadHex } from "./events.js";
 import { zip } from "./zip.js";
 import { requests } from "./gateway.js";
 
@@ -52,21 +53,17 @@ function bytesToHex(bytes) {
 }
 
 function hexToBytes(hex) {
-  if (typeof hex !== "string" || hex.length % 2 !== 0) {
+  if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
     throw new Error("Invalid hex string.");
   }
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i += 1) {
-    const val = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-    if (!Number.isFinite(val)) {
-      throw new Error("Invalid hex byte.");
-    }
-    out[i] = val;
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }
 
-function parseUlidBytes(text) {
+export function parseUlidBytes(text) {
   if (typeof text !== "string" || text.length !== 26) {
     throw new Error(`Invalid ULID: ${text}`);
   }
@@ -74,7 +71,7 @@ function parseUlidBytes(text) {
   let acc = 0n;
   for (let i = 0; i < 26; i += 1) {
     const digit = CROCKFORD.indexOf(upper[i]);
-    if (digit < 0) {
+    if (digit < 0 || (i === 0 && digit > 7)) {
       throw new Error(`Invalid ULID character in ${text}`);
     }
     acc = (acc << 5n) | BigInt(digit);
@@ -164,8 +161,8 @@ function encodeJsonCbor(val, depth) {
     return Uint8Array.of(val ? 0xf5 : 0xf4);
   }
   if (typeof val === "number") {
-    if (!Number.isInteger(val)) {
-      throw new Error("Floats are forbidden in canonical SRP1 CBOR.");
+    if (!Number.isSafeInteger(val)) {
+      throw new Error("Non-safe-integer numbers are forbidden in canonical SRP1 CBOR.");
     }
     return val >= 0 ? cborHead(0, val) : cborHead(1, -1 - val);
   }
@@ -535,6 +532,9 @@ export async function encodeSrb1Bundle({ preview, ensemble, evidence, roomRevisi
   const modeProfiles = [...mpMap.values()].sort(
     (a, b) => a.binding_epoch - b.binding_epoch || compareBytes(ENC.encode(a.mode_profile_id), ENC.encode(b.mode_profile_id)),
   );
+  if (modeProfiles.length < 1 || modeProfiles.length > 64) {
+    throw new Error(`SRB1 mode_profiles count ${modeProfiles.length} out of bounds (1..=64).`);
+  }
   const mpCbor = cborArray(
     modeProfiles.map((m) =>
       cborArray([cborText(m.mode_profile_id), cborBytes(hexToBytes(m.mode_profile_digest)), cborUint(m.binding_epoch)]),
@@ -578,11 +578,16 @@ export async function encodeSrb1Bundle({ preview, ensemble, evidence, roomRevisi
   const files = [];
   const members = [];
   const cuts = [];
+  const seenTimelineIds = new Set();
   const viewerTimelines = [];
 
   for (const tl of timelines) {
     const tidBytes = parseUlidBytes(tl.timeline_id);
     const upperId = tl.timeline_id.toUpperCase();
+    if (seenTimelineIds.has(upperId)) {
+      throw new Error(`Duplicate timeline_id in SRB1 cuts: ${upperId}.`);
+    }
+    seenTimelineIds.add(upperId);
     const relPath = `evidence/timelines/${upperId}.cbor`;
     cuts.push({ tidBytes, role: tl.role, at_seq: tl.at_seq });
     if (tl.events === null) {
@@ -595,7 +600,7 @@ export async function encodeSrb1Bundle({ preview, ensemble, evidence, roomRevisi
           cborBytes(parseUlidBytes(ev.id)),
           cborBytes(parseUlidBytes(ev.entity)),
           cborText(ev.event_type),
-          cborBytes(hexToBytes(ev["payload_hex"] || "")),
+          cborBytes(hexToBytes(eventPayloadHex(ev))),
         ]),
       );
       const srtBytes = cborArray([cborText("SRT1"), cborUint(1), cborBytes(tidBytes), cborUint(tl.at_seq), cborArray(srtEvents)]);
@@ -605,6 +610,9 @@ export async function encodeSrb1Bundle({ preview, ensemble, evidence, roomRevisi
       const trunc = truncateTicks(tl.events.map((ev) => ({ seq: ev.seq, event_type: ev.event_type })));
       viewerTimelines.push({ timeline_id: upperId, role: tl.roleLabel, at_seq: tl.at_seq, ...trunc });
     }
+  }
+  if (cuts.length < 1 || cuts.length > 64) {
+    throw new Error(`SRB1 timeline_cuts count ${cuts.length} out of bounds (1..=64).`);
   }
   cuts.sort((a, b) => a.role - b.role || compareBytes(a.tidBytes, b.tidBytes));
 
@@ -616,6 +624,9 @@ export async function encodeSrb1Bundle({ preview, ensemble, evidence, roomRevisi
     digest: blake3(concatBytes(DOMAIN_MEMBER, ENC.encode(previewRel), Uint8Array.of(0), srp1Bytes)),
     len: srp1Bytes.length,
   });
+  if (members.length < 1 || members.length > 1016) {
+    throw new Error(`SRB1 members count ${members.length} out of bounds (1..=1016).`);
+  }
   files.push([previewRel, srp1Bytes]);
   members.sort((a, b) => compareBytes(ENC.encode(a.relPath), ENC.encode(b.relPath)));
 
@@ -632,9 +643,6 @@ export async function encodeSrb1Bundle({ preview, ensemble, evidence, roomRevisi
   }
   if (erasedSignal || members.some((m) => m.state === 1)) {
     replayClaim = Math.max(replayClaim, 1);
-  }
-  if (members.some((m) => m.state === 2)) {
-    replayClaim = Math.max(replayClaim, 2);
   }
   if (members.some((m) => m.state === 3)) {
     replayClaim = Math.max(replayClaim, 3);
@@ -694,6 +702,9 @@ export async function encodeSrb1Bundle({ preview, ensemble, evidence, roomRevisi
     ...fields0to9,
     cborArray([cborText("viewer/report.html"), cborBytes(viewerDigestBytes), cborUint(viewerBytes.length)]),
   ]);
+  if (indexBytes.length > 262144) {
+    throw new Error(`SRB1 bundle-index.cbor size ${indexBytes.length} exceeds 262144 bytes.`);
+  }
   const verifyTxt = ENC.encode(
     `PiglorOS Shareable Fork Comparison Report (SRB1 v1)\n` +
       `bundle_id: ${bundle.text}\n` +

@@ -13,8 +13,24 @@ const SHAREABLE_REPORT_JS_TEST: &str = r#"(async () => {
       throw new Error('wrong disclosure constant');
     }
     const escaped = mod.escapeRfc8259ForScript({ x: '</script><img onerror=alert(1)>\u2028\u2029' });
-    if (escaped.includes('</script>') || !escaped.includes('\\u003c/script\\u003e')) {
+    if (
+      escaped.includes('</script>') ||
+      !escaped.includes('\\u003c/script\\u003e') ||
+      escaped.includes('\u2028') ||
+      escaped.includes('\u2029') ||
+      !escaped.includes('\\u2028') ||
+      !escaped.includes('\\u2029')
+    ) {
       throw new Error('RFC 8259 script escaping failed: ' + escaped);
+    }
+    let ulidRejected = false;
+    try {
+      mod.parseUlidBytes('80000000000000000000000000');
+    } catch {
+      ulidRejected = true;
+    }
+    if (!ulidRejected) {
+      throw new Error('parseUlidBytes must reject ULID starting with 8');
     }
     const mp = {
       profile_kind: 'gateway-mode-v1',
@@ -44,6 +60,7 @@ const SHAREABLE_REPORT_JS_TEST: &str = r#"(async () => {
         scenario_room: { id: roomId, revision: 1 },
         preference: { id: 'p1', digest: 'secret-pref-digest', blind: 'secret-blind', weights: [9] },
         option_spec: { id: 'o1', digest: 'secret-opt-digest', label: 'Secret Label' },
+        proto_probe: JSON.parse('{"__proto__":{"polluted":true},"safe":1}'),
       },
       recommendation: {
         option_key: 'secret-key',
@@ -148,6 +165,9 @@ const SHAREABLE_REPORT_JS_TEST: &str = r#"(async () => {
     });
     if (out.evidenceClosureDigest.length !== 64 || out.viewerDigest.length !== 64) {
       throw new Error('missing 64-hex BLAKE3 digests');
+    }
+    if (({}).polluted !== undefined || Object.prototype.polluted !== undefined) {
+      throw new Error('prototype pollution detected');
     }
     const bytes = new Uint8Array(await out.blob.arrayBuffer());
     return bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
