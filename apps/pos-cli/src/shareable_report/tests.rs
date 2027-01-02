@@ -1129,7 +1129,12 @@ async fn gateway_fetch_timeline_error_paths() -> Result<(), Box<dyn std::error::
         let app = Router::new()
             .route(
                 "/v1/authoring-context",
-                get(|| async { (StatusCode::OK, json!({ "redaction_generation": 1 }).to_string()) }),
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        json!({ "redaction_generation": 1 }).to_string(),
+                    )
+                }),
             )
             .route(
                 &format!("/v1/decision-previews/{SAMPLE_ULID}"),
@@ -1143,7 +1148,12 @@ async fn gateway_fetch_timeline_error_paths() -> Result<(), Box<dyn std::error::
             )
             .route(
                 &format!("/v1/decision-previews/{SAMPLE_ULID}/evidence"),
-                get(|| async { (StatusCode::OK, json!({ "ensemble_id": SAMPLE_ULID_2 }).to_string()) }),
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        json!({ "ensemble_id": SAMPLE_ULID_2 }).to_string(),
+                    )
+                }),
             )
             .route(
                 &format!("/v1/scenario-rooms/{SAMPLE_ULID}/revisions/1"),
