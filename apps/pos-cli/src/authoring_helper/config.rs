@@ -57,6 +57,10 @@ pub(crate) struct HostedHttpConfig {
 }
 
 impl HostedHttpConfig {
+    pub(crate) fn api_key_configured(&self) -> bool {
+        !self.api_key.trim().is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn api_key(&self) -> &str {
         &self.api_key
@@ -291,8 +295,9 @@ fn validate_hosted_http(raw: RawHostedHttp) -> Result<HostedHttpConfig, Authorin
 
 fn is_valid_port(port: &str) -> bool {
     !port.is_empty()
+        && !port.starts_with('0')
         && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|value| value > 0)
+        && port.parse::<u16>().is_ok()
 }
 
 fn is_loopback_http_url(url: &str) -> bool {
@@ -320,18 +325,15 @@ fn is_https_origin(origin: &str) -> bool {
     let Some(authority) = origin.strip_prefix("https://") else {
         return false;
     };
-    if authority.is_empty()
-        || authority.chars().any(|ch| {
-            ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '?' | '#' | '@' | '\\')
-        })
-    {
-        return false;
-    }
     let (host, port) = match authority.split_once(':') {
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
     };
-    !host.is_empty() && !host.contains(':') && port.is_none_or(is_valid_port)
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        && port.is_none_or(is_valid_port)
 }
 
 /// Enforce closed Gateway mode, network-policy, and per-session disclosure
@@ -372,7 +374,7 @@ pub(crate) fn check_hosted_policy(
                 ));
             }
         }
-        "capability-granted" | "allowed" => {}
+        "capability-granted" => {}
         other => {
             return Err(AuthoringError::new(
                 "gateway-network-denied",

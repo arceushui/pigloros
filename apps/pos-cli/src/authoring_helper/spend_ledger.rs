@@ -194,10 +194,10 @@ impl SpendLedger {
         read_ledger_file(&dir_handle)
     }
 
-    fn with_locked_state<T>(
-        &self,
-        update: impl FnOnce(Option<SpendLedgerState>) -> Result<(SpendLedgerState, T), AuthoringError>,
-    ) -> Result<T, AuthoringError> {
+    fn with_locked_state<T, F>(&self, update: F) -> Result<T, AuthoringError>
+    where
+        F: FnOnce(Option<SpendLedgerState>) -> Result<(SpendLedgerState, T), AuthoringError>,
+    {
         let dir_handle = open_locked_dir(&self.dir)?;
         let current = read_ledger_file(&dir_handle)?;
         let (next, output) = update(current)?;
@@ -213,11 +213,11 @@ fn ceil_per_million(units: u64, price_per_million: u64) -> Result<u64, Authoring
         .map_err(|_| AuthoringError::new("spend-overflow", "spend cost exceeds u64 range"))
 }
 
-fn is_leap_year(year: u32) -> bool {
+const fn is_leap_year(year: u32) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
-fn days_in_month(year: u32, month: u32) -> u32 {
+const fn days_in_month(year: u32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,

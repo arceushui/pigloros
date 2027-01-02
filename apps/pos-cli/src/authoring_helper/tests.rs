@@ -171,8 +171,11 @@ fn sanitizer_neutralizes_all_url_forms_and_supports_strict_mode() -> TestResult 
         false,
     )?;
     assert_eq!(edge.warnings, vec!["stripped-external-url"]);
-    let non_link = sanitize_user_bytes(b"Compare [option A] vs [option B]\n(notes)", false)?;
-    assert_eq!(non_link.text, "Compare [option A] vs [option B]\n(notes)");
+    let non_link = sanitize_user_bytes(b"[note] Compare [option A] vs [option B]\n(notes)", false)?;
+    assert_eq!(
+        non_link.text,
+        "[note] Compare [option A] vs [option B]\n(notes)"
+    );
     assert!(non_link.warnings.is_empty());
     Ok(())
 }
@@ -264,8 +267,11 @@ fn provider_secrets_parser_validates_all_provider_modes_and_bounds() -> TestResu
 }
 
 #[test]
-fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestResult {
+fn provider_secrets_rejects_invalid_hosted_fields() -> TestResult {
     let base = hosted_toml(false);
+    let portless = base.replace("https://api.example.test:443", "https://api.example.test");
+    assert!(parse_provider_secrets(portless.as_bytes()).is_ok());
+
     for (from, to) in [
         ("example-vendor", " "),
         ("model-2026-12", " "),
@@ -289,12 +295,17 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
             "https://api.example.test\\x",
         ),
         ("https://api.example.test:443", "https://api.example.test "),
+        ("https://api.example.test:443", "https://foo!bar"),
         ("https://api.example.test:443", "https://:443"),
         (
             "https://api.example.test:443",
             "https://api.example.test:bad",
         ),
         ("https://api.example.test:443", "https://api.example.test:0"),
+        (
+            "https://api.example.test:443",
+            "https://api.example.test:00443",
+        ),
         ("https://api.example.test:443", "https://a:1:2"),
         ("https://api.example.test:443", "https://"),
         (VALID_DIGEST, "not-hex"),
@@ -311,7 +322,11 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
             "invalid-provider-config",
         );
     }
+    Ok(())
+}
 
+#[test]
+fn hosted_policy_enforces_closed_mode_network_and_ack() -> TestResult {
     let ActiveProvider::HostedHttp(strict_cfg) =
         parse_provider_secrets(hosted_toml(false).as_bytes())?.active_provider
     else {
@@ -322,6 +337,7 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
     else {
         return Err("expected HostedHttp".into());
     };
+    assert!(strict_cfg.api_key_configured());
     let valid_ack = strict_cfg.disclosure();
 
     assert_code(
@@ -329,7 +345,12 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
         "air-gapped-hosted-refused",
     );
     assert_code(
-        check_hosted_policy(&opt_in_cfg, "unknown-mode", "allowed", Some(&valid_ack)),
+        check_hosted_policy(
+            &opt_in_cfg,
+            "unknown-mode",
+            "capability-granted",
+            Some(&valid_ack),
+        ),
         "unsupported-gateway-mode",
     );
     assert_code(
@@ -340,6 +361,10 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
         check_hosted_policy(&opt_in_cfg, "local", "absent", Some(&valid_ack)),
         "gateway-network-denied",
     );
+    assert_code(
+        check_hosted_policy(&opt_in_cfg, "local", "allowed", Some(&valid_ack)),
+        "gateway-network-denied",
+    );
     assert!(check_hosted_policy(&opt_in_cfg, "local", "denied", Some(&valid_ack)).is_ok());
     assert!(
         check_hosted_policy(&strict_cfg, "local-quickstart", "denied", Some(&valid_ack)).is_ok()
@@ -347,10 +372,9 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
     assert!(
         check_hosted_policy(&strict_cfg, "local", "capability-granted", Some(&valid_ack)).is_ok()
     );
-    assert!(check_hosted_policy(&strict_cfg, "local", "allowed", Some(&valid_ack)).is_ok());
 
     assert_code(
-        check_hosted_policy(&strict_cfg, "local", "allowed", None),
+        check_hosted_policy(&strict_cfg, "local", "capability-granted", None),
         "disclosure-ack-required",
     );
     let bad_ack = HostedDisclosureAck {
@@ -358,7 +382,7 @@ fn provider_secrets_rejects_invalid_hosted_fields_and_enforces_policy() -> TestR
         ..valid_ack
     };
     assert_code(
-        check_hosted_policy(&strict_cfg, "local", "allowed", Some(&bad_ack)),
+        check_hosted_policy(&strict_cfg, "local", "capability-granted", Some(&bad_ack)),
         "disclosure-ack-required",
     );
     Ok(())
@@ -442,6 +466,8 @@ fn spend_ledger_reserves_reconciles_rolls_over_and_survives_disconnect() -> Test
     let ledger = SpendLedger::new(dir.path());
     assert!(ledger.read_state()?.is_none());
 
+    // Year divisible by 400 is a leap year; 2000-02-29 is valid.
+    let _y2k = ledger.reserve("2000-02-29", 1, 1_000)?;
     let r1 = ledger.reserve("2027-12-31", 600, 1_000)?;
     let reopened = SpendLedger::new(dir.path());
     let state = reopened.read_state()?.ok_or("missing persisted state")?;
@@ -499,6 +525,7 @@ fn spend_ledger_fails_closed_on_corruption_bad_days_and_bad_permissions() -> Tes
         "2027-01-00",
         "2027-01-32",
         "2027-02-29",
+        "2100-02-29",
         "2027-04-31",
         "2027-1-1",
         "abcd-01-01",
