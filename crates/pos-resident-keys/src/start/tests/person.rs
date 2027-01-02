@@ -62,8 +62,8 @@ fn a_named_person_key_is_begun_with_the_digest_of_its_entry() -> TestResult {
             action(8, false, Some(&entry)),
         ]
     );
-    assert_eq!(plan.file.destroy, [key(7), key(8)]);
-    assert!(plan.file.log.is_empty());
+    assert_eq!(plan.file.actions.destroy, [key(7), key(8)]);
+    assert!(plan.file.actions.log.is_empty());
     assert!(plan.store.destroyed.is_empty() && plan.store.lost.is_empty());
     Ok(())
 }
@@ -142,8 +142,8 @@ fn a_pending_person_key_is_finished_under_the_authorization_it_has() -> TestResu
     // The log no longer names the key.
     let plan = plan(holding_keys(&[7]), &store)?;
     assert_eq!(plan.with_registry, [action(7, false, None)]);
-    assert_eq!(plan.file.destroy, [key(7)]);
-    assert!(plan.file.log.is_empty());
+    assert_eq!(plan.file.actions.destroy, [key(7)]);
+    assert!(plan.file.actions.log.is_empty());
     Ok(())
 }
 
@@ -250,7 +250,7 @@ fn a_lost_person_key_is_planned_with_the_registry() -> TestResult {
     };
     let plan = plan(restored, &store)?;
     assert_eq!(plan.with_registry, [action(7, true, None)]);
-    assert!(plan.file.destroy.is_empty() && plan.store.lost.is_empty());
+    assert!(plan.file.actions.destroy.is_empty() && plan.store.lost.is_empty());
     Ok(())
 }
 

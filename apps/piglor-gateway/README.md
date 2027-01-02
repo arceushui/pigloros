@@ -1191,6 +1191,17 @@ with 81 when it finished an earlier, interrupted run and did not do what was ask
 every other failure. After 0 or 81 the script puts a new credential in place, after 80 it throws it
 away, and after any other end, such as a panic or a signal, it keeps both.
 
+## Provenance key commands
+
+A Gateway that serves with `--require-local-erasure` connects to the inference service,
+`piglor-inference`, when that service runs on the host, and asks it for the provenance keys of rooms
+with model residents. While the service is away or refused, only those rooms are closed.
+
+The service can't read the Gateway's database, so its script asks the Gateway's program:
+`piglor-gateway provenance-keys <command>` prints what a command of the service needs, or records the
+keys that starting again found lost. Run without a command it lists them. The operator runs them only
+through the script; see [the provenance keys guide](../../docs/provenance-keys-operator-guide.md).
+
 ## Owner store deployment
 
 A deployment with subject-data encryption runs the Gateway and `piglor-owner` as one OS user, the

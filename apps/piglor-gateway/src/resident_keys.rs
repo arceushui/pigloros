@@ -28,10 +28,10 @@
 
 mod credentials;
 mod offline;
+pub mod provenance;
 mod recovery;
 pub mod status_file;
 mod stopped;
-pub mod terminal;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,7 @@ use pos_crypto::resident::text::{
 };
 use pos_crypto::resident::ResidentErrorV1;
 use pos_local_erasure_loader::credentials::{CredentialDirectoryV1, CredentialErrorV1};
+pub use pos_resident_keys::terminal;
 use pos_resident_keys::{
     ResidentKeyErrorV1, ResidentPlaceMountV1, ResidentRestoreCheckV1, ResidentStartRefusalV1,
 };

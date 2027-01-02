@@ -1,5 +1,6 @@
-//! The terminal, on a pseudo-terminal.
+//! The terminal, on a pseudo-terminal, and the typing of a recovery key.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsFd as _;
@@ -8,12 +9,15 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pos_crypto::resident::keys::ResidentRecoveryPairV1;
 use rustix::fs::{fcntl_setfl, OFlags};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcgetattr, LocalModes};
+use zeroize::Zeroizing;
 
-use super::{private_directory, TestResult};
-use crate::resident_keys::terminal::{ResidentTerminalV1, ResidentTtyV1};
+use super::{typed_recovery_key, ResidentTerminalV1, ResidentTtyV1};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The two ends of a new pseudo-terminal.
 fn pseudo_terminal() -> TestResult<(File, File)> {
@@ -144,9 +148,71 @@ fn an_output_that_cannot_be_written_is_an_error() -> TestResult {
 #[test]
 fn input_and_output_both_have_to_be_terminals() -> TestResult {
     let (_master, slave) = pseudo_terminal()?;
-    let directory = private_directory()?;
+    let directory = tempfile::tempdir()?;
     let file = File::create(directory.path().join("file"))?;
     assert!(ResidentTtyV1::new(file.as_fd(), slave.as_fd()).is_none());
     assert!(ResidentTtyV1::new(slave.as_fd(), file.as_fd()).is_none());
+    Ok(())
+}
+
+/// A terminal that keeps what it shows and types the given lines, and then is
+/// gone.
+struct Script {
+    shown: Vec<String>,
+    typed: VecDeque<String>,
+}
+
+impl Script {
+    fn new(typed: &[&str]) -> Self {
+        Self {
+            shown: Vec::new(),
+            typed: typed.iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+impl ResidentTerminalV1 for Script {
+    fn show(&mut self, text: &str) -> io::Result<()> {
+        self.shown.push(text.to_owned());
+        Ok(())
+    }
+
+    fn read_hidden(&mut self, prompt: &str) -> io::Result<Zeroizing<String>> {
+        self.shown.push(prompt.to_owned());
+        self.typed
+            .pop_front()
+            .map(Zeroizing::new)
+            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+#[test]
+fn a_recovery_key_is_typed_at_most_three_times() -> TestResult {
+    const TYPE_IT: &str = "Type the private recovery key (spaces don't matter): ";
+    const AGAIN: &str = "That isn't it. Try again.";
+    let wanted = ResidentRecoveryPairV1::generate()?;
+    let other = ResidentRecoveryPairV1::generate()?;
+    let spaced = format!(" {} ", wanted.private_text.replacen('1', "1 ", 1));
+    let ask = |typed: &[&str]| {
+        let mut terminal = Script::new(typed);
+        let key = typed_recovery_key(&mut terminal, |key| {
+            key.public_key().id() == wanted.public_key.id()
+        });
+        (key.map(|key| key.is_some()), terminal.shown)
+    };
+
+    let (found, shown) = ask(&["nonsense", &other.private_text, &spaced]);
+    assert!(found?);
+    assert_eq!(shown, [TYPE_IT, AGAIN, TYPE_IT, AGAIN, TYPE_IT]);
+
+    let (found, shown) = ask(&["", "", "", &spaced]);
+    assert!(!found?);
+    assert_eq!(shown, [TYPE_IT, AGAIN, TYPE_IT, AGAIN, TYPE_IT]);
+
+    let (found, _) = ask(&[]);
+    assert_eq!(
+        found.err().map(|error| error.kind()),
+        Some(io::ErrorKind::UnexpectedEof)
+    );
     Ok(())
 }
