@@ -93,7 +93,7 @@ fn setup_files(args: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn parse_authoring_helper_addr(
-    raw: Option<&String>,
+    raw: Option<&str>,
 ) -> Result<Option<SocketAddr>, Box<dyn Error>> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -127,7 +127,7 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
     if !gateway.ip().is_loopback() {
         return Err("--gateway takes a loopback address".into());
     }
-    let authoring_helper = parse_authoring_helper_addr(flags.get("--authoring-helper"))?;
+    let authoring_helper = parse_authoring_helper_addr(flags.get("--authoring-helper").copied())?;
     let client = ClientFolder::load(folder)?;
     describe(&client);
     tokio::runtime::Builder::new_multi_thread()

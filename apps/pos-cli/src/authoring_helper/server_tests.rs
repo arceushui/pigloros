@@ -789,10 +789,8 @@ fn cli_serve_router_and_web_authoring_helper_addr_parsing() -> TestResult {
 
     // web::parse_authoring_helper_addr enforces loopback.
     assert!(crate::web::parse_authoring_helper_addr(None)?.is_none());
-    let loop_s = "127.0.0.1:9090".to_string();
-    assert!(crate::web::parse_authoring_helper_addr(Some(&loop_s))?.is_some());
-    let remote_s = "192.0.2.1:9090".to_string();
-    assert!(crate::web::parse_authoring_helper_addr(Some(&remote_s)).is_err());
+    assert!(crate::web::parse_authoring_helper_addr(Some("127.0.0.1:9090"))?.is_some());
+    assert!(crate::web::parse_authoring_helper_addr(Some("192.0.2.1:9090")).is_err());
     Ok(())
 }
 
