@@ -18,7 +18,7 @@ const TEMPLATE_DIGEST_DOMAIN: &[u8] = b"PiglorOS.StarterWorldTemplate.v1\0";
 /// A JSON value whose numbers are strictly JSON-safe integers and whose
 /// objects contain unique keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum StrictJsonValue {
+pub(crate) enum StrictJsonValue {
     Null,
     Bool(bool),
     Int(i64),
@@ -30,7 +30,7 @@ pub(super) enum StrictJsonValue {
 impl StrictJsonValue {
     /// Convert this validated strict JSON value into a `serde_json::Value`.
     #[must_use]
-    pub(super) fn to_serde_value(&self) -> JsonValue {
+    pub(crate) fn to_serde_value(&self) -> JsonValue {
         match self {
             Self::Null => JsonValue::Null,
             Self::Bool(flag) => JsonValue::Bool(*flag),
@@ -174,7 +174,7 @@ impl<'de> Visitor<'de> for StrictNode<'_> {
 /// # Errors
 /// Returns [`StarterWorldError`] when parsing or strict numeric/structural
 /// rules fail.
-pub(super) fn parse_strict_json(bytes: &[u8]) -> Result<StrictJsonValue, StarterWorldError> {
+pub(crate) fn parse_strict_json(bytes: &[u8]) -> Result<StrictJsonValue, StarterWorldError> {
     let mut state = ParseState::default();
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let parsed = StrictNode {
