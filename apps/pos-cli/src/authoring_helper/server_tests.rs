@@ -186,9 +186,7 @@ async fn spawn_mock_gateway(mode: &str, network: &str) -> TestResult<SocketAddr>
         );
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    tokio::spawn(async move { axum::serve(listener, app).await });
     Ok(addr)
 }
 
@@ -202,9 +200,7 @@ async fn spawn_mock_local_llm(status: StatusCode, body: String) -> TestResult<So
     );
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    tokio::spawn(async move { axum::serve(listener, app).await });
     Ok(addr)
 }
 
@@ -261,9 +257,7 @@ async fn tower_call(app: &Router, req: Request) -> TestResult<axum::response::Re
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let cloned = app.clone();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, cloned).await;
-    });
+    tokio::spawn(async move { axum::serve(listener, cloned).await });
     let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
         .build_http();
     let (mut parts, body) = req.into_parts();
@@ -701,10 +695,8 @@ async fn pre_call_gates_reject_bad_actor_missing_governance_and_missing_consent(
         );
     let l1 = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let a1 = l1.local_addr()?;
-    tokio::spawn(async move {
-        let _ = axum::serve(l1, gw_no_gov).await;
-    });
-    let t1 = MockTransport::ok(draft_bytes.clone(), Some(10), Some(10));
+    tokio::spawn(async move { axum::serve(l1, gw_no_gov).await });
+    let t1 = MockTransport::ok(draft_bytes, Some(10), Some(10));
     let app1 = authoring_router(Arc::new(AuthoringServerState::new(
         SAMPLE_ACTOR.to_owned(),
         hosted_secrets(100_000)?,

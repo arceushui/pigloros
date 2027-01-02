@@ -84,7 +84,8 @@ pub(crate) fn unix_days_to_iso_date(days_since_epoch: u64) -> String {
 pub(crate) fn generate_token_hex64() -> Result<String, AuthoringError> {
     #[cfg(unix)]
     {
-        use std::{fmt::Write as _, io::Read as _};
+        use std::io::Read as _;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0_u8; 32];
         let mut file = std::fs::File::open("/dev/urandom").map_err(|error| {
             AuthoringError::new("rng-unavailable", format!("failed to open CSPRNG: {error}"))
@@ -94,7 +95,8 @@ pub(crate) fn generate_token_hex64() -> Result<String, AuthoringError> {
         })?;
         let mut hex = String::with_capacity(64);
         for byte in bytes {
-            let _ = write!(&mut hex, "{byte:02x}");
+            hex.push(char::from(HEX[usize::from(byte >> 4)]));
+            hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
         Ok(hex)
     }
@@ -270,7 +272,11 @@ pub(crate) fn authoring_router(state: Arc<AuthoringServerState>) -> Router {
         .route("/authoring/bootstrap", post(handle_bootstrap))
         .route(
             "/authoring/session",
-            get(|state, headers| std::future::ready(handle_session(state, headers))),
+            get(
+                |State(state): State<Arc<AuthoringServerState>>, headers: HeaderMap| {
+                    std::future::ready(handle_session(&state, &headers))
+                },
+            ),
         )
         .route("/authoring/draft", post(handle_draft))
         .with_state(state)
@@ -405,8 +411,8 @@ async fn handle_bootstrap(State(state): State<Arc<AuthoringServerState>>, body: 
     json_ok(&json!({ "browser_token": new_token }))
 }
 
-fn handle_session(State(state): State<Arc<AuthoringServerState>>, headers: HeaderMap) -> Response {
-    if !state.is_authenticated(&headers) {
+fn handle_session(state: &AuthoringServerState, headers: &HeaderMap) -> Response {
+    if !state.is_authenticated(headers) {
         return error_response(&AuthoringError::new(
             "unauthenticated",
             "valid x-piglor-browser-token or x-piglor-helper-token is required",
@@ -522,7 +528,7 @@ async fn run_hosted_completion(
             cfg.input_price_usd_micros_per_million_tokens,
             cfg.output_price_usd_micros_per_million_tokens,
         )?;
-        let _ = state.ledger.reconcile(&reservation, actual)?;
+        drop(state.ledger.reconcile(&reservation, actual)?);
     }
     Ok(resp)
 }
@@ -603,7 +609,7 @@ fn json_ok(value: &JsonValue) -> Response {
         .into_response()
 }
 
-fn status_for_error(code: &str) -> (StatusCode, bool) {
+const fn status_for_error(code: &str) -> (StatusCode, bool) {
     match code {
         "unauthenticated" => (StatusCode::UNAUTHORIZED, false),
         "unauthorized"
