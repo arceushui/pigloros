@@ -84,7 +84,7 @@ pub(super) fn is_canonical_ulid(value: &str) -> bool {
 
 /// Check whether `value` is a lowercase 64-character hexadecimal BLAKE3 digest.
 #[must_use]
-pub(super) fn is_hex64(value: &str) -> bool {
+pub(crate) fn is_hex64(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
