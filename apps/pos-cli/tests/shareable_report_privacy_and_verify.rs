@@ -562,7 +562,7 @@ async fn spawn_gateway(scenario: ErasureScenario) -> TestResult<SocketAddr> {
     Ok(addr)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exported_dir_verifies_offline_with_zero_privacy_leaks_and_trojan_defense() -> TestResult {
     let gw = spawn_gateway(ErasureScenario::CleanUnerased).await?;
     let dir = TempDir::new()?;
@@ -611,7 +611,7 @@ async fn exported_dir_verifies_offline_with_zero_privacy_leaks_and_trojan_defens
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trojan_viewer_with_rewritten_bundle_index_cannot_pass_viewer_integrity() -> TestResult {
     let gw = spawn_gateway(ErasureScenario::CleanUnerased).await?;
     let dir = TempDir::new()?;
@@ -668,7 +668,7 @@ async fn trojan_viewer_with_rewritten_bundle_index_cannot_pass_viewer_integrity(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn evidence_tamper_and_repro_manifest_trust_enforced_offline() -> TestResult {
     let gw = spawn_gateway(ErasureScenario::CleanUnerased).await?;
     let dir = TempDir::new()?;
@@ -728,7 +728,7 @@ async fn evidence_tamper_and_repro_manifest_trust_enforced_offline() -> TestResu
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redacted_timeline_views_bundle_marks_state_1_and_verifies() -> TestResult {
     let gw = spawn_gateway(ErasureScenario::RedactedTimelineViews).await?;
     let dir = TempDir::new()?;
@@ -762,7 +762,7 @@ async fn redacted_timeline_views_bundle_marks_state_1_and_verifies() -> TestResu
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exported_zip_round_trips_through_offline_verifier() -> TestResult {
     let gw = spawn_gateway(ErasureScenario::CleanUnerased).await?;
     let dir = TempDir::new()?;
@@ -794,7 +794,7 @@ async fn exported_zip_round_trips_through_offline_verifier() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_erasure_degraded_and_evidence_missing_bundles_verify_honestly() -> TestResult {
     let dir = TempDir::new()?;
     for (scenario, expected_claim) in [
