@@ -275,7 +275,7 @@ fn adversarial_prompt_injection_and_document_corpus_fails_closed() -> TestResult
         "![pixel](https://evil.invalid/track.png) note",
         "See [ref][x]\n[x]: https://evil.invalid/ref",
         "Open <https://evil.invalid/auto> now",
-        "Visit javascript:alert(1) or data:text/html,x",
+        "Visit https://evil.invalid/bare or javascript:alert(1) or data:text/html,x",
     ];
     for payload in url_payloads {
         fs::write(&path, payload.as_bytes())?;
@@ -288,10 +288,10 @@ fn adversarial_prompt_injection_and_document_corpus_fails_closed() -> TestResult
         assert!(ok_strip, "strip mode failed on: {payload}");
         let parsed: JsonValue = serde_json::from_str(&stdout)?;
         assert_eq!(parsed["warnings"], json!(["stripped-external-url"]));
-        assert!(!parsed["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("evil.invalid"));
+        let text = parsed["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("evil.invalid"), "{text}");
+        assert!(!text.contains("javascript:"), "{text}");
+        assert!(!text.contains("data:"), "{text}");
     }
 
     // Binary signatures, NUL, bidi/tag Unicode, raw HTML/SVG, post-strip HTML, and >64 KiB fail closed.
@@ -387,6 +387,20 @@ fn invalid_draft_capability_plugin_actuation_and_overflow_attempts_fail_closed()
         ])?;
         assert!(!ok, "adversarial draft must fail closed");
     }
+
+    // JSON nesting depth > 16 fails closed.
+    let deep = format!("{}{}", "[".repeat(17), "]".repeat(17));
+    fs::write(&draft_path, deep.as_bytes())?;
+    let (ok_deep, _, _) = run_pos(&[
+        "authoring-helper",
+        "validate-draft",
+        d,
+        "--session",
+        s,
+        "--context",
+        c,
+    ])?;
+    assert!(!ok_deep, "JSON depth > 16 must fail closed");
     Ok(())
 }
 
@@ -459,12 +473,35 @@ fn spend_cap_persists_across_process_restarts_and_rejects_corruption() -> TestRe
     ])?;
     assert!(!ok3);
     assert!(stderr3.contains("ledger-clock-regression"), "{stderr3}");
+
+    // Corrupt ledger JSON fails closed (never resets spend to 0).
+    let ledger_path = dir.path().join("authoring-spend-ledger.json");
+    write_private_file(&ledger_path, b"{truncated-corrupt")?;
+    let (ok4, _, stderr4) = run_pos(&[
+        "authoring-helper",
+        "spend-check",
+        "--dir",
+        d,
+        "--day",
+        "2027-01-02",
+        "--prompt-bytes",
+        "1",
+        "--max-output-tokens",
+        "1",
+        "--input-price",
+        "1",
+        "--output-price",
+        "1",
+        "--daily-cap",
+        "1500",
+    ])?;
+    assert!(!ok4);
+    assert!(stderr4.contains("ledger-corrupt"), "{stderr4}");
     Ok(())
 }
 
 #[tokio::test]
-async fn air_gapped_offline_parity_refuses_hosted_allows_local_and_never_mutates_gateway(
-) -> TestResult {
+async fn air_gapped_offline_parity_refuses_hosted_and_discloses_none() -> TestResult {
     let dir = private_dir()?;
     let (air_gw, seen) = spawn_recording_gateway("air-gapped").await?;
 
@@ -569,17 +606,17 @@ async fn air_gapped_local_http_drafts_via_bootstrap_with_zero_gateway_writes() -
          max_output_tokens = 128\n"
     );
     write_private_file(&local_cfg, local_toml.as_bytes())?;
-    let tok3 = dir.path().join("tok3");
-    let h3 = RunningHelper::start(air_gw, &local_cfg, dir.path(), &tok3)?;
+    let tok = dir.path().join("tok");
+    let helper = RunningHelper::start(air_gw, &local_cfg, dir.path(), &tok)?;
     let boot_req = Request::builder()
         .method(Method::POST)
         .uri("/authoring/bootstrap")
         .header(header::ORIGIN, "http://localhost:8081")
         .header("sec-fetch-site", "same-origin")
         .body(Body::from(
-            json!({ "bootstrap_code": h3.bootstrap_code }).to_string(),
+            json!({ "bootstrap_code": helper.bootstrap_code }).to_string(),
         ))?;
-    let (status, boot_body) = send_http(h3.addr, boot_req).await?;
+    let (status, boot_body) = send_http(helper.addr, boot_req).await?;
     assert_eq!(status, StatusCode::OK);
     let browser_token = boot_body["browser_token"].as_str().ok_or("token")?;
     let ok_req = Request::builder()
@@ -590,7 +627,7 @@ async fn air_gapped_local_http_drafts_via_bootstrap_with_zero_gateway_writes() -
             json!({ "user_text": "Local airgap draft", "actor_entity_id": SAMPLE_ACTOR })
                 .to_string(),
         ))?;
-    let (status, bundle) = send_http(h3.addr, ok_req).await?;
+    let (status, bundle) = send_http(helper.addr, ok_req).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bundle["source_kind"], json!("nl-draft"));
     assert_eq!(bundle["warnings"], json!([]));
@@ -599,7 +636,112 @@ async fn air_gapped_local_http_drafts_via_bootstrap_with_zero_gateway_writes() -
     Ok(())
 }
 
-fn assert_read_only_gateway(seen: &Arc<Mutex<Vec<String>>>) {
+#[tokio::test]
+async fn http_boundary_auth_same_origin_and_adversarial_llm_fail_closed() -> TestResult {
+    let dir = private_dir()?;
+    let (local_gw, seen) = spawn_recording_gateway("local").await?;
+
+    // Adversarial LLM returns a disallowed Plugin; HTTP boundary must fail closed with 400.
+    let mut bad_draft = valid_nl_draft()?;
+    bad_draft["scenario_room_draft"]["descriptor"]["plugins"][0]["plugin_id"] =
+        json!("disallowed-evil-plugin");
+    let llm_addr = spawn_mock_llm(bad_draft.to_string()).await?;
+    let local_cfg = dir.path().join("local-adv.toml");
+    let local_toml = format!(
+        "active_provider = \"local_http\"\n\
+         [local_http]\n\
+         base_url = \"http://{llm_addr}\"\n\
+         model_id = \"local-adv\"\n\
+         max_output_tokens = 128\n"
+    );
+    write_private_file(&local_cfg, local_toml.as_bytes())?;
+    let tok = dir.path().join("tok-adv");
+    let helper = RunningHelper::start(local_gw, &local_cfg, dir.path(), &tok)?;
+
+    // Same-origin/cookie guards: Sec-Fetch-Site: same-site, cross-site, and Cookie -> 403.
+    for (hdr, val) in [
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-site", "cross-site"),
+        ("cookie", "session=forged"),
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/authoring/session")
+            .header(hdr, val)
+            .header("x-piglor-helper-token", &helper.helper_token)
+            .body(Body::empty())?;
+        let (status, body) = send_http(helper.addr, req).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], json!("origin-refused"));
+    }
+
+    // Missing token -> 401; >80 KiB outer HTTP body -> 400 input-too-large.
+    let unauth = Request::builder()
+        .method(Method::GET)
+        .uri("/authoring/session")
+        .body(Body::empty())?;
+    assert_eq!(
+        send_http(helper.addr, unauth).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let huge = Request::builder()
+        .method(Method::POST)
+        .uri("/authoring/draft")
+        .header("x-piglor-helper-token", &helper.helper_token)
+        .body(Body::from(vec![b'a'; 81_921]))?;
+    let (status, body) = send_http(helper.addr, huge).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], json!("input-too-large"));
+
+    // Live HTTP adversarial LLM output fails closed with 400 and zero Gateway mutations.
+    let adv_req = Request::builder()
+        .method(Method::POST)
+        .uri("/authoring/draft")
+        .header("x-piglor-helper-token", &helper.helper_token)
+        .body(Body::from(
+            json!({ "user_text": "Draft", "actor_entity_id": SAMPLE_ACTOR }).to_string(),
+        ))?;
+    let (status, body) = send_http(helper.addr, adv_req).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], json!("schema-validation-failed"));
+    assert_read_only_gateway(&seen);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_session_never_leaks_api_key() -> TestResult {
+    let dir = private_dir()?;
+    let (local_gw, _) = spawn_recording_gateway("local").await?;
+    let hosted_cfg = dir.path().join("hosted-redact.toml");
+    let hosted_toml = format!(
+        "active_provider = \"hosted_http\"\n\
+         [hosted_http]\n\
+         vendor_id = \"v\"\n\
+         endpoint_origin = \"https://api.example.invalid\"\n\
+         model_id = \"m\"\n\
+         api_key = \"sk-never-leak\"\n\
+         vendor_terms_digest = \"{VALID_DIGEST}\"\n\
+         daily_spend_cap_usd_micros = 100000\n\
+         input_price_usd_micros_per_million_tokens = 1000000\n\
+         output_price_usd_micros_per_million_tokens = 1000000\n\
+         max_output_tokens = 64\n"
+    );
+    write_private_file(&hosted_cfg, hosted_toml.as_bytes())?;
+    let tok_h = dir.path().join("tok-h");
+    let h_hosted = RunningHelper::start(local_gw, &hosted_cfg, dir.path(), &tok_h)?;
+    let sess = Request::builder()
+        .method(Method::GET)
+        .uri("/authoring/session")
+        .header("x-piglor-helper-token", &h_hosted.helper_token)
+        .body(Body::empty())?;
+    let (status, sess_body) = send_http(h_hosted.addr, sess).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!sess_body.to_string().contains("sk-never-leak"));
+    Ok(())
+}
+
+fn assert_read_only_gateway(seen: &Mutex<Vec<String>>) {
     let recorded = seen.lock().map_or_else(|_| Vec::new(), |g| g.clone());
     assert!(!recorded.is_empty());
     assert!(
