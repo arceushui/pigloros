@@ -8,13 +8,15 @@ pub mod setup;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
-use std::{collections::BTreeMap, error::Error, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap, error::Error, net::SocketAddr, path::Path, sync::Arc, time::Duration,
+};
 
-use axum::Router;
+use axum::{extract::Request, Router};
 
 use client_folder::ClientFolder;
 
-const USAGE: &str = "Usage: pos web <client-folder> [--port <port>] [--gateway <loopback-address>]\n       pos web check <client-folder> --setup <setup-document>\n       pos web setup-files <client-folder> --out <directory>";
+const USAGE: &str = "Usage: pos web <client-folder> [--port <port>] [--gateway <loopback-address>] [--authoring-helper <loopback-address>]\n       pos web check <client-folder> --setup <setup-document>\n       pos web setup-files <client-folder> --out <directory>";
 const DEFAULT_PORT: u16 = 8081;
 const DEFAULT_GATEWAY: &str = "127.0.0.1:8080";
 /// How long a call waits for the Gateway's answer, and for each further piece of it.
@@ -90,8 +92,42 @@ fn setup_files(args: &[String]) -> Result<(), Box<dyn Error>> {
     setup::write_setup_files(&client.manifest, Path::new(directory))
 }
 
-fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
-    let (folder, flags) = folder_and_flags(args, &["--port", "--gateway"])?;
+pub(crate) fn parse_authoring_helper_addr(
+    raw: Option<&str>,
+) -> Result<Option<SocketAddr>, Box<dyn Error>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let addr: SocketAddr = raw.parse()?;
+    if !addr.ip().is_loopback() {
+        return Err("--authoring-helper takes a loopback address".into());
+    }
+    Ok(Some(addr))
+}
+
+pub(crate) fn authoring_proxy_routes(authoring_helper: Option<SocketAddr>) -> Router {
+    authoring_helper.map_or_else(Router::new, |addr| {
+        let helper = Arc::new(proxy::Gateway::new(addr, ANSWER_TIMEOUT));
+        Router::new().route(
+            "/authoring/{*rest}",
+            axum::routing::any(move |request: Request| {
+                let helper = Arc::clone(&helper);
+                async move { helper.forward(request).await }
+            }),
+        )
+    })
+}
+
+pub(crate) struct ServeOptions {
+    pub(crate) port: u16,
+    pub(crate) gateway: SocketAddr,
+    pub(crate) authoring_helper: Option<SocketAddr>,
+}
+
+pub(crate) fn parse_serve_options(
+    args: &[String],
+) -> Result<(&Path, ServeOptions), Box<dyn Error>> {
+    let (folder, flags) = folder_and_flags(args, &["--port", "--gateway", "--authoring-helper"])?;
     let port = flags
         .get("--port")
         .map_or(Ok(DEFAULT_PORT), |port| port.parse())?;
@@ -99,6 +135,19 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
     if !gateway.ip().is_loopback() {
         return Err("--gateway takes a loopback address".into());
     }
+    let authoring_helper = parse_authoring_helper_addr(flags.get("--authoring-helper").copied())?;
+    Ok((
+        folder,
+        ServeOptions {
+            port,
+            gateway,
+            authoring_helper,
+        },
+    ))
+}
+
+fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let (folder, options) = parse_serve_options(args)?;
     let client = ClientFolder::load(folder)?;
     describe(&client);
     tokio::runtime::Builder::new_multi_thread()
@@ -106,13 +155,15 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
         .build()
         .and_then(|runtime| {
             runtime.block_on(async {
-                let listeners = server::Listeners::bind(port).await?;
+                let listeners = server::Listeners::bind(options.port).await?;
                 output_stdout!(
-                    "listening on http://localhost:{}/ and passing /v1 and /health to {gateway}",
-                    listeners.port()
+                    "listening on http://localhost:{}/ and passing /v1 and /health to {}",
+                    listeners.port(),
+                    options.gateway
                 );
-                let gateway = proxy::Gateway::new(gateway, ANSWER_TIMEOUT);
-                let app = server::site_router(Router::new(), listeners.port(), client, gateway);
+                let gateway = proxy::Gateway::new(options.gateway, ANSWER_TIMEOUT);
+                let own_routes = authoring_proxy_routes(options.authoring_helper);
+                let app = server::site_router(own_routes, listeners.port(), client, gateway);
                 listeners.serve(app).await
             })
         })
