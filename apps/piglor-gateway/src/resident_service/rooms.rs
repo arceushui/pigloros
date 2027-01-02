@@ -147,11 +147,13 @@ impl Gateway {
         end: ResidentRoomKeyEndV1,
     ) -> Result<(), ResidentRoomKeyErrorV1> {
         let service = self.resident_rooms()?;
-        let _fence = self.exclusive_authority_fence().await;
-        on_rows(service, &self.store, move |service, host| {
+        let fence = self.exclusive_authority_fence().await;
+        let ended = on_rows(service, &self.store, move |service, host| {
             service.end_keys(host, &end)
         })
-        .await
+        .await;
+        drop(fence);
+        ended
     }
 
     fn resident_rooms(&self) -> Result<Arc<ResidentKeysV1>, ResidentRoomKeyErrorV1> {
