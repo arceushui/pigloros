@@ -163,17 +163,17 @@ fn write_cbor_head(major: u8, val: u64, out: &mut Vec<u8>) {
         if small <= 23 {
             out.push(prefix | small);
         } else {
-            out.push(prefix | 24);
+            out.push(prefix | 0x18);
             out.push(small);
         }
     } else if let Ok(v16) = u16::try_from(val) {
-        out.push(prefix | 25);
+        out.push(prefix | 0x19);
         out.extend_from_slice(&v16.to_be_bytes());
     } else if let Ok(v32) = u32::try_from(val) {
-        out.push(prefix | 26);
+        out.push(prefix | 0x1a);
         out.extend_from_slice(&v32.to_be_bytes());
     } else {
-        out.push(prefix | 27);
+        out.push(prefix | 0x1b);
         out.extend_from_slice(&val.to_be_bytes());
     }
 }
