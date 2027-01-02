@@ -20,7 +20,10 @@ pub(super) fn built(
     host: &mut ErasureExecutionHostV1,
     mut build: ExportBuildV1,
 ) -> ExportResult<ExportBuildV1> {
-    while !build.step(host)? {}
+    while !build.step(host)? {
+        build.hash_parts();
+    }
+    build.hash_parts();
     Ok(build)
 }
 
@@ -29,9 +32,10 @@ pub(super) fn folded_new(
     host: &mut ErasureExecutionHostV1,
     mut new: NewExportV1,
 ) -> ExportResult<NewExportV1> {
+    new.drop_release_without_whole_timeline();
     #[cfg(target_os = "linux")]
     if new.release.is_some() {
-        let mut fold = plan_export_fold(&mut new.build)?;
+        let mut fold = plan_export_fold(&mut new)?;
         fold_all(host, &mut fold)?;
         new.folded = Some(fold.into_folded());
     }
@@ -75,7 +79,7 @@ pub(crate) fn commit_subject_export(
     now: Instant,
 ) -> ExportResult<AdmittedExportV1> {
     match pin_new_export(host, commit, admission, now)? {
-        ExportPinV1::Retried(admitted) => Ok(admitted),
+        ExportPinV1::Retried(admitted) => Ok(*admitted),
         ExportPinV1::Build(mut new) => {
             new.build = built(host, new.build)?;
             let new = folded_new(host, *new)?;

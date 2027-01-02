@@ -1,9 +1,9 @@
 {
-  "name": "export-too-large-bytes",
+  "name": "export-continue-conflict",
   "operation_id": "createExport",
   "request": {
     "headers": {
-      "Idempotency-Key": "client-1-72",
+      "Idempotency-Key": "client-1-78",
       "content-type": "application/json",
       "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
     },
@@ -13,19 +13,20 @@
         "events",
         "revisions"
       ],
-      "external_copy_acknowledged": true
+      "external_copy_acknowledged": true,
+      "continue_from": "01JC0GATEWAYW90EXP0RT00001"
     }
   },
   "request_valid": true,
   "response": {
     "status": 409,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:resource-limit-exceeded",
-      "title": "Resource limit exceeded",
+      "type": "urn:pigloros:gateway:v1:problem:idempotency-conflict",
+      "title": "Idempotency conflict",
       "status": 409,
-      "detail": "subject export exceeds its bound of 16777216",
+      "detail": "the export already has a next volume",
       "instance": "/v1/me/exports",
-      "code": "resource-limit-exceeded",
+      "code": "idempotency-conflict",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

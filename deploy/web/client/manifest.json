@@ -69,8 +69,8 @@
     },
     {
       "path": "gateway.js",
-      "size": 5720,
-      "blake3": "da67bf2658d5c3e09154db820bd044f0f2904fc505a3d424ba8380f52e702cc9"
+      "size": 5824,
+      "blake3": "a344f6038c2f59748e5d70e661687ba7efc18feb8ba5e1f55a4974a5a5c7073a"
     },
     {
       "path": "index.html",
@@ -139,8 +139,8 @@
     },
     {
       "path": "views/finish.js",
-      "size": 10090,
-      "blake3": "42143ec6fa7f99b91403e5f4d9c7b89d9c0c204e69e2f2b4c260e361d3582542"
+      "size": 10261,
+      "blake3": "181a71356a404de560e149f8d514fd1c0903629eb81c98427889c37d7f8712d0"
     },
     {
       "path": "views/inspect.js",
@@ -159,8 +159,8 @@
     },
     {
       "path": "views/save-export.js",
-      "size": 5479,
-      "blake3": "1c08338dc6a812edb3da9c327938fe29df3e18788d751f8cebac7c5a3e179b52"
+      "size": 7456,
+      "blake3": "2cb87a018bcbe6bcdb684f0132b1d6f797557a80d2b59b0dcda6229d895b5455"
     },
     {
       "path": "views/shared.js",

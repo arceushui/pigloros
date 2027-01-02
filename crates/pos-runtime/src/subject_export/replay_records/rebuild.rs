@@ -19,22 +19,23 @@ use super::{
     ExportReplayRecordsV1, ExportSealResultV1, ExportSealV1, SubjectExportErrorV1,
 };
 
-const INPUT_DOMAIN: &[u8] = b"PiglorOS.GatewayExportReplayInput.v1\0";
+const INPUT_DOMAIN: &[u8] = b"PiglorOS.GatewayExportReplayInput.v2\0";
 /// The one profile an export can be replayed under.
 const REPLAY_PROFILE_ID: &str = "replay-v1";
 
-/// One Timeline of the export whose `events` member has bytes now.
+/// One Timeline that is wholly in the volume and whose parts all have bytes
+/// now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportReplayMemberV1 {
     /// The Timeline.
     pub timeline_id: TimelineId,
-    /// The `EXM2` digest of its `events` member.
+    /// Its Timeline digest over the digests of all its parts.
     pub member_digest: [u8; 32],
     /// The parent sequence it was forked at, or `None` for a root.
     pub fork_seq: Option<u64>,
 }
 
-/// The `EXP1` member of export `export_id` from its seal and members.
+/// The `EXP1` member of volume `export_id` from its seal and Timelines.
 ///
 /// `seal` is `None` once it is erased, which leaves no shared inputs, entry or
 /// skipped Timeline. A Timeline without a member in `members` has no record and
@@ -170,7 +171,8 @@ fn export_replay_entry(
         })
 }
 
-/// The `input_digest` of a record: its Timeline, Event count and member.
+/// The `input_digest` of a record: its Timeline, Event count and Timeline
+/// digest.
 fn export_replay_input_digest(result: &ExportSealResultV1, member_digest: [u8; 32]) -> [u8; 32] {
     let mut input = Vec::new();
     cbor::array(&mut input, 3);

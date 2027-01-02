@@ -8,7 +8,7 @@
    the contract wins for this one check, so the client carries its own BLAKE3
    (`pigloros_client/blake3.py`). Every other digest stays opaque.
 2. **Test data for the export digests.** README says the manifest is hashed under
-   `PiglorOS.GatewayExportManifest.v2` and each other member under
+   `PiglorOS.GatewayExportManifest.v3` and each other member under
    `PiglorOS.GatewayExportMember.v1`, but the export examples hold placeholder digests
    (`6060...`), and `export-member-bytes` does not match its listing. Neither construction could be
    checked against a real value, and `export save` now depends on both: if the client reads them
@@ -75,3 +75,29 @@
     keyword, which README "Compatibility" rule 5 does not allow within v1. It changes nothing in
     practice if `incompatible-profile` was always refused, as the description says. *Assumed:* only
     the new list is valid.
+22. **The layout of a saved series.** README "Client cache" asks for "one such folder or archive
+    per volume" and names nothing. *Assumed:* `volume-NNNN` folders, plus `volumes.json` holding
+    only ids and "is this volume complete", which the same section lets a client keep.
+23. **Checking that a series is whole.** README "Offline evaluation" describes links between
+    volumes carried in the manifest, whose format the contract does not publish. *Assumed:* the
+    client checks the `series` block (same `series_id` and `include`, numbers rising by one, until
+    `more` is false) and leaves the manifest links, and joining of Timeline parts, to the offline
+    evaluator. It requires `series`, which the schema leaves optional but says is always served.
+24. **What the walkthrough should include.** Step 10 does not say. *Decided by the
+    product owner (2027-01-01):* by default `events`, `revisions` and `ensemble`, for
+    `export create` too, so that nobody erases data that was never exported. *Note:* README "Subject scope" shows that
+    all three classes still leave data out (Room and counterfactual Timelines, Decision Previews and
+    more), so the default cannot achieve that aim; the client says so and does not claim otherwise.
+25. **A series that cannot be continued.** Nothing says what to do if a later volume can never be
+    made (for instance, the store is full or the consent was revoked). *Assumed:* the series stays
+    incomplete, and the walkthrough revokes and erases nothing.
+26. **Old export examples against new rules.** `compatibility/examples/` still has the
+    `export-too-large-*` refusals, which "stay valid" for the whole window, while "Series" says no
+    size is refused; and the manifest domain changed again (`v2` to `v3`), which rule 5 does not
+    allow. *Assumed:* the current text; only `v3` is accepted.
+
+27. **Marks of saved files.** To notice a damaged save, `volumes.json` now notes the size and SHA-256
+    of each saved file. Looked in: README "Client cache" (a client may keep "kind, id, revision, time
+    and mark" and must not persist managed representations). *Assumed:* a size and digest of a file in
+    the person's own saved export is a "mark" and not a representation. The current `getExport` cannot
+    serve instead, because after an erasure it no longer describes what was saved.
