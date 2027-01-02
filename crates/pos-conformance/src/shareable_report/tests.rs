@@ -98,7 +98,7 @@ fn build_zip_with_opts(
         out.extend_from_slice(data);
 
         cd.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
-        cd.extend_from_slice(&((3_u16 << 8) | 20).to_le_bytes());
+        cd.extend_from_slice(&((3_u16 << 8) | 0x0014).to_le_bytes());
         cd.extend_from_slice(&20_u16.to_le_bytes());
         cd.extend_from_slice(&flags.to_le_bytes());
         cd.extend_from_slice(&method.to_le_bytes());
@@ -253,19 +253,50 @@ fn make_member_row(rel: &str, state: u64, data: Option<&[u8]>) -> CborValue {
     }
 }
 
+fn encode_srb1_index_with_digest(
+    ep: CborValue,
+    replay_claim: u64,
+    member_rows: Vec<CborValue>,
+    viewer_entry: CborValue,
+) -> (Vec<u8>, [u8; 32]) {
+    let fields_0_to_9 = vec![
+        CborValue::Text("SRB1".into()),
+        CborValue::Integer(1.into()),
+        CborValue::Bytes(BUNDLE_ID.to_vec()),
+        CborValue::Bytes(PREVIEW_ID.to_vec()),
+        default_mode_profiles(),
+        ep,
+        CborValue::Integer(replay_claim.into()),
+        CborValue::Integer(0.into()),
+        CborValue::Array(vec![CborValue::Array(vec![
+            CborValue::Bytes(TIMELINE_ID.to_vec()),
+            CborValue::Integer(0.into()),
+            CborValue::Integer(2.into()),
+        ])]),
+        CborValue::Array(member_rows),
+    ];
+    let mut ev_hasher = blake3::Hasher::new();
+    ev_hasher.update(super::DOMAIN_EVIDENCE);
+    ev_hasher.update(&encode_cbor(&CborValue::Array(fields_0_to_9.clone())));
+    let ev_digest = *ev_hasher.finalize().as_bytes();
+    let mut all_fields = fields_0_to_9;
+    all_fields.push(viewer_entry);
+    (encode_cbor(&CborValue::Array(all_fields)), ev_digest)
+}
+
 fn build_bundle(spec: &BundleSpec) -> (LoadedBundle, [u8; 32], Option<[u8; 32]>) {
     let ep = if spec.installed_profile {
         installed_exec_profile()
     } else {
         unavailable_exec_profile()
     };
-    let srp1_bytes = build_srp1_custom(
+    let preview_cbor = build_srp1_custom(
         &ep,
         spec.preview_degraded,
         spec.pe_map.clone(),
         spec.replay_outcome.clone(),
     );
-    let srt1_bytes = build_srt1_bytes();
+    let timeline_cbor = build_srt1_bytes();
     let tl_rel = format!("evidence/timelines/{}.cbor", format_ulid_upper(TIMELINE_ID));
     let preview_rel = "evidence/preview-closure.cbor".to_string();
     let preview_state = spec
@@ -273,11 +304,11 @@ fn build_bundle(spec: &BundleSpec) -> (LoadedBundle, [u8; 32], Option<[u8; 32]>)
         .unwrap_or_else(|| u64::from(spec.preview_degraded));
 
     let mut all_members: Vec<(String, u64, Option<Vec<u8>>)> = vec![
-        (preview_rel, preview_state, Some(srp1_bytes)),
+        (preview_rel, preview_state, Some(preview_cbor)),
         (
             tl_rel,
             spec.tl_state,
-            (spec.tl_state != 3).then_some(srt1_bytes),
+            (spec.tl_state != 3).then_some(timeline_cbor),
         ),
     ];
     all_members.extend(spec.extra_members.clone());
@@ -304,29 +335,8 @@ fn build_bundle(spec: &BundleSpec) -> (LoadedBundle, [u8; 32], Option<[u8; 32]>)
         (CborValue::Null, None)
     };
 
-    let fields_0_to_9 = vec![
-        CborValue::Text("SRB1".into()),
-        CborValue::Integer(1.into()),
-        CborValue::Bytes(BUNDLE_ID.to_vec()),
-        CborValue::Bytes(PREVIEW_ID.to_vec()),
-        default_mode_profiles(),
-        ep,
-        CborValue::Integer(spec.replay_claim.into()),
-        CborValue::Integer(0.into()),
-        CborValue::Array(vec![CborValue::Array(vec![
-            CborValue::Bytes(TIMELINE_ID.to_vec()),
-            CborValue::Integer(0.into()),
-            CborValue::Integer(2.into()),
-        ])]),
-        CborValue::Array(member_rows),
-    ];
-    let mut ev_hasher = blake3::Hasher::new();
-    ev_hasher.update(super::DOMAIN_EVIDENCE);
-    ev_hasher.update(&encode_cbor(&CborValue::Array(fields_0_to_9.clone())));
-    let ev_digest = *ev_hasher.finalize().as_bytes();
-    let mut all_fields = fields_0_to_9;
-    all_fields.push(viewer_entry);
-    let index_bytes = encode_cbor(&CborValue::Array(all_fields));
+    let (index_bytes, ev_digest) =
+        encode_srb1_index_with_digest(ep, spec.replay_claim, member_rows, viewer_entry);
 
     let mut files = BTreeMap::new();
     files.insert("bundle-index.cbor".into(), index_bytes);
@@ -403,6 +413,14 @@ fn valid_dir_and_zip_bundles_verify_and_enforce_wrapper_ulid() {
     );
     assert_eq!(dir_res.evidence_integrity, CheckVerdict::Pass);
     assert_eq!(dir_res.viewer_integrity, CheckVerdict::Pass);
+}
+
+#[test]
+fn valid_zip_bundle_enforces_wrapper_ulid_and_entrypoint_errors() {
+    let (bundle, ev_digest, v_digest) = build_bundle(&BundleSpec {
+        include_viewer: true,
+        ..BundleSpec::default()
+    });
 
     // Matching wrapper prefix piglor-report-<ULID>/ passes.
     let expected_wrapper = format!("piglor-report-{}/", format_ulid_upper(BUNDLE_ID));
@@ -448,25 +466,26 @@ fn valid_dir_and_zip_bundles_verify_and_enforce_wrapper_ulid() {
         .map(|(k, v)| (k.as_str(), *v, 0o100_644_u32 << 16))
         .collect();
     let bad_zip = build_stored_zip(&bad_refs);
-    let bad_res = verify_shareable_report_zip(&bad_zip, &ShareableReportVerifyOptions::default());
+    let mismatch_verdict =
+        verify_shareable_report_zip(&bad_zip, &ShareableReportVerifyOptions::default());
     assert!(matches!(
-        bad_res.evidence_integrity,
+        mismatch_verdict.evidence_integrity,
         CheckVerdict::Fail { ref code, .. } if code == "wrapper-dir-mismatch"
     ));
 
     // Error paths on dir and zip entrypoints.
-    let bad_dir = verify_shareable_report_dir(
+    let missing_dir_verdict = verify_shareable_report_dir(
         &tmp.path().join("does-not-exist"),
         &ShareableReportVerifyOptions::default(),
     );
     assert!(matches!(
-        bad_dir.evidence_integrity,
+        missing_dir_verdict.evidence_integrity,
         CheckVerdict::Fail { .. }
     ));
-    let bad_zip_res =
+    let corrupt_zip_verdict =
         verify_shareable_report_zip(b"not-a-zip", &ShareableReportVerifyOptions::default());
     assert!(matches!(
-        bad_zip_res.evidence_integrity,
+        corrupt_zip_verdict.evidence_integrity,
         CheckVerdict::Fail { .. }
     ));
 }
@@ -531,6 +550,11 @@ fn evidence_integrity_allowlist_members_schemas_and_bijection_paths() {
         r.evidence_integrity,
         CheckVerdict::Fail { ref code, .. } if code == "unexpected-file"
     ));
+}
+
+#[test]
+fn evidence_integrity_checks_member_integrity_and_pinned_schemas() {
+    let (bundle, _, _) = build_bundle(&BundleSpec::default());
 
     // Missing declared evidence member.
     let mut missing_member = bundle.clone();
@@ -631,13 +655,13 @@ fn state3_disallowed_path_preview_missing_and_timeline_bijection() {
     ));
 
     // Extra timeline member breaks 1-to-1 bijection.
-    let tl2_rel = format!(
+    let second_timeline_path = format!(
         "evidence/timelines/{}.cbor",
         format_ulid_upper(TIMELINE_ID_2)
     );
     let (extra_tl, _, _) = build_bundle(&BundleSpec {
         replay_claim: 3,
-        extra_members: vec![(tl2_rel, 3, None)],
+        extra_members: vec![(second_timeline_path, 3, None)],
         ..BundleSpec::default()
     });
     let r = verify_loaded_bundle(&extra_tl, &ShareableReportVerifyOptions::default());
@@ -738,7 +762,10 @@ fn srp1_claims_erasure_degraded_consistency_and_monotonic_rules() {
         verify_loaded_bundle(&deg_s0, &ShareableReportVerifyOptions::default()).evidence_integrity,
         CheckVerdict::Fail { ref code, .. } if code == "replay-claim-too-strong"
     ));
+}
 
+#[test]
+fn srp1_degraded_consistency_enforced() {
     // decision_preview.state == "degraded" contradicts preview_degraded == false.
     let pe_degraded = CborValue::Map(vec![(
         CborValue::Text("decision_preview".into()),
@@ -788,7 +815,10 @@ fn srp1_claims_erasure_degraded_consistency_and_monotonic_rules() {
             .evidence_integrity,
         CheckVerdict::Fail { ref code, .. } if code == "invalid-srp1"
     ));
+}
 
+#[test]
+fn scan_srp1_claims_and_erasure_edge_cases() {
     // scan_srp1_claims_and_erasure: all valid claims, withheld deleted, calibration erased, unknown/non-text.
     let pe_full = CborValue::Map(vec![
         (
@@ -869,42 +899,41 @@ fn srp1_claims_erasure_degraded_consistency_and_monotonic_rules() {
     );
 }
 
-#[test]
-fn srp1_and_srt1_structural_error_paths() {
-    // Helper to build a bundle with custom raw preview bytes.
-    let check_custom_srp1 = |raw_srp1: Vec<u8>| -> CheckVerdict {
-        let (mut b, _, _) = build_bundle(&BundleSpec::default());
-        let tl_rel = format!("evidence/timelines/{}.cbor", format_ulid_upper(TIMELINE_ID));
-        let srt1_bytes = b.files.get(&tl_rel).cloned().unwrap_or_default();
-        let fields = vec![
-            CborValue::Text("SRB1".into()),
-            CborValue::Integer(1.into()),
-            CborValue::Bytes(BUNDLE_ID.to_vec()),
-            CborValue::Bytes(PREVIEW_ID.to_vec()),
-            default_mode_profiles(),
-            unavailable_exec_profile(),
+fn check_custom_srp1(raw_srp1: Vec<u8>) -> CheckVerdict {
+    let (mut b, _, _) = build_bundle(&BundleSpec::default());
+    let tl_rel = format!("evidence/timelines/{}.cbor", format_ulid_upper(TIMELINE_ID));
+    let srt1_bytes = b.files.get(&tl_rel).cloned().unwrap_or_default();
+    let fields = vec![
+        CborValue::Text("SRB1".into()),
+        CborValue::Integer(1.into()),
+        CborValue::Bytes(BUNDLE_ID.to_vec()),
+        CborValue::Bytes(PREVIEW_ID.to_vec()),
+        default_mode_profiles(),
+        unavailable_exec_profile(),
+        CborValue::Integer(0.into()),
+        CborValue::Integer(0.into()),
+        CborValue::Array(vec![CborValue::Array(vec![
+            CborValue::Bytes(TIMELINE_ID.to_vec()),
             CborValue::Integer(0.into()),
-            CborValue::Integer(0.into()),
-            CborValue::Array(vec![CborValue::Array(vec![
-                CborValue::Bytes(TIMELINE_ID.to_vec()),
-                CborValue::Integer(0.into()),
-                CborValue::Integer(2.into()),
-            ])]),
-            CborValue::Array(vec![
-                make_member_row("evidence/preview-closure.cbor", 0, Some(&raw_srp1)),
-                make_member_row(&tl_rel, 0, Some(&srt1_bytes)),
-            ]),
-            CborValue::Null,
-        ];
-        b.files.insert(
-            "bundle-index.cbor".into(),
-            encode_cbor(&CborValue::Array(fields)),
-        );
-        b.files
-            .insert("evidence/preview-closure.cbor".into(), raw_srp1);
-        verify_loaded_bundle(&b, &ShareableReportVerifyOptions::default()).evidence_integrity
-    };
+            CborValue::Integer(2.into()),
+        ])]),
+        CborValue::Array(vec![
+            make_member_row("evidence/preview-closure.cbor", 0, Some(&raw_srp1)),
+            make_member_row(&tl_rel, 0, Some(&srt1_bytes)),
+        ]),
+        CborValue::Null,
+    ];
+    b.files.insert(
+        "bundle-index.cbor".into(),
+        encode_cbor(&CborValue::Array(fields)),
+    );
+    b.files
+        .insert("evidence/preview-closure.cbor".into(), raw_srp1);
+    verify_loaded_bundle(&b, &ShareableReportVerifyOptions::default()).evidence_integrity
+}
 
+#[test]
+fn srp1_structural_error_paths() {
     // Non-array SRP1.
     assert!(matches!(
         check_custom_srp1(encode_cbor(&CborValue::Map(vec![]))),
@@ -966,7 +995,10 @@ fn srp1_and_srt1_structural_error_paths() {
         ]))),
         CheckVerdict::Fail { ref code, .. } if code == "srp1-srb1-mismatch"
     ));
+}
 
+#[test]
+fn srt1_structural_error_paths() {
     // verify_srt1 error cases.
     assert!(verify_srt1(&encode_cbor(&CborValue::Map(vec![])), TIMELINE_ID, 2).is_err());
     assert!(verify_srt1(
@@ -1097,7 +1129,10 @@ fn viewer_integrity_and_replay_verification_all_verdict_arms() {
         r.viewer_integrity,
         CheckVerdict::Fail { ref code, .. } if code == "tampered-or-missing-viewer"
     ));
+}
 
+#[test]
+fn replay_verification_all_verdict_arms() {
     // replay_verification: malformed CBOR -> invalid-manifest.
     let (mut b_bad_m, _, _) = build_bundle(&BundleSpec::default());
     b_bad_m
@@ -1242,7 +1277,10 @@ fn srb1_index_parsers_and_canonical_cbor_edge_cases() {
         CborValue::Integer(1.into()),
     ]);
     assert!(validate_mode_profiles_cbor(&CborValue::Array(vec![dup_mp.clone(), dup_mp])).is_err());
+}
 
+#[test]
+fn srb1_execution_profile_and_timeline_cut_parsers() {
     // validate_execution_profile_cbor.
     assert!(validate_execution_profile_cbor(&CborValue::Null).is_err());
     assert!(validate_execution_profile_cbor(&CborValue::Array(vec![
@@ -1313,7 +1351,10 @@ fn srb1_index_parsers_and_canonical_cbor_edge_cases() {
         ]),
     ]))
     .is_err());
+}
 
+#[test]
+fn srb1_evidence_members_and_viewer_entry_parsers() {
     // parse_evidence_members.
     assert!(parse_evidence_members(&CborValue::Null).is_err());
     assert!(parse_evidence_members(&CborValue::Array(vec![])).is_err());
@@ -1390,7 +1431,10 @@ fn srb1_index_parsers_and_canonical_cbor_edge_cases() {
         CborValue::Null,
     ]))
     .is_err());
+}
 
+#[test]
+fn canonical_cbor_edge_cases() {
     // decode_canonical_cbor: trailing bytes, non-canonical, depth, unsorted map keys, tag, float.
     let mut trailing = encode_cbor(&CborValue::Integer(1.into()));
     trailing.push(0x00);
@@ -1520,7 +1564,10 @@ fn zip_hardening_rejects_all_malformed_and_hostile_archives() {
         load_bundle_zip(&deflate).err().map(|e| e.code),
         Some("unsupported-zip-method")
     );
+}
 
+#[test]
+fn zip_hardening_rejects_hostile_entries_and_unicode_mismatches() {
     // Symlink Unix mode (0o120777).
     let sym = build_stored_zip(&[("bundle-index.cbor", b"x", 0o120_777_u32 << 16)]);
     assert_eq!(
@@ -1619,7 +1666,10 @@ fn zip_hardening_rejects_all_malformed_and_hostile_archives() {
         load_bundle_zip(&trunc_extra).err().map(|e| e.code),
         Some("invalid-zip")
     );
+}
 
+#[test]
+fn zip_hardening_rejects_crc_header_and_path_mismatches() {
     // Bad CRC-32.
     let mut bad_crc = build_stored_zip(&[("bundle-index.cbor", b"hello", 0o100_644_u32 << 16)]);
     // Flip payload byte (at offset 30 + 17 = 47).
