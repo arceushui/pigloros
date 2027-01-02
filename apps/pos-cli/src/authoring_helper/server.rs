@@ -609,7 +609,7 @@ fn json_ok(value: &JsonValue) -> Response {
         .into_response()
 }
 
-const fn status_for_error(code: &str) -> (StatusCode, bool) {
+fn status_for_error(code: &str) -> (StatusCode, bool) {
     match code {
         "unauthenticated" => (StatusCode::UNAUTHORIZED, false),
         "unauthorized"
