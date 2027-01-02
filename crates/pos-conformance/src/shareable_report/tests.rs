@@ -544,7 +544,7 @@ fn evidence_integrity_allowlist_members_schemas_and_bijection_paths() {
     ));
 
     // Undeclared file in root.
-    let mut extra_file = bundle.clone();
+    let mut extra_file = bundle;
     extra_file.files.insert("EXTRA.txt".into(), b"hi".to_vec());
     let r = verify_loaded_bundle(&extra_file, &ShareableReportVerifyOptions::default());
     assert!(matches!(
