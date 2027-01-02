@@ -1223,9 +1223,15 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    writes before any request reaches the router, and a connection the server closes after a
    handler panic, carry no representation and so no header.
 2. **A supported client MUST NOT persist a managed representation.** It may hold one in memory
-   only for as long as it renders or acts on it. The one exception is an export the person asked
-   the client to save: its `manifest_signature` as `signature.json` and its member bodies as
-   `members/<index>.cbor`. RFC 9111 §5.2.2.5 states that `no-store` is
+   only for as long as it renders or acts on it. The two exceptions are user-initiated external
+   copies written to a user-chosen path after explicit acknowledgement of
+   `external_copy_disclosure` (`copies-outside-pigloros-cannot-be-recalled`):
+   - a Subject Export the person asked the client to save: its `manifest_signature` as
+     `signature.json` and its member bodies as `members/<index>.cbor`; or
+   - a preview-scoped `SRB1` Shareable Fork Comparison Report export written after explicit
+     redaction-preview confirmation (while preserving rule 3 `redaction_generation` checks in full
+     during export).
+   RFC 9111 §5.2.2.5 states that `no-store` is
    not a reliable or sufficient mechanism for ensuring privacy: it binds caches, not the
    application that already holds the bytes. This client rule, not the header alone, carries the
    guarantee.
