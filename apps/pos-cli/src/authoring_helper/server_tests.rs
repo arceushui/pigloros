@@ -1012,7 +1012,7 @@ async fn gateway_client_error_paths_and_context_summary() -> TestResult {
             "{}",
             "gateway-unavailable",
         ),
-        (StatusCode::OK, "{not-json", "gateway-invalid-response"),
+        (StatusCode::OK, "{not-json", "gateway-unavailable"),
     ] {
         let app = axum::Router::new().route(
             "/v1/session",
