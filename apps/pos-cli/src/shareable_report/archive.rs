@@ -185,7 +185,7 @@ pub(crate) fn write_stored_zip(
 
         // Central Directory File Header (Unix creator = 3, regular file 0o100644).
         central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
-        central.extend_from_slice(&((3_u16 << 8) | 20).to_le_bytes());
+        central.extend_from_slice(&((3_u16 << 8) | 0x0014).to_le_bytes());
         central.extend_from_slice(&20_u16.to_le_bytes());
         central.extend_from_slice(&0x0800_u16.to_le_bytes());
         central.extend_from_slice(&0_u16.to_le_bytes());

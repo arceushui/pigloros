@@ -1,20 +1,26 @@
-//! Hardened directory and `.zip` archive reader for `SRB1` shareable report
-//! bundles, enforcing closed path allowlists, symlink/FIFO defense, polyglot
-//! rejection, and `<= 1024` entries / `<= 16 MiB` bounds.
+//! Hardened directory and `.zip` archive reader for `SRB1` shareable report bundles.
+//!
+//! Enforces closed path allowlists, symlink/FIFO defense, polyglot rejection,
+//! and `<= 1024` entries / `<= 16 MiB` bounds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read as _;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
 /// Maximum archive entries (`1016` evidence + `3` non-evidence + `5` dirs).
 pub const MAX_SRB1_ARCHIVE_ENTRIES: usize = 1024;
 /// Maximum compressed or decompressed bundle size (16 MiB).
 pub const MAX_SRB1_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum compressed or decompressed bundle size as `u64` (16 MiB).
+pub const MAX_SRB1_BUNDLE_BYTES_U64: u64 = 16 * 1024 * 1024;
 
 /// Loaded bundle tree normalized to root-relative paths.
 #[derive(Debug, Clone)]
 pub struct LoadedBundle {
+    pub wrapper_dir: Option<String>,
     pub files: BTreeMap<String, Vec<u8>>,
     pub dirs: BTreeSet<String>,
 }
@@ -51,6 +57,15 @@ struct RawZipEntry {
     data: Vec<u8>,
 }
 
+#[derive(Default)]
+struct DirWalkState {
+    files: BTreeMap<String, Vec<u8>>,
+    dirs: BTreeSet<String>,
+    seen_lower: BTreeSet<String>,
+    total_bytes: usize,
+    entry_count: usize,
+}
+
 /// Load a shareable report bundle from a local directory using non-following,
 /// non-blocking regular-file opens.
 ///
@@ -60,46 +75,158 @@ struct RawZipEntry {
 /// file, unsafe path, case-insensitive collision, exceeds 1024 entries, or
 /// exceeds 16 MiB.
 pub fn load_bundle_dir(root: &Path) -> Result<LoadedBundle, ArchiveError> {
-    let root_meta = fs::symlink_metadata(root).map_err(|err| {
-        ArchiveError::new(
-            "io-error",
-            format!("metadata failed for {}: {err}", root.display()),
-        )
-    })?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{self as rustix_fs, Mode, OFlags, CWD};
+        use rustix::io::Errno;
+
+        let root_flags = OFlags::RDONLY
+            .union(OFlags::NOFOLLOW)
+            .union(OFlags::NONBLOCK)
+            .union(OFlags::CLOEXEC)
+            .union(OFlags::DIRECTORY);
+        let root_fd =
+            rustix_fs::openat(CWD, root, root_flags, Mode::empty()).map_err(|err| match err {
+                Errno::LOOP | Errno::NOTDIR => ArchiveError::new(
+                    "symlink-forbidden",
+                    "bundle root must be a real directory (not a symlink)",
+                ),
+                other => ArchiveError::new(
+                    "io-error",
+                    format!("open failed for {}: {other}", root.display()),
+                ),
+            })?;
+
+        let mut state = DirWalkState::default();
+        walk_dir_fd(&root_fd, "", &mut state)?;
+        Ok(LoadedBundle {
+            wrapper_dir: None,
+            files: state.files,
+            dirs: state.dirs,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let root_meta = fs::symlink_metadata(root).map_err(|err| {
+            ArchiveError::new(
+                "io-error",
+                format!("metadata failed for {}: {err}", root.display()),
+            )
+        })?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(ArchiveError::new(
+                "symlink-forbidden",
+                "bundle root must be a real directory (not a symlink)",
+            ));
+        }
+        let mut state = DirWalkState::default();
+        walk_dir_path(root, "", &mut state)?;
+        Ok(LoadedBundle {
+            wrapper_dir: None,
+            files: state.files,
+            dirs: state.dirs,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn walk_dir_fd(
+    dirfd: &OwnedFd,
+    rel_prefix: &str,
+    state: &mut DirWalkState,
+) -> Result<(), ArchiveError> {
+    let dir = rustix::fs::Dir::read_from(dirfd)
+        .map_err(|err| ArchiveError::new("io-error", format!("read_dir failed: {err}")))?;
+    for entry_res in dir {
+        let entry = entry_res
+            .map_err(|err| ArchiveError::new("io-error", format!("dir entry error: {err}")))?;
+        process_dir_entry_fd(dirfd, &entry, rel_prefix, state)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn process_dir_entry_fd(
+    dirfd: &OwnedFd,
+    entry: &rustix::fs::DirEntry,
+    rel_prefix: &str,
+    state: &mut DirWalkState,
+) -> Result<(), ArchiveError> {
+    use rustix::fs::{self as rustix_fs, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let raw_name = entry.file_name();
+    if raw_name.to_bytes() == b"." || raw_name.to_bytes() == b".." {
+        return Ok(());
+    }
+    let name = std::str::from_utf8(raw_name.to_bytes())
+        .map_err(|_| ArchiveError::new("invalid-path", "non-UTF-8 entry name in bundle"))?;
+    let rel = if rel_prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel_prefix}/{name}")
+    };
+    validate_rel_path_syntax(&rel)?;
+    state.entry_count += 1;
+    if state.entry_count > MAX_SRB1_ARCHIVE_ENTRIES {
         return Err(ArchiveError::new(
-            "symlink-forbidden",
-            "bundle root must be a real directory (not a symlink)",
+            "archive-too-many-entries",
+            "bundle exceeds 1024 entries",
         ));
     }
 
-    let mut files = BTreeMap::new();
-    let mut dirs = BTreeSet::new();
-    let mut seen_lower = BTreeSet::new();
-    let mut total_bytes: usize = 0;
-    let mut entry_count: usize = 0;
-
-    walk_dir(
-        root,
-        "",
-        &mut files,
-        &mut dirs,
-        &mut seen_lower,
-        &mut total_bytes,
-        &mut entry_count,
+    let entry_flags = OFlags::RDONLY
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NONBLOCK)
+        .union(OFlags::CLOEXEC);
+    let fd = rustix_fs::openat(dirfd, raw_name, entry_flags, Mode::empty()).map_err(
+        |err| match err {
+            Errno::LOOP => ArchiveError::new(
+                "symlink-forbidden",
+                format!("symlink forbidden in bundle: {rel}"),
+            ),
+            other => ArchiveError::new("io-error", format!("open {rel}: {other}")),
+        },
     )?;
-
-    Ok(LoadedBundle { files, dirs })
+    let stat = rustix_fs::fstat(&fd)
+        .map_err(|err| ArchiveError::new("io-error", format!("fstat {rel}: {err}")))?;
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => {
+            let dir_key = format!("{rel}/");
+            if !state.seen_lower.insert(dir_key.to_ascii_lowercase()) {
+                return Err(ArchiveError::new(
+                    "case-collision",
+                    format!("case-insensitive collision on {dir_key}"),
+                ));
+            }
+            state.dirs.insert(dir_key);
+            walk_dir_fd(&fd, &rel, state)
+        }
+        FileType::RegularFile => {
+            if !state.seen_lower.insert(rel.to_ascii_lowercase()) {
+                return Err(ArchiveError::new(
+                    "case-collision",
+                    format!("case-insensitive collision on {rel}"),
+                ));
+            }
+            let remaining = MAX_SRB1_BUNDLE_BYTES.saturating_sub(state.total_bytes);
+            let bytes = read_file_bounded(fs::File::from(fd), remaining)?;
+            state.total_bytes = state.total_bytes.saturating_add(bytes.len());
+            state.files.insert(rel, bytes);
+            Ok(())
+        }
+        _ => Err(ArchiveError::new(
+            "non-regular-entry",
+            format!("not a regular file or directory: {rel}"),
+        )),
+    }
 }
 
-fn walk_dir(
+#[cfg(not(target_os = "linux"))]
+fn walk_dir_path(
     current: &Path,
     rel_prefix: &str,
-    files: &mut BTreeMap<String, Vec<u8>>,
-    dirs: &mut BTreeSet<String>,
-    seen_lower: &mut BTreeSet<String>,
-    total_bytes: &mut usize,
-    entry_count: &mut usize,
+    state: &mut DirWalkState,
 ) -> Result<(), ArchiveError> {
     let read_dir = fs::read_dir(current).map_err(|err| {
         ArchiveError::new(
@@ -119,8 +246,8 @@ fn walk_dir(
             format!("{rel_prefix}/{name}")
         };
         validate_rel_path_syntax(&rel)?;
-        *entry_count += 1;
-        if *entry_count > MAX_SRB1_ARCHIVE_ENTRIES {
+        state.entry_count += 1;
+        if state.entry_count > MAX_SRB1_ARCHIVE_ENTRIES {
             return Err(ArchiveError::new(
                 "archive-too-many-entries",
                 "bundle exceeds 1024 entries",
@@ -140,80 +267,47 @@ fn walk_dir(
         }
         if meta.is_dir() {
             let dir_key = format!("{rel}/");
-            if !seen_lower.insert(dir_key.to_ascii_lowercase()) {
+            if !state.seen_lower.insert(dir_key.to_ascii_lowercase()) {
                 return Err(ArchiveError::new(
                     "case-collision",
                     format!("case-insensitive collision on {dir_key}"),
                 ));
             }
-            dirs.insert(dir_key);
-            walk_dir(
-                &entry.path(),
-                &rel,
-                files,
-                dirs,
-                seen_lower,
-                total_bytes,
-                entry_count,
-            )?;
-        } else {
-            if !seen_lower.insert(rel.to_ascii_lowercase()) {
+            state.dirs.insert(dir_key);
+            walk_dir_path(&entry.path(), &rel, state)?;
+        } else if meta.is_file() {
+            if !state.seen_lower.insert(rel.to_ascii_lowercase()) {
                 return Err(ArchiveError::new(
                     "case-collision",
                     format!("case-insensitive collision on {rel}"),
                 ));
             }
-            let bytes = read_regular_file_bounded(&entry.path(), MAX_SRB1_BUNDLE_BYTES)?;
-            *total_bytes = total_bytes.saturating_add(bytes.len());
-            if *total_bytes > MAX_SRB1_BUNDLE_BYTES {
-                return Err(ArchiveError::new(
-                    "bundle-too-large",
-                    "bundle exceeds 16 MiB total bytes",
-                ));
-            }
-            files.insert(rel, bytes);
+            let remaining = MAX_SRB1_BUNDLE_BYTES.saturating_sub(state.total_bytes);
+            let file = fs::File::open(entry.path())
+                .map_err(|err| ArchiveError::new("io-error", format!("open {rel}: {err}")))?;
+            let bytes = read_file_bounded(file, remaining)?;
+            state.total_bytes = state.total_bytes.saturating_add(bytes.len());
+            state.files.insert(rel, bytes);
+        } else {
+            return Err(ArchiveError::new(
+                "non-regular-entry",
+                format!("not a regular file or directory: {rel}"),
+            ));
         }
     }
     Ok(())
 }
 
-fn read_regular_file_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, ArchiveError> {
-    #[cfg(unix)]
-    let file = {
-        use std::fs::OpenOptions;
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .map_err(|err| {
-                ArchiveError::new("io-error", format!("open {}: {err}", path.display()))
-            })?;
-        let meta = opened.metadata().map_err(|err| {
-            ArchiveError::new("io-error", format!("fstat {}: {err}", path.display()))
-        })?;
-        if !meta.is_file() {
-            return Err(ArchiveError::new(
-                "non-regular-entry",
-                format!("not a regular file: {}", path.display()),
-            ));
-        }
-        opened
-    };
-    #[cfg(not(unix))]
-    let file = fs::File::open(path)
-        .map_err(|err| ArchiveError::new("io-error", format!("open {}: {err}", path.display())))?;
-
+fn read_file_bounded(file: fs::File, limit: usize) -> Result<Vec<u8>, ArchiveError> {
     let mut buf = Vec::new();
-    let max_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    let max_u64 = u64::try_from(limit).unwrap_or(MAX_SRB1_BUNDLE_BYTES_U64);
     file.take(max_u64.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|err| ArchiveError::new("io-error", format!("read {}: {err}", path.display())))?;
+        .map_err(|err| ArchiveError::new("io-error", format!("read failed: {err}")))?;
     if buf.len() > limit {
         return Err(ArchiveError::new(
             "bundle-too-large",
-            "file exceeds 16 MiB limit",
+            "bundle exceeds 16 MiB total bytes",
         ));
     }
     Ok(buf)
@@ -357,11 +451,24 @@ fn parse_cd_header(
     let name = std::str::from_utf8(&zip[name_start..extra_start])
         .map_err(|_| ArchiveError::new("invalid-path", "non-UTF-8 zip entry path"))?;
     check_infozip_unicode_extra(&zip[extra_start..extra_start + extra_len], name)?;
+    let is_dir = name.ends_with('/');
+    if is_dir && comp_size > 0 {
+        return Err(ArchiveError::new(
+            "invalid-zip",
+            format!("directory entry must not carry payload: {name}"),
+        ));
+    }
     let unix_mode = (ext_attr >> 16) & 0o170_000;
     if unix_mode != 0 && unix_mode != 0o100_000 && unix_mode != 0o040_000 {
         return Err(ArchiveError::new(
             "non-regular-entry",
             format!("disallowed Unix mode {unix_mode:#o} on {name}"),
+        ));
+    }
+    if !is_dir && unix_mode == 0o040_000 {
+        return Err(ArchiveError::new(
+            "invalid-zip",
+            format!("directory Unix mode without trailing slash on {name}"),
         ));
     }
     Ok(CdEntryHeader {
@@ -445,12 +552,20 @@ fn normalize_zip_entries(raw_entries: Vec<RawZipEntry>) -> Result<LoadedBundle, 
     let mut files = BTreeMap::new();
     let mut dirs = BTreeSet::new();
     let mut seen_lower = BTreeSet::new();
+    let mut saw_wrapper_dir = false;
     for entry in raw_entries {
         let rel = strip_prefix
             .as_deref()
             .and_then(|prefix| entry.name.strip_prefix(prefix))
             .unwrap_or(entry.name.as_str());
         if rel.is_empty() {
+            if saw_wrapper_dir {
+                return Err(ArchiveError::new(
+                    "case-collision",
+                    format!("duplicate wrapper directory entry: {}", entry.name),
+                ));
+            }
+            saw_wrapper_dir = true;
             continue;
         }
         let check_path = rel.trim_end_matches('/');
@@ -467,7 +582,11 @@ fn normalize_zip_entries(raw_entries: Vec<RawZipEntry>) -> Result<LoadedBundle, 
             files.insert(rel.to_string(), entry.data);
         }
     }
-    Ok(LoadedBundle { files, dirs })
+    Ok(LoadedBundle {
+        wrapper_dir: strip_prefix,
+        files,
+        dirs,
+    })
 }
 
 fn check_infozip_unicode_extra(extra: &[u8], expected_name: &str) -> Result<(), ArchiveError> {

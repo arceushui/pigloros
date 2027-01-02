@@ -58,6 +58,7 @@ struct ExportArgs {
     gateway: SocketAddr,
     actor: String,
     preview: String,
+    ensemble: Option<String>,
     replay: Option<String>,
     out: Option<PathBuf>,
     format: OutputFormat,
@@ -79,7 +80,8 @@ pub(crate) fn handle_cli(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         Some("export") => handle_export(&args[1..]),
         _ => Err(
             "Usage: pos report export --gateway <host:port> --actor <ULID> --preview <ULID> \
-             --out <path> [--zip] [--replay <ULID>] [--no-viewer] [--include-option-keys] \
+             --out <path> [--zip] [--ensemble <ULID>] [--replay <ULID>] [--no-viewer] \
+             [--include-option-keys] \
              [--ack-external-copy copies-outside-pigloros-cannot-be-recalled] [--dry-run-preview]"
                 .into(),
         ),
@@ -106,6 +108,7 @@ fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             parsed.gateway,
             &parsed.actor,
             &parsed.preview,
+            parsed.ensemble.as_deref(),
             parsed.replay.as_deref(),
         ))
         .map_err(|err| format_err(&err))?;
@@ -117,7 +120,9 @@ fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let preview = build_redaction_preview(&snapshot.room_revision, redact_opts);
         let summary = json!({
             "external_copy_disclosure": preview.external_copy_disclosure,
+            "persistent_ulid_linkability_notice": preview.persistent_ulid_linkability_notice,
             "redaction_generation": snapshot.redaction_generation,
+            "included_fields": preview.included_fields,
             "persistent_ulids": preview.persistent_ulids,
             "omitted_categories": preview.omitted_categories,
         });
@@ -151,6 +156,7 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, ReportError> {
     let mut gateway: Option<SocketAddr> = None;
     let mut actor: Option<String> = None;
     let mut preview: Option<String> = None;
+    let mut ensemble: Option<String> = None;
     let mut replay: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut format = OutputFormat::Directory;
@@ -170,6 +176,7 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, ReportError> {
             }
             "--actor" => actor = Some(next_arg(args, &mut idx, "--actor")?.to_string()),
             "--preview" => preview = Some(next_arg(args, &mut idx, "--preview")?.to_string()),
+            "--ensemble" => ensemble = Some(next_arg(args, &mut idx, "--ensemble")?.to_string()),
             "--replay" => replay = Some(next_arg(args, &mut idx, "--replay")?.to_string()),
             "--out" => out = Some(PathBuf::from(next_arg(args, &mut idx, "--out")?)),
             "--ack-external-copy" => {
@@ -196,6 +203,7 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, ReportError> {
         actor: actor.ok_or_else(|| ReportError::new("missing-actor", "--actor is required"))?,
         preview: preview
             .ok_or_else(|| ReportError::new("missing-preview", "--preview is required"))?,
+        ensemble,
         replay,
         out,
         format,
@@ -261,19 +269,20 @@ pub(crate) fn export_snapshot(
         optional_replay_outcome: snapshot.replay.as_ref().map(redact::strip_forbidden_keys),
     })?;
 
-    let preview_erased_signal = is_preview_erased(snapshot, &redacted_pe, preview_degraded);
     let (timeline_cuts, mut evidence_members, mut files, viewer_timelines) =
         build_timeline_artifacts(snapshot)?;
+    let preview_erased_or_redacted = is_preview_erased(snapshot, &redacted_pe, preview_degraded)
+        || evidence_members.iter().any(|m| m.state == 1);
     append_preview_member(
         &mut evidence_members,
         &mut files,
         srp1_bytes,
-        u64::from(preview_erased_signal),
+        u64::from(preview_erased_or_redacted),
     );
     let member_states: Vec<u64> = evidence_members.iter().map(|m| m.state).collect();
     let replay_claim = compute_monotonic_replay_claim(
         &member_states,
-        preview_erased_signal,
+        preview_erased_or_redacted,
         &collect_embedded_claims(snapshot)?,
     );
     let meta = ViewerMeta {
@@ -285,17 +294,14 @@ pub(crate) fn export_snapshot(
         calibration_status,
         preview_degraded,
     };
-    let (viewer_entry, viewer_digest_opt) = if include_viewer {
-        build_viewer_entry(
-            &meta,
-            &redacted_room,
-            &redacted_pe,
-            viewer_timelines,
-            &mut files,
-        )
-    } else {
-        (None, None)
-    };
+    let (viewer_entry, viewer_digest_opt) = maybe_build_viewer(
+        include_viewer,
+        &meta,
+        &redacted_room,
+        &redacted_pe,
+        viewer_timelines,
+        &mut files,
+    );
 
     let srb1 = Srb1Index {
         bundle_id: bundle_id_bytes,
@@ -317,6 +323,21 @@ pub(crate) fn export_snapshot(
         out_path,
         as_zip,
     )
+}
+
+fn maybe_build_viewer(
+    include_viewer: bool,
+    meta: &ViewerMeta<'_>,
+    redacted_room: &JsonValue,
+    redacted_pe: &JsonValue,
+    viewer_timelines: Vec<ViewerTimeline>,
+    files: &mut Vec<BundleFile>,
+) -> (Option<cbor::ViewerEntryWire>, Option<[u8; 32]>) {
+    if include_viewer {
+        build_viewer_entry(meta, redacted_room, redacted_pe, viewer_timelines, files)
+    } else {
+        (None, None)
+    }
 }
 
 fn generate_bundle_ulid(preview: &JsonValue) -> Ulid {
@@ -480,11 +501,17 @@ fn parse_timeline_events(
             any_redacted = true;
         }
         let summary = ev
-            .get("summary")
+            .get("payload")
+            .and_then(|p| p.get("summary"))
             .and_then(JsonValue::as_str)
+            .or_else(|| ev.get("summary").and_then(JsonValue::as_str))
             .unwrap_or("")
             .to_string();
-        let signal_value = ev.get("signal_value").and_then(JsonValue::as_i64);
+        let signal_value = ev
+            .get("payload")
+            .and_then(|p| p.get("value"))
+            .and_then(JsonValue::as_i64)
+            .or_else(|| ev.get("signal_value").and_then(JsonValue::as_i64));
         srt_events.push(Srt1Event {
             seq,
             event_id,
@@ -546,6 +573,8 @@ fn build_timeline_artifacts(
             viewer_tls.push(ViewerTimeline {
                 timeline_id: upper_id,
                 role: role_label(tl.role),
+                label: tl.label.clone(),
+                replicate_index: tl.replicate_index,
                 at_seq: tl.at_seq,
                 state,
                 events: v_events,
@@ -561,6 +590,8 @@ fn build_timeline_artifacts(
             viewer_tls.push(ViewerTimeline {
                 timeline_id: upper_id,
                 role: role_label(tl.role),
+                label: tl.label.clone(),
+                replicate_index: tl.replicate_index,
                 at_seq: tl.at_seq,
                 state: 3,
                 events: Vec::new(),
@@ -783,12 +814,7 @@ fn build_viewer_input(
         ExecutionProfileWire::Installed { profile_id, .. } => format!("Profile: {profile_id}"),
     };
     let ev = pe.get("preview_evidence");
-    let uncertainty_label = ev
-        .and_then(|e| e.get("uncertainty"))
-        .and_then(|u| u.get("summary"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("not measured")
-        .to_string();
+    let uncertainty_label = format_uncertainty_label(ev);
 
     ViewerInput {
         bundle_id: meta.bundle_id.to_string(),
@@ -850,5 +876,29 @@ const fn calibration_label(status: u64) -> &'static str {
         1 => "insufficient-evidence",
         2 => "reported",
         _ => "unavailable",
+    }
+}
+
+fn format_uncertainty_label(ev: Option<&JsonValue>) -> String {
+    let Some(u) = ev.and_then(|e| e.get("uncertainty")) else {
+        return "not measured".to_string();
+    };
+    if u.get("status").and_then(JsonValue::as_str) != Some("reported") {
+        return "not measured".to_string();
+    }
+    let mut parts = Vec::new();
+    if let Some(method) = u.get("method").and_then(JsonValue::as_str) {
+        parts.push(format!("method={method}"));
+    }
+    if let Some(size) = u.get("ensemble_size").and_then(JsonValue::as_u64) {
+        parts.push(format!("n={size}"));
+    }
+    if let Some(spread) = u.get("spread_micro").and_then(JsonValue::as_i64) {
+        parts.push(format!("spread_micro={spread}"));
+    }
+    if parts.is_empty() {
+        "reported".to_string()
+    } else {
+        parts.join(", ")
     }
 }
