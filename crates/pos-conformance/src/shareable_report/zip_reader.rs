@@ -27,7 +27,7 @@ pub struct ArchiveError {
 }
 
 impl ArchiveError {
-    pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
             detail: detail.into(),
@@ -35,14 +35,44 @@ impl ArchiveError {
     }
 }
 
+struct CdEntryHeader<'a> {
+    name: &'a str,
+    flags: u16,
+    method: u16,
+    crc: u32,
+    comp_size: usize,
+    lfh_off: usize,
+    next_cd: usize,
+}
+
+struct RawZipEntry {
+    name: String,
+    is_dir: bool,
+    data: Vec<u8>,
+}
+
 /// Load a shareable report bundle from a local directory using non-following,
 /// non-blocking regular-file opens.
 ///
 /// # Errors
 ///
-/// Returns [`ArchiveError`] if any entry is a symlink, non-regular file, unsafe
-/// path, case-insensitive collision, exceeds 1024 entries, or exceeds 16 MiB.
+/// Returns [`ArchiveError`] if the root or any entry is a symlink, non-regular
+/// file, unsafe path, case-insensitive collision, exceeds 1024 entries, or
+/// exceeds 16 MiB.
 pub fn load_bundle_dir(root: &Path) -> Result<LoadedBundle, ArchiveError> {
+    let root_meta = fs::symlink_metadata(root).map_err(|err| {
+        ArchiveError::new(
+            "io-error",
+            format!("metadata failed for {}: {err}", root.display()),
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(ArchiveError::new(
+            "symlink-forbidden",
+            "bundle root must be a real directory (not a symlink)",
+        ));
+    }
+
     let mut files = BTreeMap::new();
     let mut dirs = BTreeSet::new();
     let mut seen_lower = BTreeSet::new();
@@ -126,7 +156,7 @@ fn walk_dir(
                 total_bytes,
                 entry_count,
             )?;
-        } else if meta.is_file() {
+        } else {
             if !seen_lower.insert(rel.to_ascii_lowercase()) {
                 return Err(ArchiveError::new(
                     "case-collision",
@@ -142,11 +172,6 @@ fn walk_dir(
                 ));
             }
             files.insert(rel, bytes);
-        } else {
-            return Err(ArchiveError::new(
-                "non-regular-entry",
-                format!("non-regular file entry forbidden: {rel}"),
-            ));
         }
     }
     Ok(())
@@ -199,9 +224,9 @@ fn read_regular_file_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, Archi
 /// # Errors
 ///
 /// Returns [`ArchiveError`] on leading polyglot bytes, trailing bytes after
-/// EOCD, encrypted entries, non-Stored compression, non-regular Unix modes,
-/// local-vs-central-directory mismatches, overlapping headers, Info-ZIP
-/// `0x7075` mismatches, `> 1024` entries, or `> 16 MiB`.
+/// EOCD, multi-disk archives, encrypted entries, non-Stored compression,
+/// non-regular Unix modes, local-vs-central-directory mismatches, overlapping
+/// headers, Info-ZIP `0x7075` mismatches, `> 1024` entries, or `> 16 MiB`.
 pub fn load_bundle_zip(zip: &[u8]) -> Result<LoadedBundle, ArchiveError> {
     if zip.len() > MAX_SRB1_BUNDLE_BYTES {
         return Err(ArchiveError::new(
@@ -216,10 +241,15 @@ pub fn load_bundle_zip(zip: &[u8]) -> Result<LoadedBundle, ArchiveError> {
         ));
     }
     let eocd_off = zip.len() - 22;
-    if &zip[eocd_off..eocd_off + 4] != b"PK\x05\x06" || read_u16(zip, eocd_off + 20) != 0 {
+    if &zip[eocd_off..eocd_off + 4] != b"PK\x05\x06"
+        || read_u16(zip, eocd_off + 4) != 0
+        || read_u16(zip, eocd_off + 6) != 0
+        || read_u16(zip, eocd_off + 8) != read_u16(zip, eocd_off + 10)
+        || read_u16(zip, eocd_off + 20) != 0
+    {
         return Err(ArchiveError::new(
             "invalid-zip",
-            "zip must end with 22-byte EOCD with zero comment or trailing bytes",
+            "zip must end with single-disk 22-byte EOCD and zero comment/trailing bytes",
         ));
     }
     let cd_entries = usize::from(read_u16(zip, eocd_off + 10));
@@ -238,41 +268,43 @@ pub fn load_bundle_zip(zip: &[u8]) -> Result<LoadedBundle, ArchiveError> {
         ));
     }
 
-    let mut raw_entries: Vec<(String, bool, Vec<u8>)> = Vec::with_capacity(cd_entries);
+    let mut raw_entries: Vec<RawZipEntry> = Vec::with_capacity(cd_entries);
     let mut cursor = cd_off;
     let mut expected_lfh_off: usize = 0;
     let mut total_bytes: usize = 0;
 
     for _ in 0..cd_entries {
-        let (entry, next_cd, next_lfh) =
-            parse_cd_and_lfh_entry(zip, cursor, eocd_off, cd_off, expected_lfh_off)?;
-        total_bytes = total_bytes.saturating_add(entry.2.len());
+        let hdr = parse_cd_header(zip, cursor, eocd_off)?;
+        let (data, data_end) = verify_lfh_and_extract(zip, &hdr, expected_lfh_off, cd_off)?;
+        total_bytes = total_bytes.saturating_add(data.len());
         if total_bytes > MAX_SRB1_BUNDLE_BYTES {
             return Err(ArchiveError::new(
                 "bundle-too-large",
                 "decompressed zip exceeds 16 MiB",
             ));
         }
-        raw_entries.push(entry);
-        expected_lfh_off = next_lfh;
-        cursor = next_cd;
+        raw_entries.push(RawZipEntry {
+            name: hdr.name.to_string(),
+            is_dir: hdr.name.ends_with('/'),
+            data,
+        });
+        expected_lfh_off = data_end;
+        cursor = hdr.next_cd;
     }
-    if expected_lfh_off != cd_off {
+    if expected_lfh_off != cd_off || cursor != eocd_off {
         return Err(ArchiveError::new(
             "invalid-zip",
-            "unreferenced gap bytes between Local File Headers and Central Directory",
+            "unreferenced gap bytes in Local File Headers or Central Directory",
         ));
     }
     normalize_zip_entries(raw_entries)
 }
 
-fn parse_cd_and_lfh_entry(
+fn parse_cd_header(
     zip: &[u8],
     cursor: usize,
     eocd_off: usize,
-    cd_off: usize,
-    expected_lfh_off: usize,
-) -> Result<((String, bool, Vec<u8>), usize, usize), ArchiveError> {
+) -> Result<CdEntryHeader<'_>, ArchiveError> {
     if cursor + 46 > eocd_off || &zip[cursor..cursor + 4] != b"PK\x01\x02" {
         return Err(ArchiveError::new(
             "invalid-zip",
@@ -332,38 +364,25 @@ fn parse_cd_and_lfh_entry(
             format!("disallowed Unix mode {unix_mode:#o} on {name}"),
         ));
     }
-    let data = verify_lfh_and_extract(
-        zip,
-        lfh_off,
-        expected_lfh_off,
-        cd_off,
+    Ok(CdEntryHeader {
+        name,
         flags,
         method,
         crc,
         comp_size,
-        name,
-    )?;
-    let data_end = lfh_off + 30 + name_len + usize::from(read_u16(zip, lfh_off + 28)) + comp_size;
-    Ok((
-        (name.to_string(), name.ends_with('/'), data),
+        lfh_off,
         next_cd,
-        data_end,
-    ))
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_lfh_and_extract(
     zip: &[u8],
-    lfh_off: usize,
+    hdr: &CdEntryHeader<'_>,
     expected_lfh_off: usize,
     cd_off: usize,
-    flags: u16,
-    method: u16,
-    crc: u32,
-    comp_size: usize,
-    name: &str,
-) -> Result<Vec<u8>, ArchiveError> {
-    let name_len = name.len();
+) -> Result<(Vec<u8>, usize), ArchiveError> {
+    let name_len = hdr.name.len();
+    let lfh_off = hdr.lfh_off;
     if lfh_off != expected_lfh_off
         || lfh_off + 30 > cd_off
         || &zip[lfh_off..lfh_off + 4] != b"PK\x03\x04"
@@ -373,66 +392,64 @@ fn verify_lfh_and_extract(
             "local file header offset is non-contiguous, overlapping, or invalid",
         ));
     }
-    if read_u16(zip, lfh_off + 6) != flags
-        || read_u16(zip, lfh_off + 8) != method
-        || read_u32(zip, lfh_off + 14) != crc
-        || usize::try_from(read_u32(zip, lfh_off + 18)).unwrap_or(usize::MAX) != comp_size
-        || usize::try_from(read_u32(zip, lfh_off + 22)).unwrap_or(usize::MAX) != comp_size
+    if read_u16(zip, lfh_off + 6) != hdr.flags
+        || read_u16(zip, lfh_off + 8) != hdr.method
+        || read_u32(zip, lfh_off + 14) != hdr.crc
+        || usize::try_from(read_u32(zip, lfh_off + 18)).unwrap_or(usize::MAX) != hdr.comp_size
+        || usize::try_from(read_u32(zip, lfh_off + 22)).unwrap_or(usize::MAX) != hdr.comp_size
         || usize::from(read_u16(zip, lfh_off + 26)) != name_len
     {
         return Err(ArchiveError::new(
             "zip-header-mismatch",
-            format!("local vs central directory mismatch on {name}"),
+            format!("local vs central directory mismatch on {}", hdr.name),
         ));
     }
     let lfh_extra_len = usize::from(read_u16(zip, lfh_off + 28));
     let lfh_name_start = lfh_off + 30;
-    let data_start = lfh_name_start + name_len + lfh_extra_len;
-    let data_end = data_start
-        .checked_add(comp_size)
-        .ok_or_else(|| ArchiveError::new("invalid-zip", "entry size overflow"))?;
-    if data_end > cd_off || &zip[lfh_name_start..lfh_name_start + name_len] != name.as_bytes() {
+    let lfh_extra_start = lfh_name_start + name_len;
+    let data_start = lfh_extra_start + lfh_extra_len;
+    let data_end = data_start.saturating_add(hdr.comp_size);
+    if data_end > cd_off || &zip[lfh_name_start..lfh_extra_start] != hdr.name.as_bytes() {
         return Err(ArchiveError::new(
             "zip-header-mismatch",
-            format!("local header filename or bounds mismatch on {name}"),
+            format!("local header filename or bounds mismatch on {}", hdr.name),
         ));
     }
+    check_infozip_unicode_extra(&zip[lfh_extra_start..data_start], hdr.name)?;
     let data = &zip[data_start..data_end];
-    if crc32_ieee(data) != crc {
+    if crc32_ieee(data) != hdr.crc {
         return Err(ArchiveError::new(
             "zip-crc-mismatch",
-            format!("CRC-32 mismatch on {name}"),
+            format!("CRC-32 mismatch on {}", hdr.name),
         ));
     }
-    Ok(data.to_vec())
+    Ok((data.to_vec(), data_end))
 }
 
-fn normalize_zip_entries(
-    raw_entries: Vec<(String, bool, Vec<u8>)>,
-) -> Result<LoadedBundle, ArchiveError> {
-    // Strip optional single wrapper directory `piglor-report-<bundle_id>/`.
-    let wrapper: Option<String> = raw_entries.first().and_then(|(name, _, _)| {
-        let first_seg = name.split('/').next()?;
-        if first_seg.starts_with("piglor-report-") && name.contains('/') {
+fn normalize_zip_entries(raw_entries: Vec<RawZipEntry>) -> Result<LoadedBundle, ArchiveError> {
+    let wrapper: Option<String> = raw_entries.first().and_then(|entry| {
+        let first_seg = entry.name.split('/').next()?;
+        if first_seg.starts_with("piglor-report-") && entry.name.contains('/') {
             Some(format!("{first_seg}/"))
         } else {
             None
         }
     });
     let strip_prefix = wrapper.filter(|prefix| {
-        raw_entries
-            .iter()
-            .all(|(name, _, _)| name == prefix || name.starts_with(prefix.as_str()))
+        validate_rel_path_syntax(prefix.trim_end_matches('/')).is_ok()
+            && raw_entries
+                .iter()
+                .all(|e| e.name == *prefix || e.name.starts_with(prefix.as_str()))
     });
 
     let mut files = BTreeMap::new();
     let mut dirs = BTreeSet::new();
     let mut seen_lower = BTreeSet::new();
-    for (raw_name, is_dir, data) in raw_entries {
-        let rel = match &strip_prefix {
-            Some(prefix) => raw_name.strip_prefix(prefix.as_str()).unwrap_or(&raw_name),
-            None => raw_name.as_str(),
-        };
+    for entry in raw_entries {
+        let rel = strip_prefix
+            .as_deref()
+            .and_then(|prefix| entry.name.strip_prefix(prefix))
+            .unwrap_or(entry.name.as_str());
         if rel.is_empty() {
             continue;
         }
@@ -444,10 +461,10 @@ fn normalize_zip_entries(
                 format!("duplicate or case-colliding path: {rel}"),
             ));
         }
-        if is_dir {
+        if entry.is_dir {
             dirs.insert(rel.to_string());
         } else {
-            files.insert(rel.to_string(), data);
+            files.insert(rel.to_string(), entry.data);
         }
     }
     Ok(LoadedBundle { files, dirs })
@@ -464,7 +481,13 @@ fn check_infozip_unicode_extra(extra: &[u8], expected_name: &str) -> Result<(), 
                 "truncated zip extra field",
             ));
         }
-        if tag == 0x7075 && len >= 5 {
+        if tag == 0x7075 {
+            if len < 5 {
+                return Err(ArchiveError::new(
+                    "zip-unicode-mismatch",
+                    "malformed Info-ZIP 0x7075 extra field",
+                ));
+            }
             let unicode_bytes = &extra[pos + 9..pos + 4 + len];
             if unicode_bytes != expected_name.as_bytes() {
                 return Err(ArchiveError::new(
@@ -478,7 +501,7 @@ fn check_infozip_unicode_extra(extra: &[u8], expected_name: &str) -> Result<(), 
     Ok(())
 }
 
-fn validate_rel_path_syntax(path: &str) -> Result<(), ArchiveError> {
+pub(crate) fn validate_rel_path_syntax(path: &str) -> Result<(), ArchiveError> {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains('\\')
@@ -503,7 +526,7 @@ const fn read_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-fn crc32_ieee(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
     for &byte in bytes {
         crc ^= u32::from(byte);

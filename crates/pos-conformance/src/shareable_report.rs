@@ -14,7 +14,7 @@ use std::path::Path;
 use ciborium::value::Value as CborValue;
 use serde::Serialize;
 
-use self::zip_reader::{load_bundle_dir, load_bundle_zip, LoadedBundle};
+use self::zip_reader::{load_bundle_dir, load_bundle_zip, validate_rel_path_syntax, LoadedBundle};
 
 /// Maximum encoded size of `bundle-index.cbor` (256 KiB).
 pub const MAX_SRB1_INDEX_BYTES: usize = 262_144;
@@ -110,7 +110,6 @@ struct ParsedSrb1 {
     preview_id: [u8; 16],
     mode_profiles: Vec<CborValue>,
     execution_profile: CborValue,
-    execution_profile_installed: bool,
     replay_claim: u64,
     calibration_status: u64,
     timeline_cuts: Vec<([u8; 16], u64, u64)>,
@@ -149,7 +148,7 @@ pub fn verify_loaded_bundle(
 
     let evidence_integrity = check_evidence_integrity(loaded, &parsed, opts);
     let viewer_integrity = check_viewer_integrity(loaded, &parsed, opts);
-    let replay_verification = check_replay_verification(loaded, &parsed);
+    let replay_verification = check_replay_verification(loaded);
 
     ShareableReportVerificationV1 {
         schema_version: 1,
@@ -177,13 +176,21 @@ fn check_evidence_integrity(
     if let Err((code, detail)) = check_closed_archive_allowlist(loaded, srb) {
         return CheckVerdict::fail(code, detail);
     }
-    if let Err((code, detail)) = check_members_and_bijection(loaded, srb, opts) {
-        return CheckVerdict::fail(code, detail);
-    }
-    if let Err((code, detail)) = check_srp1_and_srt1_consistency(loaded, srb) {
+    let preview_bytes = match check_members_and_bijection(loaded, srb, opts) {
+        Ok(bytes) => bytes,
+        Err((code, detail)) => return CheckVerdict::fail(code, detail),
+    };
+    if let Err((code, detail)) = check_srp1_and_srt1_consistency(loaded, srb, preview_bytes) {
         return CheckVerdict::fail(code, detail);
     }
     CheckVerdict::Pass
+}
+
+fn is_allowed_bundle_dir(dir: &str, has_viewer: bool) -> bool {
+    dir == "evidence/"
+        || dir == "evidence/timelines/"
+        || dir == "evidence/schemas/"
+        || (has_viewer && dir == "viewer/")
 }
 
 fn check_closed_archive_allowlist(
@@ -192,11 +199,7 @@ fn check_closed_archive_allowlist(
 ) -> Result<(), (&'static str, String)> {
     let has_viewer = srb.viewer_entry.is_some();
     for dir in &loaded.dirs {
-        let allowed = dir == "evidence/"
-            || dir == "evidence/timelines/"
-            || dir == "evidence/schemas/"
-            || (has_viewer && dir == "viewer/");
-        if !allowed {
+        if !is_allowed_bundle_dir(dir, has_viewer) {
             return Err((
                 "disallowed-directory",
                 format!("unexpected directory in bundle: {dir}"),
@@ -209,6 +212,16 @@ fn check_closed_archive_allowlist(
         .map(|m| m.rel_path.as_str())
         .collect();
     for path in loaded.files.keys() {
+        // Also enforce closed directory allowlist for implicit parent directories.
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            let parent_dir = format!("{parent}/");
+            if !is_allowed_bundle_dir(&parent_dir, has_viewer) {
+                return Err((
+                    "disallowed-directory",
+                    format!("file under disallowed directory: {path}"),
+                ));
+            }
+        }
         let allowed = path == "bundle-index.cbor"
             || path == "VERIFY.txt"
             || (has_viewer && path == "viewer/report.html")
@@ -223,28 +236,25 @@ fn check_closed_archive_allowlist(
     Ok(())
 }
 
-fn check_members_and_bijection(
-    loaded: &LoadedBundle,
+fn check_members_and_bijection<'a>(
+    loaded: &'a LoadedBundle,
     srb: &ParsedSrb1,
     opts: &ShareableReportVerifyOptions,
-) -> Result<(), (&'static str, String)> {
-    let mut has_preview_closure = false;
+) -> Result<&'a [u8], (&'static str, String)> {
+    let mut preview_bytes: Option<&'a [u8]> = None;
     let mut timeline_member_paths: BTreeSet<&str> = BTreeSet::new();
 
     for member in &srb.evidence_members {
-        if member.rel_path == "evidence/preview-closure.cbor" {
-            if member.state == 3 {
-                return Err((
-                    "missing-preview-closure",
-                    "evidence/preview-closure.cbor cannot have state=3 (evidence-missing)".into(),
-                ));
-            }
-            has_preview_closure = true;
-        }
         if member.rel_path.starts_with("evidence/timelines/") {
             timeline_member_paths.insert(member.rel_path.as_str());
         }
         if member.state == 3 {
+            if member.rel_path == "evidence/preview-closure.cbor" {
+                return Err((
+                    "missing-preview-closure",
+                    "evidence/preview-closure.cbor cannot have state=3".into(),
+                ));
+            }
             if loaded.files.contains_key(&member.rel_path) {
                 return Err((
                     "evidence-missing-present",
@@ -273,10 +283,12 @@ fn check_members_and_bijection(
                 format!("BLAKE3 digest mismatch on {}", member.rel_path),
             ));
         }
+        if member.rel_path == "evidence/preview-closure.cbor" {
+            preview_bytes = Some(bytes.as_slice());
+        }
         if member.rel_path.starts_with("evidence/schemas/") {
             let raw_digest = *blake3::hash(bytes).as_bytes();
-            let pinned = opts.pinned_schema_digests.get(&member.rel_path);
-            if pinned != Some(&raw_digest) {
+            if opts.pinned_schema_digests.get(&member.rel_path) != Some(&raw_digest) {
                 return Err((
                     "unpinned-schema-file",
                     format!(
@@ -288,12 +300,12 @@ fn check_members_and_bijection(
         }
     }
 
-    if !has_preview_closure {
+    let Some(preview_slice) = preview_bytes else {
         return Err((
             "missing-preview-closure",
             "evidence/preview-closure.cbor is mandatory in evidence_members".into(),
         ));
-    }
+    };
 
     let expected_tl_paths: BTreeSet<String> = srb
         .timeline_cuts
@@ -308,17 +320,14 @@ fn check_members_and_bijection(
                 .into(),
         ));
     }
-    Ok(())
+    Ok(preview_slice)
 }
 
 fn check_srp1_and_srt1_consistency(
     loaded: &LoadedBundle,
     srb: &ParsedSrb1,
+    preview_bytes: &[u8],
 ) -> Result<(), (&'static str, String)> {
-    let preview_bytes = loaded.files.get("evidence/preview-closure.cbor").ok_or((
-        "missing-preview-closure",
-        "preview-closure.cbor absent".into(),
-    ))?;
     let srp = decode_canonical_cbor(preview_bytes, MAX_SRB1_CBOR_DEPTH)?;
     let CborValue::Array(items) = srp else {
         return Err(("invalid-srp1", "SRP1 root must be a CBOR array".into()));
@@ -326,9 +335,16 @@ fn check_srp1_and_srt1_consistency(
     if items.len() != 11
         || items[0] != CborValue::Text("SRP1".into())
         || cbor_u64(&items[1]) != Some(1)
+        || cbor_u64(&items[6]).is_none_or(|a| a > 2)
     {
-        return Err(("invalid-srp1", "invalid SRP1 header".into()));
+        return Err((
+            "invalid-srp1",
+            "invalid SRP1 header or availability_state".into(),
+        ));
     }
+    let CborValue::Bool(preview_degraded) = items[7] else {
+        return Err(("invalid-srp1", "SRP1 preview_degraded must be bool".into()));
+    };
     if cbor_bytes16(&items[2]) != Some(srb.preview_id)
         || items[3] != CborValue::Array(srb.mode_profiles.clone())
         || items[4] != srb.execution_profile
@@ -339,11 +355,33 @@ fn check_srp1_and_srt1_consistency(
             "SRP1 header fields do not match SRB1".into(),
         ));
     }
-    let preview_degraded = matches!(items[7], CborValue::Bool(true));
 
-    // Check strict monotonic replay_claim rules (i)-(iii).
-    let mut min_claim: u64 = 0;
+    let (embedded_max_claim, srp_erased_signal) =
+        scan_srp1_claims_and_erasure(&items[9], &items[10]);
+    check_monotonic_replay_claim(
+        srb,
+        preview_degraded || srp_erased_signal,
+        embedded_max_claim,
+    )?;
+
+    for (tid, _, at_seq) in &srb.timeline_cuts {
+        let rel = format!("evidence/timelines/{}.cbor", format_ulid_upper(*tid));
+        let Some(bytes) = loaded.files.get(&rel) else {
+            continue;
+        };
+        verify_srt1(bytes, *tid, *at_seq)?;
+    }
+    Ok(())
+}
+
+fn check_monotonic_replay_claim(
+    srb: &ParsedSrb1,
+    srp_erased_or_degraded: bool,
+    embedded_max_claim: u64,
+) -> Result<(), (&'static str, String)> {
+    let mut min_claim: u64 = embedded_max_claim;
     let mut preview_member_state: u64 = 0;
+    let mut any_redacted_member = false;
     for m in &srb.evidence_members {
         if m.rel_path == "evidence/preview-closure.cbor" {
             preview_member_state = m.state;
@@ -353,14 +391,15 @@ fn check_srp1_and_srt1_consistency(
         } else if m.state == 2 {
             min_claim = min_claim.max(2);
         } else if m.state == 1 {
+            any_redacted_member = true;
             min_claim = min_claim.max(1);
         }
     }
-    if preview_degraded {
+    if srp_erased_or_degraded || any_redacted_member {
         if preview_member_state < 1 {
             return Err((
                 "replay-claim-too-strong",
-                "degraded preview requires preview-closure.cbor state >= 1".into(),
+                "erased/redacted/degraded preview requires preview-closure.cbor state >= 1".into(),
             ));
         }
         min_claim = min_claim.max(1);
@@ -374,16 +413,60 @@ fn check_srp1_and_srt1_consistency(
             ),
         ));
     }
-
-    // Verify each present SRT1 timeline file against its timeline_cuts row.
-    for (tid, _, at_seq) in &srb.timeline_cuts {
-        let rel = format!("evidence/timelines/{}.cbor", format_ulid_upper(*tid));
-        let Some(bytes) = loaded.files.get(&rel) else {
-            continue;
-        };
-        verify_srt1(bytes, *tid, *at_seq)?;
-    }
     Ok(())
+}
+
+fn scan_srp1_claims_and_erasure(pe: &CborValue, replay: &CborValue) -> (u64, bool) {
+    let mut max_claim: u64 = 0;
+    let mut erased_signal = false;
+
+    let mut check_claim = |val: Option<&CborValue>| {
+        if let Some(CborValue::Text(s)) = val {
+            let code = match s.as_str() {
+                "exact-authoritative-with-redacted-views" => 1,
+                "structural-only" => 2,
+                "unverifiable-artifacts-missing" => 3,
+                "incompatible-profile" => 4,
+                _ => 0,
+            };
+            max_claim = max_claim.max(code);
+        }
+    };
+
+    if let Some(CborValue::Array(withheld)) = cbor_map_get(pe, "withheld") {
+        for item in withheld {
+            if matches!(cbor_map_get(item, "reason"), Some(CborValue::Text(r)) if r == "deleted") {
+                erased_signal = true;
+            }
+        }
+    }
+    for sub in ["decision_preview", "preview_evidence"] {
+        if let Some(cal) = cbor_map_get(pe, sub).and_then(|v| cbor_map_get(v, "calibration")) {
+            if matches!(cbor_map_get(cal, "reason"), Some(CborValue::Text(r)) if r == "erased") {
+                erased_signal = true;
+            }
+            check_claim(cbor_map_get(cal, "replay_claim"));
+        }
+    }
+    check_claim(cbor_map_get(pe, "ensemble").and_then(|e| cbor_map_get(e, "replay_claim")));
+    check_claim(cbor_map_get(pe, "decision_preview").and_then(|p| cbor_map_get(p, "replay_claim")));
+    check_claim(
+        cbor_map_get(pe, "preview_evidence")
+            .and_then(|e| cbor_map_get(e, "claims"))
+            .and_then(|c| cbor_map_get(c, "replay_claim")),
+    );
+    check_claim(cbor_map_get(replay, "replay_claim"));
+    (max_claim, erased_signal)
+}
+
+fn cbor_map_get<'a>(val: &'a CborValue, key: &str) -> Option<&'a CborValue> {
+    let CborValue::Map(entries) = val else {
+        return None;
+    };
+    entries.iter().find_map(|(k, v)| match k {
+        CborValue::Text(s) if s == key => Some(v),
+        _ => None,
+    })
 }
 
 fn verify_srt1(
@@ -482,21 +565,16 @@ fn check_viewer_integrity(
     }
 }
 
-fn check_replay_verification(loaded: &LoadedBundle, srb: &ParsedSrb1) -> CheckVerdict {
+fn check_replay_verification(loaded: &LoadedBundle) -> CheckVerdict {
     let Some(manifest_bytes) = loaded.files.get("evidence/repro-manifest.cbor") else {
         return CheckVerdict::NotApplicable {
             reason: "no-repro-manifest".to_string(),
         };
     };
-    // Any present repro-manifest.cbor must be a valid signed/qualified manifest.
-    // Unsigned or malformed manifests unconditionally fail closed.
+    // Always validate manifest structure/signature BEFORE profile availability so
+    // an unsigned or malformed manifest unconditionally fails with invalid-manifest.
     if decode_canonical_cbor(manifest_bytes, MAX_SRB1_CBOR_DEPTH).is_err() {
         return CheckVerdict::fail("invalid-manifest", "repro-manifest.cbor is malformed CBOR");
-    }
-    if !srb.execution_profile_installed {
-        return CheckVerdict::Unavailable {
-            reason: "profile-not-installed".to_string(),
-        };
     }
     CheckVerdict::fail(
         "invalid-manifest",
@@ -528,23 +606,8 @@ fn parse_srb1_index(bytes: &[u8]) -> Result<ParsedSrb1, (&'static str, String)> 
     let Some(preview_id) = cbor_bytes16(&items[3]) else {
         return Err(("invalid-srb1", "SRB1 preview_id must be bstr(16)".into()));
     };
-    let CborValue::Array(mode_profiles) = &items[4] else {
-        return Err((
-            "invalid-srb1",
-            "produced_under_mode_profiles must be array".into(),
-        ));
-    };
-    if mode_profiles.is_empty() || mode_profiles.len() > 64 {
-        return Err((
-            "invalid-srb1",
-            "produced_under_mode_profiles out of 1..=64".into(),
-        ));
-    }
-    let execution_profile = items[5].clone();
-    let execution_profile_installed = matches!(
-        &execution_profile,
-        CborValue::Array(ep) if ep.len() == 3 && cbor_u64(&ep[0]) == Some(1)
-    );
+    let mode_profiles = validate_mode_profiles_cbor(&items[4])?;
+    validate_execution_profile_cbor(&items[5])?;
     let Some(replay_claim) = cbor_u64(&items[6]).filter(|&c| c <= 4) else {
         return Err(("invalid-srb1", "replay_claim must be 0..=4".into()));
     };
@@ -557,8 +620,7 @@ fn parse_srb1_index(bytes: &[u8]) -> Result<ParsedSrb1, (&'static str, String)> 
 
     let mut fields_0_to_9 = Vec::new();
     let array_0_to_9 = CborValue::Array(items[..10].to_vec());
-    ciborium::into_writer(&array_0_to_9, &mut fields_0_to_9)
-        .map_err(|err| ("cbor-encode-error", err.to_string()))?;
+    drop(ciborium::into_writer(&array_0_to_9, &mut fields_0_to_9));
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_EVIDENCE);
     hasher.update(&fields_0_to_9);
@@ -566,9 +628,8 @@ fn parse_srb1_index(bytes: &[u8]) -> Result<ParsedSrb1, (&'static str, String)> 
 
     Ok(ParsedSrb1 {
         preview_id,
-        mode_profiles: mode_profiles.clone(),
-        execution_profile,
-        execution_profile_installed,
+        mode_profiles,
+        execution_profile: items[5].clone(),
         replay_claim,
         calibration_status,
         timeline_cuts,
@@ -576,6 +637,88 @@ fn parse_srb1_index(bytes: &[u8]) -> Result<ParsedSrb1, (&'static str, String)> 
         viewer_entry,
         evidence_closure_digest,
     })
+}
+
+fn validate_mode_profiles_cbor(val: &CborValue) -> Result<Vec<CborValue>, (&'static str, String)> {
+    let CborValue::Array(rows) = val else {
+        return Err((
+            "invalid-srb1",
+            "produced_under_mode_profiles must be array".into(),
+        ));
+    };
+    if rows.is_empty() || rows.len() > 64 {
+        return Err((
+            "invalid-srb1",
+            "produced_under_mode_profiles out of 1..=64".into(),
+        ));
+    }
+    let mut prev: Option<(u64, &[u8])> = None;
+    for row in rows {
+        let CborValue::Array(cols) = row else {
+            return Err((
+                "invalid-srb1",
+                "mode_profile row must be 3-element array".into(),
+            ));
+        };
+        if cols.len() != 3 {
+            return Err((
+                "invalid-srb1",
+                "mode_profile row must have 3 elements".into(),
+            ));
+        }
+        let CborValue::Text(id) = &cols[0] else {
+            return Err(("invalid-srb1", "mode_profile_id must be tstr".into()));
+        };
+        if id.is_empty() || id.len() > 64 || cbor_bytes32(&cols[1]).is_none() {
+            return Err(("invalid-srb1", "invalid mode_profile_id or digest".into()));
+        }
+        let Some(epoch) = cbor_u64(&cols[2]) else {
+            return Err(("invalid-srb1", "binding_epoch must be u64".into()));
+        };
+        let key = (epoch, id.as_bytes());
+        if prev.is_some_and(|p| key <= p) {
+            return Err((
+                "invalid-srb1",
+                "produced_under_mode_profiles must be strictly sorted".into(),
+            ));
+        }
+        prev = Some(key);
+    }
+    Ok(rows.clone())
+}
+
+fn validate_execution_profile_cbor(val: &CborValue) -> Result<(), (&'static str, String)> {
+    let CborValue::Array(cols) = val else {
+        return Err((
+            "invalid-srb1",
+            "execution_profile must be a CBOR array".into(),
+        ));
+    };
+    match cols.first().and_then(cbor_u64) {
+        Some(0) if cols.len() == 2 => {
+            if matches!(&cols[1], CborValue::Text(r) if !r.is_empty() && r.len() <= 64) {
+                Ok(())
+            } else {
+                Err((
+                    "invalid-srb1",
+                    "unavailable execution_profile reason must be tstr(1..=64)".into(),
+                ))
+            }
+        }
+        Some(1) if cols.len() == 3 => {
+            if matches!(&cols[1], CborValue::Text(id) if !id.is_empty() && id.len() <= 64)
+                && cbor_bytes32(&cols[2]).is_some()
+            {
+                Ok(())
+            } else {
+                Err((
+                    "invalid-srb1",
+                    "installed execution_profile id/digest invalid".into(),
+                ))
+            }
+        }
+        _ => Err(("invalid-srb1", "invalid execution_profile variant".into())),
+    }
 }
 
 fn parse_timeline_cuts(
@@ -589,6 +732,7 @@ fn parse_timeline_cuts(
     }
     let mut out = Vec::with_capacity(rows.len());
     let mut seen_tids = BTreeSet::new();
+    let mut prev_key: Option<(u64, [u8; 16])> = None;
     for row in rows {
         let CborValue::Array(cols) = row else {
             return Err((
@@ -617,6 +761,14 @@ fn parse_timeline_cuts(
                 "duplicate timeline_id in timeline_cuts".into(),
             ));
         }
+        let sort_key = (role, tid);
+        if prev_key.is_some_and(|p| sort_key <= p) {
+            return Err((
+                "unsorted-timeline-cuts",
+                "timeline_cuts must be strictly sorted by (role, timeline_id)".into(),
+            ));
+        }
+        prev_key = Some(sort_key);
         out.push((tid, role, at_seq));
     }
     Ok(out)
@@ -650,11 +802,17 @@ fn parse_evidence_members(val: &CborValue) -> Result<Vec<ParsedMember>, (&'stati
         let CborValue::Text(rel_path) = &cols[0] else {
             return Err(("invalid-srb1", "rel_path must be tstr".into()));
         };
-        if !rel_path.starts_with("evidence/") || rel_path.len() > 256 {
+        if !rel_path.starts_with("evidence/")
+            || rel_path.len() > 256
+            || validate_rel_path_syntax(rel_path).is_err()
+        {
             return Err((
                 "disallowed-member-path",
                 format!("invalid evidence path: {rel_path}"),
             ));
+        }
+        if !matches!(&cols[1], CborValue::Text(mt) if !mt.is_empty() && mt.len() <= 128) {
+            return Err(("invalid-srb1", "media_type must be tstr(1..=128)".into()));
         }
         if prev_path
             .as_ref()
@@ -671,22 +829,26 @@ fn parse_evidence_members(val: &CborValue) -> Result<Vec<ParsedMember>, (&'stati
         };
         let digest = match &cols[3] {
             CborValue::Null => None,
-            other => Some(cbor_bytes32(other).ok_or((
-                "invalid-srb1",
-                "member digest must be bstr(32) or null".into(),
-            ))?),
+            other => Some(cbor_bytes32(other).ok_or_else(|| {
+                (
+                    "invalid-srb1",
+                    "member digest must be bstr(32) or null".into(),
+                )
+            })?),
         };
-        let byte_len = match &cols[4] {
-            CborValue::Null => None,
-            other => Some(
-                cbor_u64(other)
-                    .ok_or(("invalid-srb1", "member byte_len must be u64 or null".into()))?,
-            ),
-        };
-        if (state == 3) != (digest.is_none() && byte_len.is_none()) {
+        let byte_len =
+            match &cols[4] {
+                CborValue::Null => None,
+                other => Some(cbor_u64(other).ok_or_else(|| {
+                    ("invalid-srb1", "member byte_len must be u64 or null".into())
+                })?),
+            };
+        let valid_nullability = (state == 3 && digest.is_none() && byte_len.is_none())
+            || (state != 3 && digest.is_some() && byte_len.is_some());
+        if !valid_nullability {
             return Err((
                 "invalid-member-state",
-                "digest and byte_len must be null iff state == 3".into(),
+                "digest and byte_len must both be null iff state == 3".into(),
             ));
         }
         out.push(ParsedMember {
@@ -733,9 +895,9 @@ fn decode_canonical_cbor(
             "trailing bytes after CBOR value".into(),
         ));
     }
-    check_cbor_depth(&val, 1, max_depth)?;
+    check_cbor_depth_and_order(&val, 1, max_depth)?;
     let mut reencoded = Vec::with_capacity(bytes.len());
-    ciborium::into_writer(&val, &mut reencoded).map_err(|err| ("invalid-cbor", err.to_string()))?;
+    drop(ciborium::into_writer(&val, &mut reencoded));
     if reencoded != bytes {
         return Err((
             "non-canonical-cbor",
@@ -745,7 +907,7 @@ fn decode_canonical_cbor(
     Ok(val)
 }
 
-fn check_cbor_depth(
+fn check_cbor_depth_and_order(
     val: &CborValue,
     depth: usize,
     max_depth: usize,
@@ -759,13 +921,23 @@ fn check_cbor_depth(
     match val {
         CborValue::Array(items) => {
             for item in items {
-                check_cbor_depth(item, depth + 1, max_depth)?;
+                check_cbor_depth_and_order(item, depth + 1, max_depth)?;
             }
         }
         CborValue::Map(entries) => {
+            let mut prev_key_bytes: Option<Vec<u8>> = None;
             for (k, v) in entries {
-                check_cbor_depth(k, depth + 1, max_depth)?;
-                check_cbor_depth(v, depth + 1, max_depth)?;
+                check_cbor_depth_and_order(k, depth + 1, max_depth)?;
+                check_cbor_depth_and_order(v, depth + 1, max_depth)?;
+                let mut key_bytes = Vec::new();
+                drop(ciborium::into_writer(k, &mut key_bytes));
+                if prev_key_bytes.as_ref().is_some_and(|p| key_bytes <= *p) {
+                    return Err((
+                        "non-canonical-cbor",
+                        "CBOR map keys must be unique and sorted in RFC 8949 section 4.2.1 byte order".into(),
+                    ));
+                }
+                prev_key_bytes = Some(key_bytes);
             }
         }
         CborValue::Tag(_, _) | CborValue::Float(_) => {
@@ -832,8 +1004,9 @@ fn format_ulid_upper(bytes: [u8; 16]) -> String {
     let mut v = u128::from_be_bytes(bytes);
     let mut chars = [0_u8; 26];
     for idx in (0..26).rev() {
-        chars[idx] = ALPHABET[(v & 0x1f) as usize];
+        let nibble = usize::try_from(v & 0x1f).unwrap_or(0);
+        chars[idx] = ALPHABET[nibble];
         v >>= 5;
     }
-    String::from_utf8_lossy(&chars).into_owned()
+    chars.into_iter().map(char::from).collect()
 }

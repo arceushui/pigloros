@@ -74,11 +74,18 @@ fn run_shareable_report(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     }
 
     let path = Path::new(target);
-    let verdict = if path.is_dir() {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err("shareable report path cannot be a symlink".into());
+    }
+    let verdict = if meta.is_dir() {
         verify_shareable_report_dir(path, &opts)
     } else {
         let (file, len) = open_regular_file(path)?;
-        let bytes = read_bounded(file, len, 16 * 1024 * 1024)?;
+        let limit =
+            u64::try_from(pos_conformance::shareable_report::zip_reader::MAX_SRB1_BUNDLE_BYTES)
+                .unwrap_or(u64::MAX);
+        let bytes = read_bounded(file, len, limit)?;
         verify_shareable_report_zip(&bytes, &opts)
     };
     writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&verdict)?)?;
