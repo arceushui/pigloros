@@ -317,7 +317,7 @@ fn make_event_page(total: usize, from_seq: Option<usize>, redacted: bool) -> Jso
     json!({ "events": events, "next_from_seq": next_from_seq, "next_cursor": null })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dry_run_preview_and_missing_disclosure_gate() -> TestResult {
     let gw = spawn_mock_gateway(MockGatewayConfig::default()).await?;
     let gw_s = gw.to_string();
@@ -366,7 +366,7 @@ async fn dry_run_preview_and_missing_disclosure_gate() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_and_zip_export_redacts_secrets_paginates_and_locks_csp3_viewer() -> TestResult {
     let gw = spawn_mock_gateway(MockGatewayConfig {
         xss_title: true,
@@ -461,7 +461,7 @@ async fn directory_and_zip_export_redacts_secrets_paginates_and_locks_csp3_viewe
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn erasure_race_unauthorized_and_post_erasure_monotonic_replay_claim() -> TestResult {
     let dir = TempDir::new()?;
     let out_s = dir.path().to_str().ok_or("utf8")?;
