@@ -19,7 +19,7 @@ use axum::{
 use serde_json::{json, Value as JsonValue};
 
 use super::{
-    config::{parse_provider_secrets, ProviderSecrets},
+    config::{parse_provider_secrets, ActiveProvider, ProviderSecrets},
     gateway_client::ReadOnlyGatewayClient,
     handle_cli,
     server::{
@@ -926,7 +926,10 @@ async fn gateway_client_error_paths_and_context_summary() -> TestResult {
         let hosted_err = loopback_transport
             .complete(CompletionTarget::HostedHttp(cfg), &req)
             .await;
-        assert!(hosted_err.is_err());
+        assert_eq!(
+            hosted_err.err().map(|e| e.code()),
+            Some("provider-unavailable")
+        );
     } else {
         return Err("expected HostedHttp active provider".into());
     }
