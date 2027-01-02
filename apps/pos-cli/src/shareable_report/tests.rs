@@ -35,8 +35,8 @@ use super::{
     replay_claim_label, role_label,
 };
 
-const SAMPLE_ULID: &str = "01JC0GATEWAYW90PREVIEW001";
-const SAMPLE_ULID_2: &str = "01JC0GATEWAYW90PREVIEW002";
+const SAMPLE_ULID: &str = "01JC0GATEWAYW90PREV0000001";
+const SAMPLE_ULID_2: &str = "01JC0GATEWAYW90PREV0000002";
 const SAMPLE_DIGEST: [u8; 32] = [0xab; 32];
 const DIGEST_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DIGEST_HEX_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
