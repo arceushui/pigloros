@@ -1038,6 +1038,9 @@ async fn only_an_erasure_that_takes_no_key_is_logged_without_one() -> TestResult
 async fn a_frozen_erasure_is_logged_without_waiting_for_a_tick() -> TestResult {
     let host = Host::new()?;
     let (gateway, started, _) = host.composed(ResidentPlaceRunnerV1::default())?;
+    // The start wrote a status already. The next one is written at the end of
+    // the first look at the key file.
+    fs::remove_file(host.paths().status_file)?;
     let hour = Duration::from_hours(1);
     let serving = Serving {
         app: router(state_of(&gateway)),
@@ -1045,7 +1048,6 @@ async fn a_frozen_erasure_is_logged_without_waiting_for_a_tick() -> TestResult {
         gateway,
     };
     let stopped = {
-        // The status is written at the end of the first look at the key file.
         host.status_with("New erasure requests: accepted").await?;
         serving.erase("consented-shared-data").await?;
         eventually!("no entry was written", !logged_requests(&host)?.is_empty());
