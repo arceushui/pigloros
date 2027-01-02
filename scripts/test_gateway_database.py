@@ -159,6 +159,9 @@ class Installed(unittest.TestCase):
         self.credential.write_bytes(SECRET + b" credential")
         self.systemd = Systemd()
         self.users: list[str] = []
+        run = tempfile.TemporaryDirectory()
+        self.addCleanup(run.cleanup)
+        self.provenance_run = Path(run.name) / "piglor-provenance-keys"
 
     def host(self, **changes):
         facts = {
@@ -168,6 +171,7 @@ class Installed(unittest.TestCase):
             "euid": lambda: 0,
             "become": self.users.append,
             "systemctl": self.systemd,
+            "provenance_run": self.provenance_run,
         }
         return tool.Host(**{**facts, **changes})
 
@@ -398,6 +402,11 @@ class Restore(Installed):
         backup = self.backup_then_more()
         with tool.store_lock(self.database):
             self.refused("holds the database lock", "restore", backup)
+
+    def test_a_running_provenance_key_command_is_refused(self) -> None:
+        backup = self.backup_then_more()
+        with tool.provenance_lock(self.provenance_run):
+            self.refused("a provenance key command is running", "restore", backup)
 
     def test_without_a_key_file_only_when_told(self) -> None:
         backup = self.backup_then_more()

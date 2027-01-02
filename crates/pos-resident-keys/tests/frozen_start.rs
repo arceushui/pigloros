@@ -411,6 +411,7 @@ fn a_start_after_a_frozen_erasure_destroys_and_logs_the_persons_key() -> TestRes
     let plan = start(&mut holder, &mut store)?;
     let logged: Vec<_> = plan
         .file
+        .actions
         .log
         .iter()
         .filter_map(|(deletion, _)| match deletion {
@@ -430,7 +431,7 @@ fn a_start_after_a_frozen_erasure_destroys_and_logs_the_persons_key() -> TestRes
     assert_eq!(row.state, ResidentKeyStateV1::Destroyed);
 
     let again = start(&mut holder, &mut store)?;
-    assert!(again.file.log.is_empty());
+    assert!(again.file.actions.log.is_empty());
     let noted: Vec<_> = again
         .store
         .file

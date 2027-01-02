@@ -112,7 +112,7 @@ impl Fixture {
     }
 
     /// Makes the database refuse every change of its rows of keys.
-    fn keep_rows(&self) -> TestResult<rusqlite::Connection> {
+    pub(super) fn keep_rows(&self) -> TestResult<rusqlite::Connection> {
         let other = rusqlite::Connection::open(self.database()?)?;
         other.execute_batch(
             "CREATE TRIGGER keep_inserts BEFORE INSERT ON resident_records

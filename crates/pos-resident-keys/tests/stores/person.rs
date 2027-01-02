@@ -296,7 +296,7 @@ fn starting_again_records_a_lost_person_key_and_never_a_destroyed_one<D: Databas
     assert!(again.lost.is_empty());
     let plan = town.start()?;
     assert_eq!(plan.with_registry, []);
-    assert!(plan.file.destroy.is_empty() && plan.store.destroyed.is_empty());
+    assert!(plan.file.actions.destroy.is_empty() && plan.store.destroyed.is_empty());
     assert!(plan.store.lost.is_empty());
     assert!(town.holds(kept)?);
     assert_eq!(town.data.state(kept)?, ResidentKeyStateV1::Active);

@@ -191,6 +191,47 @@ fn reopened_unstarted(directory: &TempDir) -> Result<ResidentKeyHolder> {
 }
 
 #[test]
+fn the_file_part_of_a_plan_is_enough_for_the_file_steps() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    let doomed = handed_out(&mut holder, ROOM)?;
+    drop(holder);
+    let mut holder = reopened_unstarted(&directory)?;
+    let facts = holder.facts();
+    let plan = ResidentFilePlanV1 {
+        file_id: facts.file_id,
+        number: facts.number,
+        actions: ResidentFileActionsV1 {
+            log: vec![(retention(vec![doomed]), days(1))],
+            destroy: vec![doomed],
+            mark: Vec::new(),
+        },
+    };
+    // It is refused for another file id and for another number.
+    let mut other_id = plan.clone();
+    other_id.file_id[0] ^= 1;
+    let mut other_number = plan.clone();
+    other_number.number -= 1;
+    for stale in [other_id, other_number] {
+        let refused = holder.begin_file_start(&stale, now());
+        assert_eq!(refused, Err(ResidentKeyErrorV1::StalePlan));
+        assert_eq!(holder.facts(), facts);
+        assert_eq!(holder.finish_start(), Err(ResidentKeyErrorV1::NotStarted));
+    }
+    let left = holder.begin_file_start(&plan, now())?;
+    assert_eq!(left, ResidentStartLeftV1::default());
+    // The file has another number now, so the plan is stale.
+    let again = holder.begin_file_start(&plan, now());
+    assert_eq!(again, Err(ResidentKeyErrorV1::StalePlan));
+    assert_eq!(holder.finish_start()?, SAID_NOTHING);
+    let after = holder.facts();
+    assert_eq!(after.number, facts.number + 1);
+    assert!(after.keys.iter().all(|key| key.key_id != doomed));
+    assert_eq!(after.log.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn a_start_keeps_the_keys_of_an_entry_that_does_not_fit() -> TestResult {
     let directory = state()?;
     let mut holder = created(&directory, false)?;

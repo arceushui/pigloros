@@ -55,6 +55,8 @@ use piglor_gateway::profile_serve::{
 };
 use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance};
 #[cfg(target_os = "linux")]
+use piglor_gateway::resident_keys::provenance::ProvenanceCommandV1;
+#[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::status_file::{RESIDENT_BINDING_NOTE, RESIDENT_STATUS_FILE};
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
@@ -140,7 +142,7 @@ macro_rules! migrate_mode_synopsis {
 const USAGE_SYNOPSIS: &str = concat!(
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--require-export-signer] [--allow-positive-registration] [--resident-second-place <directory>] [--bundle <folder>] [--no-segment-rollover]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-export-signer <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|verify-bundle <folder>|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-export-signer <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|provenance-keys <command>|verify-bundle <folder>|version>"
 );
 const VERIFY_BUNDLE_USAGE: &str = "Usage: piglor-gateway verify-bundle <folder>";
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
@@ -152,13 +154,46 @@ fn handle_run_error(e: &dyn std::error::Error) {
 fn main() -> std::process::ExitCode {
     let args = std::env::args().collect::<Vec<_>>();
     install_for_serve(&args, piglor_gateway::telemetry::install_panic_hook);
-    main_with_args(&args)
+    run_command(&args)
 }
 
 /// Run `install` when the command of `args` is `serve`.
 fn install_for_serve(args: &[String], install: fn()) {
     if args.get(1).is_some_and(|command| command == "serve") {
         install();
+    }
+}
+
+/// Run the command of `args`. `provenance-keys` may write a document to
+/// standard output.
+fn run_command(args: &[String]) -> std::process::ExitCode {
+    if args
+        .get(1)
+        .is_some_and(|command| command == "provenance-keys")
+    {
+        let written = provenance_keys_command(&args[2..], &mut std::io::stdout().lock());
+        run_exit_code(written)
+    } else {
+        main_with_args(args)
+    }
+}
+
+/// `provenance-keys <command>`: writes the command's answer to `output`.
+fn provenance_keys_command(
+    arguments: &[String],
+    output: &mut impl std::io::Write,
+) -> Result<(), RunError> {
+    #[cfg(target_os = "linux")]
+    {
+        ProvenanceCommandV1::parse(arguments)
+            .and_then(|command| command.execute())
+            .map_err(RunError::from)
+            .and_then(|answer| output.write_all(&answer).map_err(RunError::from))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (arguments, output);
+        Err("provenance-keys requires Linux".into())
     }
 }
 
@@ -492,7 +527,7 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
     output_stderr!("  advance-trust-policy is available only to its installed systemd unit");
     output_stderr!("  provision-trust-state is available only to its installed systemd unit");
     output_stderr!("  reset-trust-clock is available only to its installed systemd unit");
-    output_stderr!("  resident-keys lists its commands when it is given none");
+    output_stderr!("  resident-keys and provenance-keys list their commands when given none");
     Ok(())
 }
 
@@ -2632,6 +2667,7 @@ mod tests {
             "provision-trust-state <absolute-tps1-path>",
             "reset-trust-clock",
             "resident-keys <command>",
+            "provenance-keys <command>",
         ] {
             assert!(USAGE_SYNOPSIS.contains(command), "{command}");
         }
@@ -2705,6 +2741,32 @@ mod tests {
             80
         );
         assert_eq!(print_resident_keys(Err(ResidentCommandErrorV1::Usage)), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn provenance_key_commands_write_their_answer() -> Result<(), RunError> {
+        let arguments = |arguments: &[&str]| -> Vec<String> {
+            arguments.iter().map(ToString::to_string).collect()
+        };
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("gateway.db");
+        let database = database.to_str().ok_or("a path that isn't UTF-8")?;
+        // The first `serve` binds the empty store.
+        let served = Some(database.to_owned());
+        serve_http_requests_on(IpAddr::V4(Ipv4Addr::LOCALHOST), served, &[]).await?;
+        let mut output = Vec::new();
+        provenance_keys_command(&arguments(&["noted", database]), &mut output)?;
+        assert!(output.starts_with(b"pgnoted1"));
+
+        for command in [&["provenance-keys"][..], &["resident-keys"]] {
+            let process = [&["piglor-gateway"][..], command].concat();
+            assert_eq!(
+                format!("{:?}", run_command(&arguments(&process))),
+                format!("{:?}", std::process::ExitCode::FAILURE)
+            );
+        }
+        Ok(())
     }
 
     #[test]

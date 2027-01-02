@@ -15,8 +15,8 @@ use pos_core::{ResidentHolderV1, ResidentRoleV1, WallTime};
 use pos_crypto::resident::keys::ResidentCheckingKeyV1;
 use pos_crypto::resident::text::ResidentSignerTextV1;
 use pos_resident_keys::{
-    ResidentNotOursHoldV1, ResidentPlaceAnswerV1, ResidentReceiptStateV1, ResidentRestoreNoteV1,
-    ResidentStatusV1,
+    resident_utc_text, ResidentNotOursHoldV1, ResidentPlaceAnswerV1, ResidentReceiptStateV1,
+    ResidentRestoreNoteV1, ResidentStatusV1,
 };
 
 /// The status file of the running Gateway.
@@ -329,32 +329,6 @@ fn running_lines(status: &ResidentStatusV1, running: &ResidentRunningStatusV1) -
         ),
         refused_keys_line(running.keys_refused),
     ]
-}
-
-/// A time as a UTC date and time of the Gregorian calendar.
-pub(super) fn resident_utc_text(time: WallTime) -> String {
-    let seconds = time.as_micros() / 1_000_000;
-    let (days, second_of_day) = (seconds / 86_400, seconds % 86_400);
-    // Days since 0000-03-01, in eras of 400 years that start in March.
-    let shifted = days + 719_468;
-    let (era, day_of_era) = (shifted / 146_097, shifted % 146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-    let month = if month_from_march < 10 {
-        month_from_march + 3
-    } else {
-        month_from_march - 9
-    };
-    let year = era * 400 + year_of_era + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
-        second_of_day / 3600,
-        second_of_day / 60 % 60,
-        second_of_day % 60
-    )
 }
 
 /// Writes the status file: a new file with mode 0600, then a rename.
