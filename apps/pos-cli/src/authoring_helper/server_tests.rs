@@ -19,7 +19,7 @@ use axum::{
 use serde_json::{json, Value as JsonValue};
 
 use super::{
-    config::{parse_provider_secrets, ProviderSecrets},
+    config::{parse_provider_secrets, ActiveProvider, ProviderSecrets},
     gateway_client::ReadOnlyGatewayClient,
     handle_cli,
     server::{
@@ -779,7 +779,7 @@ fn cli_serve_router_and_web_authoring_helper_addr_parsing() -> TestResult {
     assert!(tok.is_file());
 
     // Invalid ULID actor fails closed.
-    let mut bad_actor = args.clone();
+    let mut bad_actor = args;
     bad_actor[3] = "not-a-ulid".to_string();
     assert!(super::cli::build_serve_router(&bad_actor).is_err());
 
@@ -798,7 +798,16 @@ fn cli_serve_router_and_web_authoring_helper_addr_parsing() -> TestResult {
 async fn web_authoring_proxy_routes_forward_to_loopback_helper() -> TestResult {
     let mock = axum::Router::new().route(
         "/authoring/session",
-        axum::routing::get(|| async { (StatusCode::OK, "{\"proxied\":true}") }),
+        axum::routing::get(|| async {
+            (
+                StatusCode::OK,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                "{\"proxied\":true}",
+            )
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -898,14 +907,32 @@ fn server_helpers_date_ulid_authority_constant_time_and_status_codes() -> TestRe
 #[tokio::test]
 async fn gateway_client_error_paths_and_context_summary() -> TestResult {
     // Verify authoring_context_summary contains real context, not empty or garbage.
-    let gw_addr = spawn_mock_gateway("local", "none").await?;
+    let gw_addr = spawn_mock_gateway("local", "denied").await?;
     let client = ReadOnlyGatewayClient::new(gw_addr)?;
     let snap = client.fetch_snapshot(SAMPLE_ACTOR).await?;
     let summary = snap.authoring_context_summary();
-    assert!(
-        summary.contains("allowlisted_plugins") || summary.contains("plugins"),
-        "{summary}"
-    );
+    assert!(summary.contains("plugins"), "{summary}");
+
+    // LoopbackCompletionTransport refuses hosted targets directly.
+    let loopback_transport = LoopbackCompletionTransport::new();
+    let hosted = hosted_secrets(1_000_000)?;
+    if let ActiveProvider::HostedHttp(cfg) = &hosted.active_provider {
+        let req = CompletionRequest {
+            system_prompt: "sys".to_string(),
+            user_prompt: "usr".to_string(),
+            model_id: cfg.model_id.clone(),
+            max_output_tokens: cfg.max_output_tokens,
+        };
+        let hosted_err = loopback_transport
+            .complete(CompletionTarget::HostedHttp(cfg), &req)
+            .await;
+        assert_eq!(
+            hosted_err.err().map(|e| e.code()),
+            Some("provider-unavailable")
+        );
+    } else {
+        return Err("expected HostedHttp active provider".into());
+    }
 
     // Mock failing Gateway HTTP statuses (403, 500, invalid JSON).
     for (status, body) in [
