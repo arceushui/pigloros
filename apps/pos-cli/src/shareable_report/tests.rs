@@ -515,7 +515,7 @@ fn cbor_profile_and_event_validation_errors() {
         mode_profile_digest: SAMPLE_DIGEST,
         binding_epoch: 1,
     }];
-    let valid_ep = ExecutionProfileWire::Installed {
+    let installed_exec = ExecutionProfileWire::Installed {
         profile_id: "epf1".to_string(),
         profile_digest: SAMPLE_DIGEST,
     };
@@ -537,7 +537,7 @@ fn cbor_profile_and_event_validation_errors() {
             encode_srb1(&make_srb_fixture(
                 uid,
                 bad_mp,
-                valid_ep.clone(),
+                installed_exec.clone(),
                 one_member.clone()
             ))
             .err()
@@ -593,7 +593,7 @@ fn cbor_index_member_and_size_errors() {
         mode_profile_digest: SAMPLE_DIGEST,
         binding_epoch: 1,
     }];
-    let valid_ep = ExecutionProfileWire::Installed {
+    let installed_exec = ExecutionProfileWire::Installed {
         profile_id: "epf1".to_string(),
         profile_digest: SAMPLE_DIGEST,
     };
@@ -601,7 +601,7 @@ fn cbor_index_member_and_size_errors() {
         encode_srb1(&make_srb_fixture(
             uid,
             valid_mp.clone(),
-            valid_ep.clone(),
+            installed_exec.clone(),
             Vec::new()
         ))
         .err()
@@ -619,9 +619,14 @@ fn cbor_index_member_and_size_errors() {
         })
         .collect();
     assert_eq!(
-        encode_srb1(&make_srb_fixture(uid, valid_mp, valid_ep, long_members))
-            .err()
-            .map(|e| e.code),
+        encode_srb1(&make_srb_fixture(
+            uid,
+            valid_mp,
+            installed_exec,
+            long_members
+        ))
+        .err()
+        .map(|e| e.code),
         Some("bundle-index-too-large")
     );
 }
@@ -1046,8 +1051,9 @@ async fn gateway_fetch_handles_ensemble_pagination_and_fork_at_seq(
         "--ack-external-copy",
         EXTERNAL_COPY_DISCLOSURE,
     ]);
-    let res = tokio::task::spawn_blocking(move || handle_cli(&cli_args)).await?;
-    assert!(res.is_err_and(|e| e.to_string().contains("missing-out-path")));
+    let res = tokio::task::spawn_blocking(move || handle_cli(&cli_args).map_err(|e| e.to_string()))
+        .await?;
+    assert!(res.is_err_and(|e| e.contains("missing-out-path")));
     Ok(())
 }
 
