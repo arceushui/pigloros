@@ -78,7 +78,7 @@ pkcs8 = { version = "0.11", default-features = false, features = [
   "encryption",
   "pem",
 ] }
-rpassword = "7.5"
+rpassword = "8.0"
 hpke = { version = "=0.15.3", default-features = false, features = [
   "alloc",
   "getrandom",
@@ -152,7 +152,7 @@ tempfile = "3"
 # wasm-tools release (wasmparser 0.258) that builds the guest fixtures.
 wat = "=1.264.0"
 wit-parser = { version = "=0.264.0", default-features = false }
-jsonschema = { version = "=0.67.0", default-features = false }
+jsonschema = { version = "=0.68.0", default-features = false }
 
 # Data files
 toml = "1.1"
