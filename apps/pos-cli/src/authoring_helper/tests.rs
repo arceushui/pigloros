@@ -267,7 +267,7 @@ fn provider_secrets_parser_validates_all_provider_modes_and_bounds() -> TestResu
 }
 
 #[test]
-fn provider_secrets_rejects_invalid_hosted_fields() -> TestResult {
+fn provider_secrets_rejects_invalid_hosted_fields() {
     let base = hosted_toml(false);
     let portless = base.replace("https://api.example.test:443", "https://api.example.test");
     assert!(parse_provider_secrets(portless.as_bytes()).is_ok());
@@ -322,7 +322,6 @@ fn provider_secrets_rejects_invalid_hosted_fields() -> TestResult {
             "invalid-provider-config",
         );
     }
-    Ok(())
 }
 
 #[test]
@@ -622,7 +621,10 @@ fn valid_nl_draft_value() -> TestResult<JsonValue> {
         },
         "option_spec_drafts": [{
             "schema_version": 1,
-            "options": [{ "key": "opt-a", "label": "Option A", "tags": ["trust"] }]
+            "options": [
+                { "key": "opt-a", "label": "Option A", "tags": ["trust"] },
+                { "key": "opt-b", "label": "Option B", "tags": ["trust"] }
+            ]
         }],
         "scenario_room_draft": {
             "descriptor": {
