@@ -798,7 +798,16 @@ fn cli_serve_router_and_web_authoring_helper_addr_parsing() -> TestResult {
 async fn web_authoring_proxy_routes_forward_to_loopback_helper() -> TestResult {
     let mock = axum::Router::new().route(
         "/authoring/session",
-        axum::routing::get(|| async { (StatusCode::OK, "{\"proxied\":true}") }),
+        axum::routing::get(|| async {
+            (
+                StatusCode::OK,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                "{\"proxied\":true}",
+            )
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -902,10 +911,25 @@ async fn gateway_client_error_paths_and_context_summary() -> TestResult {
     let client = ReadOnlyGatewayClient::new(gw_addr)?;
     let snap = client.fetch_snapshot(SAMPLE_ACTOR).await?;
     let summary = snap.authoring_context_summary();
-    assert!(
-        summary.contains("allowlisted_plugins") || summary.contains("plugins"),
-        "{summary}"
-    );
+    assert!(summary.contains("plugins"), "{summary}");
+
+    // LoopbackCompletionTransport refuses hosted targets directly.
+    let loopback_transport = LoopbackCompletionTransport::new();
+    let hosted = hosted_secrets(1_000_000)?;
+    if let ActiveProvider::HostedHttp(cfg) = &hosted.active_provider {
+        let req = CompletionRequest {
+            system_prompt: "sys".to_string(),
+            user_prompt: "usr".to_string(),
+            model_id: cfg.model_id.clone(),
+            max_output_tokens: cfg.max_output_tokens,
+        };
+        let hosted_err = loopback_transport
+            .complete(CompletionTarget::HostedHttp(cfg), &req)
+            .await;
+        assert!(hosted_err.is_err());
+    } else {
+        return Err("expected HostedHttp active provider".into());
+    }
 
     // Mock failing Gateway HTTP statuses (403, 500, invalid JSON).
     for (status, body) in [
