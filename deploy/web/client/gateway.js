@@ -1,8 +1,11 @@
 // The only module that talks to the Gateway. Every other module asks it.
 
 const API = "/v1";
+const AUTHORING = "/authoring/";
 // The web server waits 60 seconds for the Gateway, so a longer silence is the server's.
 const TIMEOUT_MS = 70000;
+// The authoring helper enforces a 30-second model timeout, so 40 seconds covers local overhead.
+const AUTHORING_TIMEOUT_MS = 40000;
 
 // Sends one request as `actor`, once. A lost connection or a timeout answers status 0.
 export async function call(actor, request) {
@@ -50,6 +53,56 @@ function parse(text) {
     return null;
   }
 }
+
+// Same-origin call to the local authoring helper proxy (`/authoring/*`). Never sends cookies.
+async function authoringCall(path, { method = "GET", token = "", body } = {}) {
+  const headers = {};
+  if (token) {
+    headers["x-piglor-browser-token"] = token;
+  }
+  if (body !== undefined) {
+    headers["content-type"] = "application/json";
+  }
+  let response;
+  let blob;
+  try {
+    response = await fetch(AUTHORING + path, {
+      method,
+      headers,
+      body,
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+      signal: AbortSignal.timeout(AUTHORING_TIMEOUT_MS),
+    });
+    blob = await response.blob();
+  } catch {
+    return { status: 0, ok: false, data: null, problem: null };
+  }
+  const parsed = parse(await blob.text());
+  const answer = { status: response.status, ok: response.ok, data: null, problem: null };
+  if (response.ok) {
+    answer.data = parsed;
+  } else if (typeof parsed?.code === "string") {
+    answer.problem = parsed;
+  }
+  return answer;
+}
+
+export const authoring = {
+  bootstrap: (bootstrapCode) =>
+    authoringCall("bootstrap", {
+      method: "POST",
+      body: JSON.stringify({ bootstrap_code: bootstrapCode }),
+    }),
+  session: (token) => authoringCall("session", { method: "GET", token }),
+  draft: (token, payload) =>
+    authoringCall("draft", {
+      method: "POST",
+      token,
+      body: JSON.stringify(payload),
+    }),
+};
 
 const id = encodeURIComponent;
 
