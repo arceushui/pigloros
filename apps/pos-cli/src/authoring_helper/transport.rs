@@ -188,9 +188,12 @@ impl CompletionTransport for LoopbackCompletionTransport {
         Box::pin(async move {
             match target {
                 CompletionTarget::LocalHttp(cfg) => self.call_local_http(cfg, request).await,
-                CompletionTarget::HostedHttp(_) => Err(AuthoringError::new(
+                CompletionTarget::HostedHttp(cfg) => Err(AuthoringError::new(
                     "provider-unavailable",
-                    "hosted HTTPS completion transport is not configured in this build",
+                    format!(
+                        "hosted HTTPS completion transport for vendor {} is not configured in this build",
+                        cfg.vendor_id
+                    ),
                 )),
             }
         })
