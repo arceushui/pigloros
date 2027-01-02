@@ -157,7 +157,7 @@ impl ReadOnlyGatewayClient {
         let status = response.status();
         let body = timeout(
             GATEWAY_READ_TIMEOUT,
-            to_bytes(response.into_body(), MAX_GATEWAY_RESPONSE_BYTES),
+            to_bytes(Body::new(response.into_body()), MAX_GATEWAY_RESPONSE_BYTES),
         )
         .await
         .map_err(|_| {

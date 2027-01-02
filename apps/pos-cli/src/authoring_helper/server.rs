@@ -336,7 +336,9 @@ async fn handle_bootstrap(State(state): State<Arc<AuthoringServerState>>, body: 
             "bootstrap request body exceeded size limit",
         ));
     };
-    let Ok(req) = serde_json::from_slice::<BootstrapRequest>(&bytes) else {
+    let parsed_req = serde_json::from_slice::<BootstrapRequest>(&bytes);
+    drop(bytes);
+    let Ok(req) = parsed_req else {
         return error_response(&AuthoringError::new(
             "invalid-input",
             "bootstrap request must be a closed JSON object with bootstrap_code",
@@ -431,7 +433,9 @@ async fn handle_draft(
             format!("request body exceeds maximum {MAX_DRAFT_HTTP_BODY_BYTES} bytes"),
         ));
     };
-    let Ok(req) = serde_json::from_slice::<DraftRequest>(&bytes) else {
+    let parsed_req = serde_json::from_slice::<DraftRequest>(&bytes);
+    drop(bytes);
+    let Ok(req) = parsed_req else {
         return error_response(&AuthoringError::new(
             "invalid-input",
             "draft request must be a closed JSON object",
@@ -551,12 +555,12 @@ fn status_for_error(code: &str) -> (StatusCode, bool) {
 }
 
 fn error_response(error: &AuthoringError) -> Response {
-    let code = error.code();
+    let code = error.code;
     let (status, retryable) = status_for_error(code);
     let body = json!({
         "type": format!("{AUTHORING_PROBLEMS}{code}"),
         "status": status.as_u16(),
-        "detail": error.detail(),
+        "detail": &error.detail,
         "code": code,
         "retryable": retryable,
     });

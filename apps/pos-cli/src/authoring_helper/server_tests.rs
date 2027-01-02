@@ -19,7 +19,7 @@ use axum::{
 use serde_json::{json, Value as JsonValue};
 
 use super::{
-    config::{parse_provider_secrets, HostedDisclosureAck, ProviderSecrets},
+    config::{parse_provider_secrets, ProviderSecrets},
     gateway_client::ReadOnlyGatewayClient,
     handle_cli,
     server::{
@@ -226,13 +226,13 @@ fn hosted_secrets(cap: u64) -> TestResult<ProviderSecrets> {
     Ok(parse_provider_secrets(toml.as_bytes())?)
 }
 
-fn valid_ack() -> HostedDisclosureAck {
-    HostedDisclosureAck {
-        vendor_id: "example-vendor".to_owned(),
-        endpoint_origin: "https://api.example.invalid".to_owned(),
-        model_id: "example-model".to_owned(),
-        vendor_terms_digest: VALID_DIGEST.to_owned(),
-    }
+fn valid_ack() -> JsonValue {
+    json!({
+        "vendor_id": "example-vendor",
+        "endpoint_origin": "https://api.example.invalid",
+        "model_id": "example-model",
+        "vendor_terms_digest": VALID_DIGEST,
+    })
 }
 
 async fn send_router(app: &Router, req: Request) -> TestResult<(StatusCode, JsonValue)> {

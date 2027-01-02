@@ -151,7 +151,7 @@ impl LoopbackCompletionTransport {
         let envelope_cap = MAX_MODEL_OUTPUT_BYTES.saturating_add(16_384);
         let bytes = timeout(
             COMPLETION_TIMEOUT,
-            to_bytes(response.into_body(), envelope_cap),
+            to_bytes(Body::new(response.into_body()), envelope_cap),
         )
         .await
         .map_err(|_| {
