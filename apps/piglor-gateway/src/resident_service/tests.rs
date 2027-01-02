@@ -19,8 +19,8 @@ use axum::{
 };
 use piglor_ledger::LedgerView;
 use pos_core::{
-    EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, PersonKeyColumnV1, PersonKeyRefV1,
+    local_erasure_request_v1, EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1,
+    EventId, GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, PersonKeyColumnV1, PersonKeyRefV1,
     PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1, PersonTickRefV1,
     PersonTickRowRefV1, PersonTickTableV1, ResidentDestructionReasonV1, ResidentEndCauseV1,
     ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentHolderV1,
@@ -922,18 +922,20 @@ fn unlogged(
     number: u8,
     person: EntityId,
     class: ResidentErasureClassV1,
-) -> ResidentStoredErasureV1 {
-    ResidentStoredErasureV1 {
+) -> TestResult<ResidentStoredErasureV1> {
+    let erasure_id = Ulid::from_bytes([number; 16]);
+    // The key file takes an entry only under the request of its erasure.
+    Ok(ResidentStoredErasureV1 {
         identity: ResidentErasureIdentityV1 {
-            request: ErasureReferenceV1::from_digest([number; 32]),
-            erasure_id: Ulid::from_bytes([number; 16]),
+            request: local_erasure_request_v1(erasure_id)?,
+            erasure_id,
             person,
             class,
         },
         time: None,
         receipt: false,
         logged: false,
-    }
+    })
 }
 
 /// What a store with these keys and erasures would say.
@@ -956,15 +958,15 @@ fn facts_of(
     }
 }
 
-/// The requests that the key file's log tells of, one per entry, in order.
-fn logged_requests(host: &Host) -> TestResult<Vec<u8>> {
+/// The erasures that the key file's log tells of, one per entry, in order.
+fn logged_erasures(host: &Host) -> TestResult<Vec<u8>> {
     Ok(host
         .key_file()?
         .shared
         .log
         .iter()
         .filter_map(|entry| match entry.deletion {
-            ResidentDeletionV1::Erasure { request_digest, .. } => Some(request_digest.digest()[0]),
+            ResidentDeletionV1::Erasure { erasure_id, .. } => Some(erasure_id.to_bytes()[0]),
             _ => None,
         })
         .collect())
@@ -993,42 +995,44 @@ async fn only_an_erasure_that_takes_no_key_is_logged_without_one() -> TestResult
     let (person, other) = (actor()?, other_actor()?);
 
     // The key step of this one takes the person's key and logs it.
-    let frozen_at = |number, micros| ResidentStoredErasureV1 {
-        time: Some(WallTime::from_micros(micros)),
-        ..unlogged(number, person, PrivateSubjectData)
+    let frozen_at = |number, micros| {
+        unlogged(number, person, PrivateSubjectData).map(|erasure| ResidentStoredErasureV1 {
+            time: Some(WallTime::from_micros(micros)),
+            ..erasure
+        })
     };
     let read = row.highest_time_read.as_micros();
-    let taking = facts_of(vec![row], vec![frozen_at(1, read + 1)]);
+    let taking = facts_of(vec![row], vec![frozen_at(1, read + 1)?]);
     keys.log_keyless(&taking);
-    assert_eq!(logged_requests(&host)?, Vec::<u8>::new());
+    assert_eq!(logged_erasures(&host)?, Vec::<u8>::new());
 
     // These take no key: another class, another person, a key that is gone.
     let told = ResidentStoredErasureV1 {
         logged: true,
-        ..unlogged(5, person, ConsentedSharedData)
+        ..unlogged(5, person, ConsentedSharedData)?
     };
     let without = facts_of(
         vec![row],
         vec![
-            unlogged(2, person, ConsentedSharedData),
-            unlogged(3, other, PrivateSubjectData),
+            unlogged(2, person, ConsentedSharedData)?,
+            unlogged(3, other, PrivateSubjectData)?,
             told,
         ],
     );
     keys.log_keyless(&without);
-    let gone = facts_of(vec![destroyed], vec![frozen_at(4, read + 1)]);
+    let gone = facts_of(vec![destroyed], vec![frozen_at(4, read + 1)?]);
     keys.log_keyless(&gone);
     // A key assigned after an erasure froze is not one that it takes.
-    let later = facts_of(vec![row], vec![frozen_at(6, read)]);
+    let later = facts_of(vec![row], vec![frozen_at(6, read)?]);
     keys.log_keyless(&later);
-    assert_eq!(logged_requests(&host)?, [2, 3, 4, 6]);
+    assert_eq!(logged_erasures(&host)?, [2, 3, 4, 6]);
 
     // What the log tells of already is not written again.
     let status = host.paths().status_file;
     fs::write(&status, "kept")?;
     keys.log_keyless(&without);
     assert!(status.exists());
-    assert_eq!(logged_requests(&host)?, [2, 3, 4, 6]);
+    assert_eq!(logged_erasures(&host)?, [2, 3, 4, 6]);
     Ok(())
 }
 
@@ -1050,7 +1054,7 @@ async fn a_frozen_erasure_is_logged_without_waiting_for_a_tick() -> TestResult {
     let stopped = {
         host.status_with("New erasure requests: accepted").await?;
         serving.erase("consented-shared-data").await?;
-        eventually!("no entry was written", !logged_requests(&host)?.is_empty());
+        eventually!("no entry was written", !logged_erasures(&host)?.is_empty());
         serving.stop().await
     };
     stopped?;
@@ -1077,11 +1081,11 @@ async fn a_full_log_is_not_asked_again_before_the_next_write() -> TestResult {
             2,
             actor()?,
             ResidentErasureClassV1::ConsentedSharedData,
-        )],
+        )?],
     );
 
     keys.log_keyless(&facts);
-    assert_eq!(logged_requests(&host)?, Vec::<u8>::new());
+    assert_eq!(logged_erasures(&host)?, Vec::<u8>::new());
     let status = host.paths().status_file;
     fs::write(&status, "kept")?;
     keys.log_keyless(&facts);
