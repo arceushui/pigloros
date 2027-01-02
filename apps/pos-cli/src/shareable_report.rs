@@ -87,11 +87,11 @@ pub(crate) fn handle_cli(args: &[String]) -> Result<(), Box<dyn std::error::Erro
 }
 
 fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let parsed = parse_export_args(args).map_err(format_err)?;
+    let parsed = parse_export_args(args).map_err(|err| format_err(&err))?;
     if parsed.mode == RunMode::Export
         && parsed.ack_external_copy.as_deref() != Some(EXTERNAL_COPY_DISCLOSURE)
     {
-        return Err(format_err(ReportError::new(
+        return Err(format_err(&ReportError::new(
             "external-copy-disclosure-required",
             format!(
                 "pass --ack-external-copy {EXTERNAL_COPY_DISCLOSURE} after reviewing redaction preview"
@@ -108,7 +108,7 @@ fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             &parsed.preview,
             parsed.replay.as_deref(),
         ))
-        .map_err(format_err)?;
+        .map_err(|err| format_err(&err))?;
 
     let redact_opts = RedactOptions {
         include_option_keys: parsed.include_option_keys,
@@ -126,7 +126,7 @@ fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let out_path = parsed.out.as_deref().ok_or_else(|| {
-        format_err(ReportError::new(
+        format_err(&ReportError::new(
             "missing-out-path",
             "--out <path> is required unless --dry-run-preview is set",
         ))
@@ -138,12 +138,12 @@ fn handle_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         parsed.include_viewer,
         redact_opts,
     )
-    .map_err(format_err)?;
+    .map_err(|err| format_err(&err))?;
     writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&summary)?)?;
     Ok(())
 }
 
-fn format_err(err: ReportError) -> Box<dyn std::error::Error> {
+fn format_err(err: &ReportError) -> Box<dyn std::error::Error> {
     format!("{}: {}", err.code, err.detail).into()
 }
 
