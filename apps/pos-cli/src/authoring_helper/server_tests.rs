@@ -297,6 +297,17 @@ fn clock_tokens_and_private_token_file_invariants() -> TestResult {
     let bad_dir = tempfile::tempdir()?;
     std::fs::set_permissions(bad_dir.path(), std::fs::Permissions::from_mode(0o755))?;
     assert!(write_private_token_file(&bad_dir.path().join("t"), &t1).is_err());
+
+    // Hard-linked file (st_nlink > 1) fails closed.
+    let linked_path = dir.path().join("linked.token");
+    std::fs::hard_link(&token_path, &linked_path)?;
+    assert!(write_private_token_file(&token_path, &t1).is_err());
+
+    // Pre-existing file with wider mode (!= 0600) fails closed.
+    let wide_path = dir.path().join("wide.token");
+    std::fs::write(&wide_path, b"old")?;
+    std::fs::set_permissions(&wide_path, std::fs::Permissions::from_mode(0o644))?;
+    assert!(write_private_token_file(&wide_path, &t1).is_err());
     Ok(())
 }
 
@@ -358,8 +369,10 @@ async fn gateway_client_and_loopback_transport_enforce_boundaries() -> TestResul
         .await
         .is_err());
 
-    // Raw JSON extraction and oversized rejection.
+    // Raw JSON extraction and exact/oversized boundary checks.
     assert!(extract_completion_response(b"{\"ok\":true}").is_ok());
+    let exact_raw = vec![b'x'; MAX_MODEL_OUTPUT_BYTES];
+    assert!(extract_completion_response(&exact_raw).is_ok());
     let huge = vec![b'x'; MAX_MODEL_OUTPUT_BYTES + 1];
     assert_eq!(
         extract_completion_response(&huge).err().map(|e| e.code()),
@@ -649,32 +662,82 @@ async fn hosted_disconnect_keeps_reservation_and_triggers_429() -> TestResult {
 }
 
 #[test]
-fn cli_serve_and_web_reject_missing_or_invalid_flags() {
+fn cli_serve_and_web_reject_missing_or_invalid_flags() -> TestResult {
     for bad in [
         vec!["serve"],
         vec!["serve", "--unknown"],
         vec!["serve", "--gateway", "not-an-addr"],
         vec!["serve", "--gateway", "127.0.0.1:8080", "--port", "bad"],
-        vec![
-            "serve",
-            "--gateway",
-            "127.0.0.1:8080",
-            "--actor",
-            "not-a-ulid",
-            "--config",
-            "c.toml",
-            "--ledger-dir",
-            "/tmp",
-        ],
     ] {
         let args: Vec<String> = bad.into_iter().map(str::to_owned).collect();
         assert!(handle_cli(&args).is_err());
     }
+    let bad_actor_cli: Vec<String> = [
+        "serve",
+        "--gateway",
+        "127.0.0.1:8080",
+        "--actor",
+        "not-a-ulid",
+        "--config",
+        "c.toml",
+        "--ledger-dir",
+        "/tmp",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let serve_err = handle_cli(&bad_actor_cli)
+        .err()
+        .ok_or("expected serve error")?;
+    assert!(
+        serve_err.to_string().contains("canonical uppercase ULID"),
+        "{serve_err}"
+    );
+
     let bad_web: Vec<String> = ["deploy/web/client", "--authoring-helper", "8.8.8.8:9090"]
         .into_iter()
         .map(str::to_owned)
         .collect();
     assert!(crate::web::handle_web(&bad_web).is_err());
+
+    let default_args = vec!["deploy/web/client".to_owned()];
+    let (folder, opts) = crate::web::parse_serve_options(&default_args)?;
+    assert_eq!(folder, std::path::Path::new("deploy/web/client"));
+    assert_eq!(opts.port, 8081);
+    assert_eq!(opts.gateway, "127.0.0.1:8080".parse::<SocketAddr>()?);
+    assert!(opts.authoring_helper.is_none());
+
+    let custom_args: Vec<String> = [
+        "deploy/web/client",
+        "--port",
+        "9000",
+        "--gateway",
+        "127.0.0.1:9001",
+        "--authoring-helper",
+        "127.0.0.1:9002",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let (_, custom) = crate::web::parse_serve_options(&custom_args)?;
+    assert_eq!(custom.port, 9000);
+    assert_eq!(custom.gateway, "127.0.0.1:9001".parse::<SocketAddr>()?);
+    assert_eq!(
+        custom.authoring_helper,
+        Some("127.0.0.1:9002".parse::<SocketAddr>()?)
+    );
+
+    let bad_gw: Vec<String> = ["deploy/web/client", "--gateway", "8.8.8.8:8080"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(crate::web::parse_serve_options(&bad_gw).is_err());
+    let bad_port: Vec<String> = ["deploy/web/client", "--port", "nope"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(crate::web::parse_serve_options(&bad_port).is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -833,7 +896,9 @@ fn server_helpers_date_ulid_authority_constant_time_and_status_codes() -> TestRe
     assert_eq!(today.len(), 10);
     assert!(today.starts_with("202"));
     assert_eq!(super::server::unix_days_to_iso_date(0), "1970-01-01");
+    assert_eq!(super::server::unix_days_to_iso_date(59), "1970-03-01");
     assert_eq!(super::server::unix_days_to_iso_date(10_957), "2000-01-01");
+    assert_eq!(super::server::unix_days_to_iso_date(11_016), "2000-02-29");
     assert_eq!(super::server::unix_days_to_iso_date(19_782), "2024-02-29");
     assert_eq!(super::server::unix_days_to_iso_date(19_783), "2024-03-01");
     assert_eq!(super::server::unix_days_to_iso_date(20_820), "2027-01-02");
@@ -846,11 +911,15 @@ fn server_helpers_date_ulid_authority_constant_time_and_status_codes() -> TestRe
     // is_canonical_ulid
     assert!(super::server::is_canonical_ulid(SAMPLE_ACTOR));
     assert!(!super::server::is_canonical_ulid(
-        "01jc0gatewayw90actor00001"
+        "81JC0GATEWAYF1XTVREACT0R00"
     ));
     assert!(!super::server::is_canonical_ulid(
-        "01JC0GATEWAYW90ACTOR0000I"
+        "01JC0GATEWAYF1XTVREACT0R0I"
     ));
+    assert!(!super::server::is_canonical_ulid(
+        "01jc0gatewayf1xtvreact0r00"
+    ));
+    assert!(!super::server::is_canonical_ulid("01234"));
     assert!(!super::server::is_canonical_ulid("short"));
 
     // is_loopback_authority
@@ -934,11 +1003,16 @@ async fn gateway_client_error_paths_and_context_summary() -> TestResult {
         return Err("expected HostedHttp active provider".into());
     }
 
-    // Mock failing Gateway HTTP statuses (403, 500, invalid JSON).
-    for (status, body) in [
-        (StatusCode::FORBIDDEN, "{}"),
-        (StatusCode::INTERNAL_SERVER_ERROR, "{}"),
-        (StatusCode::OK, "{not-json"),
+    // Mock failing Gateway HTTP statuses (401, 403, 500, invalid JSON) with exact codes.
+    for (status, body, expected_code) in [
+        (StatusCode::UNAUTHORIZED, "{}", "unauthorized"),
+        (StatusCode::FORBIDDEN, "{}", "unauthorized"),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            "gateway-unavailable",
+        ),
+        (StatusCode::OK, "{not-json", "gateway-invalid-response"),
     ] {
         let app = axum::Router::new().route(
             "/v1/session",
@@ -950,7 +1024,47 @@ async fn gateway_client_error_paths_and_context_summary() -> TestResult {
             drop(axum::serve(listener, app).await);
         });
         let c = ReadOnlyGatewayClient::new(addr)?;
-        assert!(c.fetch_snapshot(SAMPLE_ACTOR).await.is_err());
+        assert_eq!(
+            c.fetch_snapshot(SAMPLE_ACTOR).await.err().map(|e| e.code()),
+            Some(expected_code)
+        );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn origin_guard_rejects_duplicate_origin_and_sec_fetch_site_headers() -> TestResult {
+    let dir = private_dir()?;
+    let gw_addr = spawn_mock_gateway("local", "denied").await?;
+    let state = Arc::new(AuthoringServerState::new(
+        SAMPLE_ACTOR.to_owned(),
+        hosted_secrets(100_000)?,
+        ReadOnlyGatewayClient::new(gw_addr)?,
+        SpendLedger::new(dir.path()),
+        MockTransport::ok(valid_nl_draft_bytes()?, Some(1), Some(1)),
+        Arc::new(FixedClock("2027-01-02")),
+        "b-dup".to_owned(),
+        "h-dup".to_owned(),
+    ));
+    let app = authoring_router(state);
+
+    let dup_origin = Request::builder()
+        .method(Method::GET)
+        .uri("/authoring/session")
+        .header(header::ORIGIN, "http://localhost:8081")
+        .header(header::ORIGIN, "http://localhost:8081")
+        .body(Body::empty())?;
+    assert_eq!(
+        send_router(&app, dup_origin).await?.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let dup_fetch = Request::builder()
+        .method(Method::GET)
+        .uri("/authoring/session")
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::empty())?;
+    assert_eq!(send_router(&app, dup_fetch).await?.0, StatusCode::FORBIDDEN);
     Ok(())
 }
