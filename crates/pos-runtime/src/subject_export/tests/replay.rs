@@ -11,18 +11,15 @@ use pos_state::ProjectionRegistry;
 
 use super::*;
 use crate::subject_export::replay_records::{
-    decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
-    decode_export_seal_v1, encode_export_claim_v2, encode_export_manifest_v2,
-    encode_export_replay_records_v1, encode_export_seal_v1, evaluate_export_manifest_v2,
-    export_manifest_digest_v2, export_manifest_signature_payload_v1, export_record_digest_v1,
-    export_replay_records_claim_input_v1, export_replay_records_ref_v1, ExportClaimV2,
-    ExportExpectedFormV1, ExportManifestMemberV2, ExportManifestV2, ExportReplayEntryV1,
-    ExportReplayRecordsV1, ExportReplayReducersV1, ExportReplayReleaseV1, ExportReplaySharedV1,
-    ExportSealResultV1, ExportSealV1, ExportSkipReasonV1, ExportSkippedTimelineV1,
-    ExportTrustContinuityV1, EXPORT_REPLAY_LICENCE_V1, EXPORT_REPLAY_TIME_LIMIT_V1,
-    MAX_EXPORT_PLUGIN_VERSIONS_V1, MAX_EXPORT_REPLAY_MANIFEST_BYTES_V1,
-    MAX_EXPORT_REPLAY_READ_BYTES_V1, MAX_EXPORT_REPLAY_RECORDS_BYTES_V1,
-    MAX_EXPORT_SEALED_DATA_MEMBERS_V1, MAX_EXPORT_SEAL_BYTES_V1,
+    decode_export_replay_records_v1, decode_export_seal_v1, encode_export_replay_records_v1,
+    encode_export_seal_v1, export_manifest_signature_payload_v1, export_record_digest_v1,
+    export_replay_records_claim_input_v1, export_replay_records_ref_v1, ExportExpectedFormV1,
+    ExportReplayEntryV1, ExportReplayRecordsV1, ExportReplayReducersV1, ExportReplayReleaseV1,
+    ExportReplaySharedV1, ExportSealResultV1, ExportSealV1, ExportSkipReasonV1,
+    ExportSkippedTimelineV1, ExportTrustContinuityV1, EXPORT_REPLAY_LICENCE_V1,
+    EXPORT_REPLAY_TIME_LIMIT_V1, MAX_EXPORT_PLUGIN_VERSIONS_V1,
+    MAX_EXPORT_REPLAY_MANIFEST_BYTES_V1, MAX_EXPORT_REPLAY_READ_BYTES_V1,
+    MAX_EXPORT_REPLAY_RECORDS_BYTES_V1, MAX_EXPORT_SEAL_BYTES_V1,
 };
 
 /// The seed of the export key of the signature vector.
@@ -30,19 +27,11 @@ const SEED: [u8; 32] = [11; 32];
 
 const SEAL_ID: [u8; 16] = [0x52; 16];
 
-fn sealed_claim() -> ExportClaimV2 {
-    ExportClaimV2 {
-        claim: claim_fixture(),
+fn sealed_claim() -> ExportClaimV3 {
+    ExportClaimV3 {
         seal_id: Some(SEAL_ID),
+        ..claim_fixture()
     }
-}
-
-fn encode_sealed(claim: &ExportClaimV2) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    encode_export_claim_v2(claim, &is_results_root)
-}
-
-fn decode_sealed(bytes: &[u8]) -> Result<ExportClaimV2, SubjectExportErrorV1> {
-    decode_export_claim_v2(bytes, &is_results_root)
 }
 
 const fn continuity() -> ExportTrustContinuityV1 {
@@ -132,17 +121,17 @@ const fn erased_records() -> ExportReplayRecordsV1 {
     }
 }
 
-fn manifest_v2(
-    view: ExportManifestV1,
+fn sealed_manifest(
+    view: ExportManifestV3,
     records: &[Option<&[u8]>],
-    member: &str,
-) -> ExportManifestV2 {
+    replay: &str,
+) -> ExportManifestV3 {
     let members = view
         .members
         .iter()
         .enumerate()
-        .map(|(index, row)| ExportManifestMemberV2 {
-            row: *row,
+        .map(|(index, listed)| ExportManifestMemberV3 {
+            row: listed.row,
             record_digest: records
                 .get(index)
                 .copied()
@@ -150,31 +139,31 @@ fn manifest_v2(
                 .map(export_record_digest_v1),
         })
         .collect();
-    ExportManifestV2 {
-        export_id: view.export_id,
-        principal_id: view.principal_id,
-        actor_entity_id: view.actor_entity_id,
-        include: view.include,
-        produced_under: view.produced_under,
+    ExportManifestV3 {
         members,
-        replay_records: Some(content_of(member)),
+        replay_records: Some(content_of(replay)),
+        ..view
     }
 }
 
-fn members_manifest() -> ExportManifestV2 {
-    let records: [Option<&[u8]>; 2] = [Some(b"record-one"), Some(b"record-two")];
-    manifest_v2(full_manifest(), &records, "exp1-records")
+fn members_manifest() -> ExportManifestV3 {
+    let records: [Option<&[u8]>; 3] = [
+        Some(b"record-one"),
+        Some(b"record-one"),
+        Some(b"record-two"),
+    ];
+    sealed_manifest(full_manifest(), &records, "exp1-records")
 }
 
-fn ensemble_manifest_v2() -> ExportManifestV2 {
-    let records: [Option<&[u8]>; 1] = [Some(b"record-one")];
-    manifest_v2(ensemble_manifest(), &records, "exp1-erased")
+fn sealed_ensemble_manifest() -> ExportManifestV3 {
+    let records: [Option<&[u8]>; 2] = [Some(b"record-one"), Some(b"record-one")];
+    sealed_manifest(ensemble_manifest(), &records, "exp1-erased")
 }
 
 pub(super) fn check_claim(record: &Record) {
     let bytes = unhex(&record.bytes);
-    assert_eq!(ok(encode_sealed(&sealed_claim())), bytes);
-    assert_eq!(ok(decode_sealed(&bytes)), sealed_claim());
+    assert_eq!(ok(encode_claim(&sealed_claim())), bytes);
+    assert_eq!(ok(decode_claim(&bytes)), sealed_claim());
     assert_eq!(hex(&export_member_digest_v1(&bytes)), record.digest);
 }
 
@@ -202,23 +191,12 @@ pub(super) fn check_erased_records(record: &Record) {
     check_replay_records(record, &erased_records());
 }
 
-fn check_manifest_v2(record: &Record, manifest: &ExportManifestV2) {
-    let bytes = unhex(&record.bytes);
-    assert_eq!(ok(encode_export_manifest_v2(manifest)), bytes);
-    assert_eq!(&ok(decode_export_manifest_v2(&bytes)), manifest);
-    assert_eq!(hex(&export_member_digest_v1(&bytes)), record.digest);
-    let manifest_digest = hex(&export_manifest_digest_v2(&bytes));
-    assert_eq!(Some(manifest_digest), record.manifest_digest);
-    let manifest_ref = hex(&export_manifest_ref_v1(manifest.export_id));
-    assert_eq!(Some(manifest_ref), record.member_ref);
-}
-
 pub(super) fn check_members_manifest(record: &Record) {
-    check_manifest_v2(record, &members_manifest());
+    check_manifest(record, &members_manifest());
 }
 
 pub(super) fn check_ensemble_manifest(record: &Record) {
-    check_manifest_v2(record, &ensemble_manifest_v2());
+    check_manifest(record, &sealed_ensemble_manifest());
 }
 
 /// `BLAKE3` of the input domain and the CBOR of the three inputs.
@@ -228,7 +206,7 @@ fn input_digest(seed: u8, event_count: u64, member_digest: u8) -> [u8; 32] {
         Cbor::Integer(event_count.into()),
         Cbor::Bytes(vec![member_digest; 32]),
     ]);
-    let domain = b"PiglorOS.GatewayExportReplayInput.v1\0";
+    let domain = b"PiglorOS.GatewayExportReplayInput.v2\0";
     *blake3::hash(&[&domain[..], &items].concat()).as_bytes()
 }
 
@@ -238,7 +216,7 @@ pub(super) fn check_replay_digests(digests: &Digests) {
         hex(&export_record_digest_v1(b"record-one")),
         digests.record_digest
     );
-    let manifest_digest = export_manifest_digest_v2(&bytes_of("exm2-members"));
+    let manifest_digest = export_manifest_digest_v3(&bytes_of("exm3-sealed-members"));
     let payload = export_manifest_signature_payload_v1(manifest_digest);
     assert_eq!(hex(payload.as_slice()), digests.manifest_signature_payload);
 
@@ -277,9 +255,9 @@ pub(super) fn check_replay_digests(digests: &Digests) {
 #[test]
 fn every_replay_record_is_closed() {
     assert_closed(
-        &bytes_of("exq2-claim"),
+        &bytes_of("exq3-sealed-claim"),
         MAX_EXPORT_CLAIM_BYTES_V1,
-        &|bytes| decode_sealed(bytes).map(|_| ()),
+        &|bytes| decode_claim(bytes).map(|_| ()),
     );
     assert_closed(&bytes_of("exv1-seal"), MAX_EXPORT_SEAL_BYTES_V1, &|bytes| {
         decode_export_seal_v1(bytes).map(|_| ())
@@ -291,38 +269,26 @@ fn every_replay_record_is_closed() {
             &|bytes| decode_export_replay_records_v1(bytes).map(|_| ()),
         );
     }
-    for name in ["exm2-members", "exm2-ensemble"] {
+    for name in ["exm3-sealed-members", "exm3-sealed-ensemble"] {
         assert_closed(&bytes_of(name), MAX_EXPORT_MANIFEST_BYTES_V1, &|bytes| {
-            decode_export_manifest_v2(bytes).map(|_| ())
+            decode_export_manifest_v3(bytes).map(|_| ())
         });
     }
-}
-
-#[test]
-fn the_replaced_claim_and_manifest_bytes_are_refused() {
-    let claim = decode_sealed(&bytes_of("exq1-claim"));
-    assert_eq!(claim.map(|_| ()), CORRUPT);
-    let claim = decode_claim(&bytes_of("exq2-claim"));
-    assert_eq!(claim.map(|_| ()), CORRUPT);
-    let manifest = decode_export_manifest_v2(&bytes_of("exm1-members"));
-    assert_eq!(manifest.map(|_| ()), CORRUPT);
-    let manifest = decode_export_manifest_v1(&bytes_of("exm2-members"));
-    assert_eq!(manifest.map(|_| ()), CORRUPT);
 }
 
 /// Each manifest row list that states the `EXP1` row anywhere but once, last.
 #[test]
 fn the_replay_records_row_is_single_and_last() {
-    let bytes = bytes_of("exm2-members");
+    let bytes = bytes_of("exm3-sealed-members");
     let manifest: Cbor = ok(ciborium::de::from_reader(bytes.as_slice()));
-    let rows = cbor_array(&cbor_array(&manifest)[8]).to_vec();
+    let rows = cbor_array(&cbor_array(&manifest)[13]).to_vec();
     let mut first = rows.clone();
     first.rotate_right(1);
     let mut twice = rows.clone();
     twice.extend(rows.last().cloned());
     for edited in [first, twice] {
-        let edited = with_field(&bytes, 8, Cbor::Array(edited));
-        let decoded = decode_export_manifest_v2(&edited);
+        let edited = with_field(&bytes, 13, Cbor::Array(edited));
+        let decoded = decode_export_manifest_v3(&edited);
         assert_eq!(decoded.map(|_| ()), CORRUPT);
     }
 }
@@ -348,15 +314,15 @@ fn an_unknown_skip_reason_or_disclosure_is_corrupt() {
 }
 
 #[test]
-fn the_offline_evaluator_reproduces_every_exm2_claim() {
+fn the_offline_evaluator_reproduces_every_sealed_claim() {
     let corpus = corpus();
     for (name, fixture) in [
-        ("exm2-members", members_manifest()),
-        ("exm2-ensemble", ensemble_manifest_v2()),
+        ("exm3-sealed-members", members_manifest()),
+        ("exm3-sealed-ensemble", sealed_ensemble_manifest()),
     ] {
         let manifest: Cbor = ok(ciborium::de::from_reader(bytes_of(name).as_slice()));
         let fields = cbor_array(&manifest);
-        let rows: Vec<RawRow> = cbor_array(&fields[8])
+        let rows: Vec<RawRow> = cbor_array(&fields[13])
             .iter()
             .map(|value| raw_row(value, &corpus.digests))
             .collect();
@@ -375,10 +341,10 @@ fn the_offline_evaluator_reproduces_every_exm2_claim() {
         ));
         assert_eq!(
             export_claim_code_v1(evaluation.replay_claim()),
-            cbor_uint(&fields[7])
+            cbor_uint(&fields[12])
         );
         let stated: Vec<(u64, u64)> = rows.iter().map(|row| (row.state, row.claim)).collect();
-        let evaluated: Vec<(u64, u64)> = ok(evaluate_export_manifest_v2(&fixture))
+        let evaluated: Vec<(u64, u64)> = ok(evaluate_export_manifest_v3(&fixture))
             .members
             .iter()
             .map(|member| {
@@ -397,50 +363,34 @@ fn claim_of(
     revisions: u128,
     seal_id: Option<[u8; 16]>,
 ) -> Result<(), SubjectExportErrorV1> {
-    let claim = ExportClaimV1 {
+    let claim = ExportClaimV3 {
         timelines: many_timelines(timelines),
         revisions: many_revisions(revisions),
+        seal_id,
         ..claim_fixture()
     };
-    encode_sealed(&ExportClaimV2 { claim, seal_id }).map(|_| ())
+    encode_claim(&claim).map(|_| ())
 }
 
 #[test]
-fn a_claim_names_a_seal_only_with_events_and_room_for_exp1() {
-    let unsealed = ExportClaimV2 {
-        claim: claim_fixture(),
-        seal_id: None,
-    };
-    let bytes = ok(encode_sealed(&unsealed));
-    assert_eq!(ok(decode_sealed(&bytes)), unsealed);
+fn a_claim_names_a_seal_only_with_events() {
+    // Every volume keeps room for the `EXP1` member, sealed or not.
+    for seal_id in [Some(SEAL_ID), None] {
+        assert_eq!(claim_of(1_022, 0, seal_id), Ok(()));
+        assert_eq!(claim_of(1_022, 1, seal_id), INVALID);
+    }
 
-    assert_eq!(claim_of(1_022, 0, Some(SEAL_ID)), Ok(()));
-    assert_eq!(claim_of(1_022, 1, Some(SEAL_ID)), INVALID);
-    assert_eq!(claim_of(1_022, 1, None), Ok(()));
-
-    let revisions_only = ExportClaimV1 {
+    let revisions_only = ExportClaimV3 {
         include: ExportIncludeV1 {
             events: false,
             revisions: true,
             ensemble: false,
         },
         timelines: Vec::new(),
+        seal_id: Some(SEAL_ID),
         ..claim_fixture()
     };
-    let sealed = ExportClaimV2 {
-        claim: revisions_only,
-        seal_id: Some(SEAL_ID),
-    };
-    assert_eq!(encode_sealed(&sealed).map(|_| ()), INVALID);
-
-    let unordered = ExportClaimV2 {
-        claim: ExportClaimV1 {
-            produced_under_epochs: vec![nonzero(3), nonzero(1)],
-            ..claim_fixture()
-        },
-        seal_id: None,
-    };
-    assert_eq!(encode_sealed(&unordered).map(|_| ()), INVALID);
+    assert_eq!(encode_claim(&revisions_only).map(|_| ()), INVALID);
 }
 
 fn seal_with(edit: impl FnOnce(&mut ExportSealV1)) -> Result<(), SubjectExportErrorV1> {
@@ -574,26 +524,26 @@ fn replay_records_are_at_most_8_mib() {
     assert_eq!(sized(largest + 1).map(|_| ()), INVALID);
 }
 
-fn manifest_v2_with(edit: impl FnOnce(&mut ExportManifestV2)) -> Result<(), SubjectExportErrorV1> {
+fn sealed_with(edit: impl FnOnce(&mut ExportManifestV3)) -> Result<(), SubjectExportErrorV1> {
     let mut manifest = members_manifest();
     edit(&mut manifest);
-    encode_export_manifest_v2(&manifest).map(|_| ())
+    encode_export_manifest_v3(&manifest).map(|_| ())
 }
 
 #[test]
 fn only_a_timeline_with_bytes_in_a_sealed_export_has_a_record() {
     let digest = Some([0x55; 32]);
-    // Members 2 and 3 are a frozen Timeline and a revision.
-    for index in [2, 3] {
-        let refused = manifest_v2_with(|manifest| manifest.members[index].record_digest = digest);
+    // Members 3 and 4 are a frozen Timeline and a revision.
+    for index in [3, 4] {
+        let refused = sealed_with(|manifest| manifest.members[index].record_digest = digest);
         assert_eq!(refused, INVALID);
     }
-    let mut ensemble = ensemble_manifest_v2();
-    ensemble.members[2].record_digest = digest;
-    assert_eq!(encode_export_manifest_v2(&ensemble).map(|_| ()), INVALID);
+    let mut ensemble = sealed_ensemble_manifest();
+    ensemble.members[3].record_digest = digest;
+    assert_eq!(encode_export_manifest_v3(&ensemble).map(|_| ()), INVALID);
 
     assert_eq!(
-        manifest_v2_with(|manifest| manifest.replay_records = None),
+        sealed_with(|manifest| manifest.replay_records = None),
         INVALID
     );
     let mut unsealed = members_manifest();
@@ -601,15 +551,15 @@ fn only_a_timeline_with_bytes_in_a_sealed_export_has_a_record() {
     for member in &mut unsealed.members {
         member.record_digest = None;
     }
-    let bytes = ok(encode_export_manifest_v2(&unsealed));
-    assert_eq!(ok(decode_export_manifest_v2(&bytes)), unsealed);
-    assert_eq!(ok(evaluate_export_manifest_v2(&unsealed)).members.len(), 5);
+    let bytes = ok(encode_export_manifest_v3(&unsealed));
+    assert_eq!(ok(decode_export_manifest_v3(&bytes)), unsealed);
+    assert_eq!(ok(evaluate_export_manifest_v3(&unsealed)).members.len(), 6);
 }
 
 #[test]
 fn the_exp1_member_needs_events_and_is_at_most_8_mib() {
     let sized = |byte_size| {
-        manifest_v2_with(|manifest| {
+        sealed_with(|manifest| {
             manifest.replay_records = Some(ExportMemberContentV1 {
                 digest: [0; 32],
                 byte_size,
@@ -620,17 +570,17 @@ fn the_exp1_member_needs_events_and_is_at_most_8_mib() {
     assert_eq!(sized(largest), Ok(()));
     assert_eq!(sized(largest + 1), INVALID);
 
-    let without_events = manifest_v2_with(|manifest| {
+    let without_events = sealed_with(|manifest| {
         manifest.include = ExportIncludeV1 {
             events: false,
             revisions: true,
             ensemble: false,
         };
-        manifest.members.drain(..3);
+        manifest.members.drain(..4);
     });
     assert_eq!(without_events, INVALID);
 
-    let none = manifest_v2_with(|manifest| {
+    let none = sealed_with(|manifest| {
         manifest.include = ExportIncludeV1 {
             events: false,
             revisions: false,
@@ -641,15 +591,15 @@ fn the_exp1_member_needs_events_and_is_at_most_8_mib() {
 }
 
 /// `count` readable Timeline members, each with a record.
-fn recorded_members(count: u128) -> Vec<ExportManifestMemberV2> {
+fn recorded_members(count: u128) -> Vec<ExportManifestMemberV3> {
     let content = ExportMemberContentV1 {
         digest: [0xff; 32],
         byte_size: cbor::length(MAX_EXPORT_MEMBER_BYTES_V1),
     };
     (1..=count)
-        .map(|index| ExportManifestMemberV2 {
+        .map(|index| ExportManifestMemberV3 {
             row: row(
-                ExportDataSourceV1::Timeline(TimelineId::from_ulid(Ulid::from(index))),
+                ExportDataSourceV1::Timeline(TimelineId::from_ulid(Ulid::from(index)), 1),
                 SubjectExportMemberFactV1::TimelineReadable,
                 Some(content),
             ),
@@ -659,28 +609,20 @@ fn recorded_members(count: u128) -> Vec<ExportManifestMemberV2> {
 }
 
 #[test]
-fn a_sealed_manifest_keeps_one_member_row_for_exp1() {
-    let sealed = |count| manifest_v2_with(|manifest| manifest.members = recorded_members(count));
+fn a_manifest_keeps_one_member_row_for_exp1() {
+    let sealed = |count| sealed_with(|manifest| manifest.members = recorded_members(count));
     assert_eq!(sealed(1_022), Ok(()));
     assert_eq!(sealed(1_023), INVALID);
-    let unsealed = manifest_v2_with(|manifest| {
-        manifest.replay_records = None;
-        manifest.members = recorded_members(1_023);
-        for member in &mut manifest.members {
-            member.record_digest = None;
-        }
-    });
-    assert_eq!(unsealed, Ok(()));
 }
 
-/// The largest legal sealed `EXM2`, about 147 KB, stays under 256 KiB.
+/// The largest legal sealed `EXM3`, about 147 KB, stays under 256 KiB.
 #[test]
 fn the_largest_sealed_manifest_round_trips() {
     let profile = ok(GatewayModeProfileRefV1::try_new(
         &"a".repeat(64),
         [0xff; 32],
     ));
-    let manifest = ExportManifestV2 {
+    let manifest = ExportManifestV3 {
         produced_under: largest_epochs()
             .into_iter()
             .map(|epoch| GatewayModeBindingRecordV1::new(profile.clone(), epoch))
@@ -692,14 +634,14 @@ fn the_largest_sealed_manifest_round_trips() {
         }),
         ..members_manifest()
     };
-    let bytes = ok(encode_export_manifest_v2(&manifest));
+    let bytes = ok(encode_export_manifest_v3(&manifest));
     assert!(bytes.len() > 140_000, "{}", bytes.len());
     assert!(
         bytes.len() <= MAX_EXPORT_MANIFEST_BYTES_V1,
         "{}",
         bytes.len()
     );
-    assert_eq!(ok(decode_export_manifest_v2(&bytes)), manifest);
+    assert_eq!(ok(decode_export_manifest_v3(&bytes)), manifest);
 }
 
 #[test]
@@ -711,7 +653,6 @@ fn the_replay_limits_have_their_values() {
     );
     assert_eq!(MAX_EXPORT_REPLAY_READ_BYTES_V1, 8_388_608);
     assert_eq!(EXPORT_REPLAY_TIME_LIMIT_V1.as_millis(), 1_000);
-    assert_eq!(MAX_EXPORT_SEALED_DATA_MEMBERS_V1, 1_022);
     assert_eq!(MAX_EXPORT_SEAL_BYTES_V1, 4_194_304);
     assert_eq!(MAX_EXPORT_REPLAY_RECORDS_BYTES_V1, 8_388_608);
     assert_eq!(MAX_EXPORT_REPLAY_MANIFEST_BYTES_V1, 16_384);

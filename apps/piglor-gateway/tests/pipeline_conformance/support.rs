@@ -474,11 +474,11 @@ impl pos_core::FactualPrefixReadPortV1 for LostOutcomePort<'_> {
         self.0.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.0.factual_set_counts(timeline)
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.0.next_factual_segment(timeline)
     }
 
     fn fold_cursor(
@@ -569,11 +569,11 @@ impl pos_core::FactualPrefixReadPortV1 for FailingWritePort<'_> {
         self.0.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.0.factual_set_counts(timeline)
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.0.next_factual_segment(timeline)
     }
 
     fn fold_cursor(
@@ -671,11 +671,15 @@ impl pos_core::FactualPrefixReadPortV1 for RecordingPort {
         Ok(None)
     }
 
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         _: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        Ok(pos_core::RecordedSetCountsV1::default())
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        Ok(pos_core::FactualNextSegmentV1 {
+            open_counts: pos_core::RecordedSetCountsV1::default(),
+            binding: pos_core::FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     fn fold_cursor(

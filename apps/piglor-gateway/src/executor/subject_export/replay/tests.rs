@@ -1,27 +1,29 @@
 //! Export seals, `EXP1` and the manifest signature on a bound in-memory host.
 
 use pos_conformance::draft_execution_profile_bytes_v1;
-use std::{num::NonZeroU64, time::Duration};
+use std::time::Duration;
 
 use pos_core::{
-    subject_exports_timeline, ConsentAuthorityErrorV1, ExportSealErasureHostV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, Seq,
+    store::EventStore as _, subject_exports_timeline, CanonicalBytes, ConsentAuthorityErrorV1,
+    EventDraft, ExportSealErasureHostV1, Kind, Seq, TimelineMeta,
 };
 use pos_runtime::{
-    decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
-    encode_export_claim_v2, export_claim_entity_v1, export_manifest_digest_v2,
+    decode_export_claim_v3, decode_export_manifest_v3, decode_export_replay_records_v1,
+    encode_export_claim_v3, export_claim_entity_v1, export_manifest_digest_v3,
     export_manifest_signature_payload_v1, export_member_digest_v1, export_record_digest_v1,
-    subject_export_claim_key_v1, ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV2,
-    ExportExpectedFormV1, ExportManifestRowV1, ExportReplayRecordsV1, SubjectExportClassV1,
-    SubjectExportMemberFactV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    subject_export_claim_key_v1, ExportClaimV3, ExportExpectedFormV1, ExportReplayRecordsV1,
+    SubjectExportClassV1, SubjectExportMemberFactV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 
 use super::super::tests::{
     admit_export, append_export_event, claim_of, export_admission_of, export_host, export_ok,
     exports_events, fresh_export_commit, member_bytes_of, owned_root, raw_claim, read_export_page,
-    refusal_text, MustV1, EVENTS, PRINCIPAL,
+    refusal_text, seeded_export_host, MustV1, EVENTS, PRINCIPAL,
 };
-use super::super::{is_export_results_root, sign_export_page, AdmittedExportV1, ExportAdmissionV1};
+use super::super::{
+    is_export_results_root, pin_new_export, pins::ExportRowIdV1, sign_export_page,
+    AdmittedExportV1, ExportAdmissionV1, ExportCommitV1, ExportPinV1, NewExportV1,
+};
 use super::*;
 use crate::export_signer::serve_export_signer;
 
@@ -62,7 +64,7 @@ fn admitted(
 /// The seal the stored claim of the one export names.
 fn named_seal(host: &mut ErasureExecutionHostV1) -> Option<[u8; 16]> {
     let events = exports_events(host).must();
-    decode_export_claim_v2(events[0].payload.as_slice(), &is_export_results_root)
+    decode_export_claim_v3(events[0].payload.as_slice(), &is_export_results_root)
         .must()
         .seal_id
 }
@@ -126,9 +128,9 @@ fn a_sealed_export_lists_a_record_for_each_timeline_and_signs_them() {
     let manifest_bytes = export_ok(member_bytes_of(&mut host, actor, export.export_id, 0)).must();
     assert_eq!(
         page.manifest.digest,
-        export_manifest_digest_v2(&manifest_bytes)
+        export_manifest_digest_v3(&manifest_bytes)
     );
-    let manifest = decode_export_manifest_v2(&manifest_bytes).must();
+    let manifest = decode_export_manifest_v3(&manifest_bytes).must();
     let listed: Vec<_> = manifest
         .members
         .iter()
@@ -281,33 +283,289 @@ fn a_fork_folds_its_inherited_events() {
     assert_eq!(counted, Some((1, ExportExpectedFormV1::Plain)));
 }
 
+/// The pinned volume of `commit`, built to its end.
+fn built_new(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    admission: &ExportAdmissionV1,
+) -> NewExportV1 {
+    let pinned = pin_new_export(host, commit, admission, Instant::now());
+    let mut new = match export_ok(pinned).must() {
+        ExportPinV1::Build(new) => Some(*new),
+        ExportPinV1::Retried(_) => None,
+    }
+    .ok_or("a fresh request builds")
+    .must();
+    while !export_ok(new.build.step(host)).must() {
+        new.build.hash_parts();
+    }
+    new.build.hash_parts();
+    new
+}
+
+/// Fold every Timeline of `new` on this thread.
+fn folded_of(
+    host: &mut ErasureExecutionHostV1,
+    new: &mut NewExportV1,
+) -> ExportResult<FoldedExportV1> {
+    let mut fold = plan_export_fold(new)?;
+    loop {
+        let next = fold.next_timeline()?;
+        let Some(mut timeline) = next else { break };
+        loop {
+            let step = export_fold_step(host, &mut timeline, &fold.context())?;
+            fold.count(step);
+            match step.progress {
+                ExportFoldProgressV1::More => {}
+                ExportFoldProgressV1::Folded => {
+                    let ended = fold.ending(timeline).end()?;
+                    fold.add(ended);
+                    break;
+                }
+                ExportFoldProgressV1::Skipped(reason) => {
+                    fold.skip(timeline.timeline(), reason);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(fold.into_folded())
+}
+
+/// A host over another person's root, whose one Event is of `author`, and a
+/// Fork of it that `actor` owns.
+fn fork_of_anothers_root(
+    directory: &tempfile::TempDir,
+    (actor, other): (EntityId, EntityId),
+    author: EntityId,
+) -> (ErasureExecutionHostV1, TimelineId) {
+    seeded_export_host(directory, |store| {
+        let meta = TimelineMeta::root_owned("r", other);
+        let root = store.create_timeline_with_meta(meta).must().id();
+        let payload = CanonicalBytes::from_vec(vec![1]);
+        let draft = EventDraft::new(author, Kind::new("note"), payload);
+        store.append(root, &[draft]).must();
+        let at = Seq::from_u64(1);
+        let meta = TimelineMeta::forked_from_owned(root, at, "f", actor);
+        store.create_timeline_with_meta(meta).must().id()
+    })
+}
+
+/// Another person's ancestor hides a Fork that inherits only Events of the
+/// actor, so no row of its history is withheld.
 #[test]
-fn a_fork_of_an_unavailable_ancestor_has_no_result() {
+fn another_persons_ancestor_hides_a_fork_without_a_withheld_row() {
+    let directory = tempfile::tempdir().must();
+    let (actor, other) = (EntityId::new(), EntityId::new());
+    let (mut host, fork) = fork_of_anothers_root(&directory, (actor, other), actor);
+    host.assign_test_person_key(actor).must();
+    host.assign_test_person_key(other).must();
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let mut new = built_new(&mut host, &commit, &admission);
+    let folded = export_ok(folded_of(&mut host, &mut new)).must();
+    let results: Vec<_> = folded
+        .results
+        .iter()
+        .map(|result| (result.timeline_id, result.event_count, result.hidden))
+        .collect();
+    assert_eq!(
+        (results, folded.skipped),
+        (vec![(fork, 1, true)], Vec::new())
+    );
+}
+
+/// An ancestor the export leaves out hides its Fork, though the actor owns
+/// both.
+#[test]
+fn a_fork_of_a_left_out_timeline_is_hidden() {
     let actor = EntityId::new();
     let mut host = keyed_host(actor);
     let root = owned_root(&mut host, actor, 1);
     let fork = fork_at_head(&mut host, root);
-    let meta = host
-        .read_sender()
+    let mut admission = sealing(ExportLimitsV1::SERVED);
+    admission.excluded.host_roots.push(root);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let mut new = built_new(&mut host, &commit, &admission);
+    let folded = export_ok(folded_of(&mut host, &mut new)).must();
+    let results: Vec<_> = folded
+        .results
+        .iter()
+        .map(|result| (result.timeline_id, result.event_count, result.hidden))
+        .collect();
+    assert_eq!(
+        (results, folded.skipped),
+        (vec![(fork, 1, true)], Vec::new())
+    );
+}
+
+/// The ancestor is another person's root. While its key waits for its
+/// destruction at the pin, the store freezes the Fork with it, so the Fork's
+/// member is not read and has neither a result nor a skip.
+#[test]
+fn a_fork_of_an_ancestor_with_a_pending_key_is_a_frozen_member() {
+    for pending in [false, true] {
+        let directory = tempfile::tempdir().must();
+        let (actor, other) = (EntityId::new(), EntityId::new());
+        let (mut host, fork) = fork_of_anothers_root(&directory, (actor, other), other);
+        host.assign_test_person_key(actor).must();
+        host.assign_test_person_key(other).must();
+        if pending {
+            host.pend_test_person_key(other).must();
+        }
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let admission = sealing(ExportLimitsV1::SERVED);
+        let mut new = built_new(&mut host, &commit, &admission);
+        let folded = export_ok(folded_of(&mut host, &mut new)).must();
+        let frozen = new.build.members().iter().any(|member| {
+            member.row.source == ExportDataSourceV1::Timeline(fork, 1)
+                && member.row.fact == SubjectExportMemberFactV1::TimelineFrozen
+        });
+        // Another person's ancestor hides the Fork's history.
+        let results: Vec<_> = folded
+            .results
+            .iter()
+            .map(|result| (result.timeline_id, result.event_count, result.hidden))
+            .collect();
+        let expected = if pending {
+            Vec::new()
+        } else {
+            vec![(fork, 1, true)]
+        };
+        assert_eq!(
+            (frozen, results, folded.skipped),
+            (pending, expected, Vec::new())
+        );
+    }
+}
+
+/// A pinned ancestor row that is not readable gives its Fork no result. No
+/// store answers so beside a readable Fork, so the row is changed after the
+/// pin.
+#[test]
+fn a_fork_over_an_unreadable_pinned_ancestor_is_skipped() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let fork = fork_at_head(&mut host, root);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let mut new = built_new(&mut host, &commit, &admission);
+    new.build.freeze_pinned_row(ExportRowIdV1::Timeline(root));
+    let folded = export_ok(folded_of(&mut host, &mut new)).must();
+    let mut expected = [root, fork].map(|timeline_id| ExportSkippedTimelineV1 {
+        timeline_id,
+        reason: ExportSkipReasonV1::AncestorUnreadable,
+    });
+    expected.sort_by_key(|skipped| skipped.timeline_id);
+    assert_eq!(
+        (folded.results.len(), folded.skipped),
+        (0, expected.to_vec())
+    );
+}
+
+/// The volume that follows `previous`, sealed under `limits`.
+fn next_volume(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    (key, previous): (&str, EventId),
+    limits: ExportLimitsV1,
+) -> AdmittedExportV1 {
+    let commit = ExportCommitV1 {
+        continue_from: Some(previous),
+        ..fresh_export_commit(actor, key, EVENTS)
+    };
+    export_ok(admit_export(host, &commit, &sealing(limits))).must()
+}
+
+/// The Timelines, Event counts and forms of the records that `export`
+/// serves.
+fn recorded_of(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    export: &AdmittedExportV1,
+) -> Vec<(TimelineId, u64, ExportExpectedFormV1)> {
+    let page = export_ok(read_export_page(host, actor, export.export_id, None)).must();
+    records_of(host, actor, export, page.member_count - 1)
+        .entries
+        .iter()
+        .map(|entry| (entry.timeline_id, entry.event_count, entry.expected_form))
+        .collect()
+}
+
+fn root_at(host: &mut ErasureExecutionHostV1, actor: EntityId, id: u128, events: u8) -> TimelineId {
+    let root = host
+        .command_sender()
         .must()
-        .fork_ancestry(fork)
+        .create_owned_root_with_id(TimelineId::from_ulid(Ulid(id)), "t", actor)
         .must()
-        .remove(0);
-    let read = ExportMemberReadBackV1 {
-        meta,
-        events: Vec::new(),
+        .id();
+    for byte in 0..events {
+        append_export_event(host, root, actor, "note", vec![byte]);
+    }
+    root
+}
+
+/// A volume that holds no whole Timeline has no seal, and a Timeline that a
+/// volume cuts has no record.
+#[test]
+fn only_the_whole_timelines_of_a_volume_are_sealed() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    root_at(&mut host, actor, 1, 3);
+    let whole = root_at(&mut host, actor, 2, 1);
+    // Each Event is read as 69 bytes: two of them to a volume.
+    let limits = ExportLimitsV1 {
+        read_bytes: 138,
+        ..ExportLimitsV1::SERVED
     };
-    let scope = FoldScopeV1 {
-        actor,
-        reads: BTreeMap::new(),
-        unavailable: BTreeSet::from([root]),
+    let first = admitted(&mut host, actor, limits);
+    assert_eq!(first.claim.seal_id, None);
+    let second = next_volume(&mut host, actor, ("k-2", first.export_id), limits);
+    assert!(second.claim.seal_id.is_some());
+    assert_eq!(
+        recorded_of(&mut host, actor, &second),
+        [(whole, 1, ExportExpectedFormV1::Plain)]
+    );
+}
+
+/// A Timeline split inside one volume has one record.
+#[test]
+fn a_split_timeline_has_one_record() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 6);
+    let limits = ExportLimitsV1 {
+        part_read_bytes: 138,
+        ..ExportLimitsV1::SERVED
     };
-    let mut budget = ExportReadBudgetV1 {
-        deadline: Instant::now(),
-        remaining_read_bytes: 0,
+    let export = admitted(&mut host, actor, limits);
+    assert_eq!(export.claim.timelines[0].later_parts, [3, 5]);
+    assert_eq!(
+        recorded_of(&mut host, actor, &export),
+        [(root, 6, ExportExpectedFormV1::Plain)]
+    );
+}
+
+/// An ancestor that is in another volume is not hidden, and stays pinned when
+/// the volume leaves a later Timeline out.
+#[test]
+fn a_fork_of_a_timeline_of_an_earlier_volume_is_not_hidden() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = root_at(&mut host, actor, 1, 1);
+    let fork = fork_at_head(&mut host, root);
+    root_at(&mut host, actor, u128::MAX, 1);
+    let limits = ExportLimitsV1 {
+        data_members: 1,
+        ..ExportLimitsV1::SERVED
     };
-    let folded = export_ok(fold_timeline(&mut host, &scope, &read, &mut budget)).must();
-    assert_eq!(folded, Err(ExportSkipReasonV1::AncestorUnreadable));
+    let first = admitted(&mut host, actor, limits);
+    let second = next_volume(&mut host, actor, ("k-2", first.export_id), limits);
+    assert_eq!(
+        recorded_of(&mut host, actor, &second),
+        [(fork, 1, ExportExpectedFormV1::Plain)]
+    );
 }
 
 /// An erased seal leaves `EXP1` without shared inputs or records.
@@ -344,14 +602,14 @@ fn a_claim_that_names_an_absent_seal_fails_closed() {
     assert_eq!(refusal_text(read), "Internal");
 }
 
-fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1) -> EventId {
+fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV3) -> EventId {
     // An unsealed claim first, which opens the `exports` Timeline.
     raw_claim(host, claim, "open");
-    let sealed = ExportClaimV2 {
-        claim: claim.clone(),
+    let sealed = ExportClaimV3 {
         seal_id: Some(SEAL),
+        ..claim.clone()
     };
-    let payload = encode_export_claim_v2(&sealed, &is_export_results_root).must();
+    let payload = encode_export_claim_v3(&sealed, &is_export_results_root).must();
     let entity = export_claim_entity_v1(&subject_export_claim_key_v1(
         PRINCIPAL,
         claim.actor_entity_id,
@@ -365,56 +623,6 @@ fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1)
         payload,
     )
     .id
-}
-
-#[test]
-fn a_claim_of_too_many_members_takes_no_seal() {
-    let actor = EntityId::new();
-    let member = export_built_member(TimelineId::new());
-    let pinned = |count: usize, revisions: u64| {
-        let revisions = (1..=revisions)
-            .filter_map(NonZeroU64::new)
-            .map(|revision| ExportClaimRevisionV1 {
-                key: GatewayRevisionKeyV1::new(
-                    GatewayRevisionKindV1::Preference,
-                    [3; 16],
-                    revision,
-                ),
-                available_at_creation: true,
-            })
-            .collect();
-        let timelines = (0..count)
-            .map(|_| ExportClaimTimelineV1 {
-                timeline_id: TimelineId::new(),
-                local_head: 0,
-                available_at_creation: true,
-            })
-            .collect();
-        claim_of(actor, timelines, revisions)
-    };
-    let built = [member];
-    assert!(export_can_seal(&pinned(1_022, 0), &built));
-    assert!(export_can_seal(&pinned(1_021, 1), &built));
-    assert!(!export_can_seal(&pinned(1_023, 0), &built));
-    assert!(!export_can_seal(&pinned(1_022, 1), &built));
-    assert!(!export_can_seal(&pinned(1, 0), &[]));
-}
-
-/// A readable `events` member of `timeline_id`.
-fn export_built_member(timeline_id: TimelineId) -> BuiltExportMemberV1 {
-    BuiltExportMemberV1 {
-        row: ExportManifestRowV1 {
-            source: ExportDataSourceV1::Timeline(timeline_id),
-            fact: SubjectExportMemberFactV1::TimelineReadable,
-            content: None,
-        },
-        bytes: None,
-        epoch: None,
-        read: Some(ExportMemberReadBackV1 {
-            meta: TimelineMeta::root_owned("t", EntityId::new()),
-            events: Vec::new(),
-        }),
-    }
 }
 
 #[test]
@@ -442,8 +650,8 @@ fn a_fold_without_a_result_skips_its_timeline_or_fails() {
     let skip = |error| export_ok(export_fold_skip(&error)).must();
     assert_eq!(skip(Error::Stopped), ExportSkipReasonV1::PastLimit);
     assert_eq!(
-        skip(Error::Unavailable),
-        ExportSkipReasonV1::AncestorUnreadable
+        refusal_text(export_fold_skip(&Error::Unavailable)),
+        "Store(ErasureContainmentUnavailable)"
     );
     let encoding = Error::Encoding(CoreError::CanonicalCborSerialization("x".to_owned()));
     for error in [Error::NonCanonicalOrder, encoding] {
@@ -638,4 +846,76 @@ fn a_list_head_grows_at_the_cbor_boundaries() {
         .map(export_list_head)
         .collect();
     assert_eq!(heads, [1, 1, 2, 2, 3]);
+}
+
+/// A fold step that was never run, for a full queue or a passed command
+/// deadline, ends the folding; one that ran answers as it did.
+#[test]
+fn a_fold_step_that_did_not_run_is_told_apart_from_one_that_ran() {
+    for error in [
+        StoreExecutorError::Saturated,
+        StoreExecutorError::DeadlineExceeded,
+    ] {
+        let not_run = export_ok(queued_export_step::<u8>(Err(error))).must();
+        assert_eq!(not_run, None);
+    }
+    assert_eq!(export_ok(queued_export_step(Ok(Ok(7_u8)))).must(), Some(7));
+    let refused = queued_export_step::<u8>(Ok(Err(SubjectExportFailureV1::Internal)));
+    assert_eq!(refusal_text(refused), "Internal");
+}
+
+/// The pin step of a fresh request.
+fn pinned_new(host: &mut ErasureExecutionHostV1, actor: EntityId) -> NewExportV1 {
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let pinned = export_ok(pin_new_export(host, &commit, &admission, Instant::now())).must();
+    let new = match pinned {
+        ExportPinV1::Build(new) => Some(*new),
+        ExportPinV1::Retried(_) => None,
+    };
+    new.ok_or("a fresh request builds").must()
+}
+
+#[test]
+fn an_export_whose_only_timeline_is_frozen_is_not_folded() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    host.freeze_timeline_for_test(root);
+    assert!(pinned_new(&mut host, actor).release.is_none());
+}
+
+/// With no time left a fold runs no step, and a folded Timeline whose result
+/// is taken then is skipped.
+#[test]
+fn a_fold_without_time_left_is_skipped() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let mut new = pinned_new(&mut host, actor);
+    while !export_ok(new.build.step(&mut host)).must() {}
+    let mut fold = export_ok(plan_export_fold(&mut new)).must();
+    let next = export_ok(fold.next_timeline()).must();
+    let mut timeline = next.ok_or("a Timeline to fold").must();
+    let step = export_fold_step(&mut host, &mut timeline, &fold.context());
+    let step = export_ok(step).must();
+    assert_eq!(step.progress, ExportFoldProgressV1::Folded);
+    fold.count(ExportFoldStepV1 {
+        elapsed: Duration::MAX,
+        ..step
+    });
+    let again = export_fold_step(&mut host, &mut timeline, &fold.context());
+    let skipped = ExportFoldProgressV1::Skipped(ExportSkipReasonV1::PastLimit);
+    assert_eq!(export_ok(again).must().progress, skipped);
+    let ended = export_ok(fold.ending(timeline).end()).must();
+    fold.add(ended);
+    let folded = fold.into_folded();
+    assert!(folded.results.is_empty());
+    assert_eq!(
+        folded.skipped,
+        [ExportSkippedTimelineV1 {
+            timeline_id: root,
+            reason: ExportSkipReasonV1::PastLimit,
+        }]
+    );
 }

@@ -2,6 +2,8 @@
 //! key file step of an erasure, person keys and the upkeep beside the erasure
 //! driver.
 //!
+//! [`inference`] has the provenance keys, which another service holds.
+//!
 //! The lock of the key file is taken only around work on the file and is never
 //! held across a store command, because the erasure host calls
 //! [`ResidentKeyFilePortV1::remove_person_key`] inside one.
@@ -9,6 +11,7 @@
 // Public so their crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` in lib.rs.
 pub mod gate;
+pub mod inference;
 pub mod keys;
 pub mod start;
 pub mod task;
@@ -41,6 +44,8 @@ use crate::resident_keys::status_file::{
 use crate::resident_keys::RESIDENT_STATE_DIRECTORY;
 
 pub(crate) use gate::{close_while_repeating, RepeatGateV1};
+pub(crate) use inference::{keep_inference_keys, InferenceKeysV1, InferencePlacesV1};
+pub use inference::{NoProvenanceKeyV1, ProvenanceClosedV1, ProvenanceStateV1};
 pub use keys::ResidentPersonKeyErrorV1;
 pub(crate) use start::{in_host_store, notes_a_key_file, ResidentSourceV1};
 pub use start::{prepare_resident_serve, ResidentServeErrorV1};

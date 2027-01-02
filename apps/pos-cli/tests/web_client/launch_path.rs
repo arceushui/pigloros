@@ -23,6 +23,7 @@ use std::{
 
 use piglor_gateway::{
     counterfactual_service::{rebuild_counterfactual_state, RebuiltCounterfactualV1},
+    export_signer::{serve_export_signer, ExportSignerV1},
     local_erasure_composition::{
         LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1,
         LocalErasureStartV1,
@@ -86,7 +87,7 @@ const SETUP_FILES: [&str; 3] = ["local-principal.toml", "world-bodies.toml", "pe
 /// The scheduler seed of the Scenario Room, in both clients.
 const SEED: &str = "0404040404040404040404040404040404040404040404040404040404040404";
 /// The society of the command-line client's Scenario Room.
-const SOCIETY: &str = "01JC0GATEWAYW90S0C1ETY0001";
+pub(super) const SOCIETY: &str = "01JC0GATEWAYW90S0C1ETY0001";
 /// Starts the line on which a child says where its Gateway is.
 pub(super) const SERVING: &str = "launch path gateway: ";
 /// Starts the line on which a child gives its transcript.
@@ -230,7 +231,7 @@ fn expected_operations(profile: &str) -> Value {
             "field": "signal_a", "operation": "set", "value_micro": value_micro,
         }]})
     };
-    let export = json!({"/include": ["events", "revisions"]});
+    let export = json!({"/include": ["events", "revisions", "ensemble"]});
     json!([
         {"operation": "createScenarioRoom", "status": 201,
          "fields": {"/descriptor": expected_room()}},
@@ -378,7 +379,12 @@ fn changes(transcript: &Value) -> Value {
 
 /// This test binary, to run `test` alone as the host of `role`, with its own Gateway
 /// directories, and in the Air-Gapped test shape when `isolated`.
-fn in_private_state(test: &str, role: &str, isolated: bool, setup: &Path) -> TestResult<Command> {
+pub(super) fn in_private_state(
+    test: &str,
+    role: &str,
+    isolated: bool,
+    setup: &Path,
+) -> TestResult<Command> {
     let owner = fs::metadata(tempfile::tempdir()?.path())?;
     let mut command = Command::new("/usr/bin/sudo");
     command
@@ -462,7 +468,7 @@ fn command_line_transcript(
 
 /// Serve a new host behind the proxy until the parent closes the standard input.
 fn serve_the_command_line(mode: GatewayModeProfileIdV1) -> TestResult {
-    let host = keyed_host(mode)?;
+    let host = keyed_host(mode, false)?;
     let proxy = Proxy::start(host.gateway.address, Peer::RealGateway)?;
     announce(
         SERVING,
@@ -511,7 +517,7 @@ pub(super) const fn profile(mode: GatewayModeProfileIdV1) -> &'static str {
 }
 
 /// The web client's Scenario Room, `Preference` and `OptionSpec`, and a committed preview.
-fn ask_the_command_line_for_a_preview(
+pub(super) fn ask_the_command_line_for_a_preview(
     cli: &Cli,
     mode: GatewayModeProfileIdV1,
     host: &ServedHost,
@@ -582,9 +588,22 @@ fn ask_the_command_line_for_a_preview(
     Ok(id)
 }
 
+/// What one simulated action and the ensemble after it made.
+pub(super) struct Forked {
+    /// The preview's factual Timeline.
+    pub(super) timeline: String,
+    /// The sequence of the simulated action on it, where the Forks cut it.
+    pub(super) seq: Value,
+    pub(super) ensemble: String,
+}
+
 /// One simulated action on `preview`, then an ordinary and an adversarial Fork of three Ticks,
 /// with every Event the web client reads.
-fn act_and_fork(cli: &Cli, mode: GatewayModeProfileIdV1, preview: &str) -> TestResult {
+pub(super) fn act_and_fork(
+    cli: &Cli,
+    mode: GatewayModeProfileIdV1,
+    preview: &str,
+) -> TestResult<Forked> {
     let context = cli.data(&["session", "context"])?;
     let body = text(&context["world_bodies"][0])?;
     let committed = cli.data(&[
@@ -638,7 +657,11 @@ fn act_and_fork(cli: &Cli, mode: GatewayModeProfileIdV1, preview: &str) -> TestR
         let timeline = text(&fork["timeline_id"])?;
         cli.data(&["timeline", "events", timeline, "--from-seq", "2", "--all"])?;
     }
-    Ok(())
+    Ok(Forked {
+        timeline: timeline.to_owned(),
+        seq: committed["seq"].clone(),
+        ensemble: id.to_owned(),
+    })
 }
 
 /// Run the web client's child and give what it recorded.
@@ -649,7 +672,7 @@ fn web_transcript(mode: GatewayModeProfileIdV1, test: &str, setup: &Path) -> Tes
 
 /// The same path in the committed web client, served by `pos web` in front of the proxy.
 fn run_the_web_client(mode: GatewayModeProfileIdV1) -> TestResult {
-    let host = keyed_host(mode)?;
+    let host = keyed_host(mode, false)?;
     let proxy = Proxy::start(host.gateway.address, Peer::RealGateway)?;
     let web = Web::start(&committed_client(), proxy.address)?;
     let url = format!("http://localhost:{}/", web.port);
@@ -778,13 +801,14 @@ fn shared_setup() -> TestResult<SetupFiles> {
 }
 
 /// A new host with person keys, set up in the operator's order: the Principal, then Local
-/// erasure, then resident keys, then the Principal again, which records its consents.
-fn keyed_host(mode: GatewayModeProfileIdV1) -> TestResult<Host> {
+/// erasure, then resident keys, then the Principal again, which records its consents. It
+/// signs its exports when `signs_exports`.
+pub(super) fn keyed_host(mode: GatewayModeProfileIdV1, signs_exports: bool) -> TestResult<Host> {
     let files = shared_setup()?;
     bind(&mut open_host(&files.store)?, mode)?;
     let keys = provision_with_person_keys(&files)?;
     Ok(Host {
-        gateway: serve_with_person_keys(&files, mode, &keys)?,
+        gateway: serve_with_person_keys(&files, mode, &keys, signs_exports)?,
         directory: files.directory,
         person: files.person,
         governance: files.governance,
@@ -890,6 +914,7 @@ fn serve_with_person_keys(
     files: &SetupFiles,
     mode: GatewayModeProfileIdV1,
     keys: &ErasureKeys,
+    signs_exports: bool,
 ) -> TestResult<RunningGateway> {
     let credentials = credential_directory(
         &files.directory.path().join("serve"),
@@ -922,6 +947,8 @@ fn serve_with_person_keys(
     )?;
     let binding = bind(&mut host, mode)?;
     let started = serve.hold_resident_keys(&mut host)?.start(&mut host);
+    // With no credential directory the key is made in memory and registered, or there is none.
+    let signer = serve_export_signer(&mut host, signs_exports, None)?;
     let scope = match mode {
         GatewayModeProfileIdV1::Local => DeploymentScopeV1::Local,
         GatewayModeProfileIdV1::AirGapped => DeploymentScopeV1::AirGapped,
@@ -929,7 +956,7 @@ fn serve_with_person_keys(
     let closure = verified_closure_for_test(&binding);
     let profiles = provision_test_profiles(files.directory.path(), scope, closure.as_ref())
         .ok_or("the fixture profiles")?;
-    listen_with_profiles(host, &binding, profiles, started)
+    listen_with_profiles(host, &binding, profiles, (started, signer))
 }
 
 /// Start the Local erasure driver of `started` and the Fork worker of `rebuilt`.
@@ -951,7 +978,7 @@ fn listen_with_profiles(
     host: ErasureExecutionHostV1,
     binding: &GatewayModeBindingV1,
     profiles: TestProfiles,
-    started: LocalErasureStartV1,
+    (started, signer): (LocalErasureStartV1, Option<ExportSignerV1>),
 ) -> TestResult<RunningGateway> {
     // The host table is one thread's own, and the worker builds each Fork's registry on the
     // runtime's threads.
@@ -969,7 +996,7 @@ fn listen_with_profiles(
     let gateway = {
         let _context = runtime.enter();
         let installed = (profiles.table.as_slice(), profiles.trust_state.as_path());
-        local_gateway_with_test_profiles(host, binding, installed)?
+        local_gateway_with_test_profiles(host, binding, installed)?.with_export_signer(signer)
     };
     let app = {
         let _context = runtime.enter();

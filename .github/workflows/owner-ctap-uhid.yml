@@ -36,6 +36,7 @@ jobs:
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
+          fallback: none
       - name: Test the U-tier coverage merge
         run: python3 scripts/test_merge_owner_uhid_lcov.py
       # The hosted kernel provides the uhid module (UG1, Redmine #1474 showed it loads);

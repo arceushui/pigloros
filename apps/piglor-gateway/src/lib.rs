@@ -2103,13 +2103,6 @@ pub enum GatewayError {
     /// A bounded Event read exceeded its synchronous store time budget.
     #[error("event read exceeded maximum elapsed time of {maximum_micros} microseconds")]
     EventReadTimeExceeded { maximum_micros: u64 },
-    /// A Subject Export build passed one of its size bounds (ADR-142 P30).
-    ///
-    /// The build's own running totals, its member count or its epoch count
-    /// passed `maximum`; the refusal is permanent, because a pinned cut only
-    /// grows.
-    #[error("subject export exceeds its bound of {maximum}")]
-    ExportBuildTooLarge { maximum: u64 },
     /// The deprecated aggregate-style read would silently truncate Events.
     #[error("compatibility read exceeds its bounded page of {maximum} events")]
     CompatibilityReadTruncated { maximum: usize },
@@ -2396,7 +2389,8 @@ const fn dependency_declaration_error(error: FactualDependencyErrorV1) -> Gatewa
         FactualDependencyErrorV1::UndeclarableInput
         | FactualDependencyErrorV1::UnresolvedInput
         | FactualDependencyErrorV1::ClassRuleViolation
-        | FactualDependencyErrorV1::Record(_) => GatewayError::ActionAdmissionUnavailable,
+        | FactualDependencyErrorV1::Record(_)
+        | FactualDependencyErrorV1::Segment(_) => GatewayError::ActionAdmissionUnavailable,
     }
 }
 

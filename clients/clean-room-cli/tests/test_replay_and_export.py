@@ -108,7 +108,7 @@ class SavedExport(StubCase):
     def listing(self, signed=True):
         body = copy.deepcopy(example("export-signed" if signed else "export-exported")["response"]["body"])
         for member, data in zip(body["members"], self.MEMBERS):
-            domain = b"Manifest.v2" if member["index"] == 0 else b"Member.v1"
+            domain = b"Manifest.v3" if member["index"] == 0 else b"Member.v1"
             member.update(byte_size=len(data), digest=blake3.hexdigest(b"PiglorOS.GatewayExport" + domain + b"\0" + data))
         body["members"][2]["class"] = "repro-manifest"  # the replay records
         body["repro_manifest"].update(digest=body["members"][0]["digest"], byte_size=len(self.MEMBERS[0]))

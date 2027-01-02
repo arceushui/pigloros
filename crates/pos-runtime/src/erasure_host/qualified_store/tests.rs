@@ -18,6 +18,7 @@ use pos_core::{
     ErasureProtectedOperationV1, ErasureRecoveryLimitsV1, EventStore, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1,
 };
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::memory::MemoryStore;
 use pos_store::owner_store_binding::{release_claimed_identity_for_test, OwnerStoreContextV1};
 use pos_store::owner_store_composition::{
@@ -526,6 +527,26 @@ fn an_owner_store_view_answers_what_a_person_has() -> TestResult {
         PersonDataStoreV1::recorded_timeline_owner(&view, &permit, owned)?,
         Some(person)
     );
+    let key = PersonDataStoreV1::timeline_person_key(&view, &permit, owned)?;
+    assert_eq!(key.map(|key| (key.person, key.epoch)), Some((person, 1)));
     view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn a_host_over_the_view_takes_the_composition_segment_rollover() -> TestResult {
+    let fixture = Fixture::new()?;
+    for rollover in [SegmentRolloverV1::Off, SegmentRolloverV1::Active] {
+        let (view, _) = fixture.view()?;
+        let composition = ErasureCoordinatorCompositionV1::closed().with_segment_rollover(rollover);
+        let host = ErasureExecutionHostV1::open_qualified_with_authority(
+            view,
+            &composition,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )?;
+        assert_eq!(host.segment_rollover_for_test(), rollover);
+        host.close().map_err(|_| "close")?;
+        release_retired_roots_in(fixture.directory.path());
+    }
     Ok(())
 }

@@ -15,6 +15,8 @@ import unittest
 
 import yaml
 
+from ci_stage_policy import SafeDumper, SafeLoader
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHECKER_PATH = ROOT / "scripts" / "check_asan_ci_policy.py"
@@ -37,7 +39,7 @@ SPEC.loader.exec_module(CHECKER)
 class AsanCiPolicyTests(unittest.TestCase):
     def setUp(self) -> None:
         with (ROOT / ".github" / "workflows" / "ci.yml").open(encoding="utf-8") as stream:
-            self.workflow = yaml.safe_load(stream)
+            self.workflow = yaml.load(stream, Loader=SafeLoader)
 
     def assert_rejected(self, mutate) -> None:
         workflow = copy.deepcopy(self.workflow)
@@ -45,7 +47,7 @@ class AsanCiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fixture = pathlib.Path(directory) / "ci.yml"
             with fixture.open("w", encoding="utf-8") as stream:
-                yaml.safe_dump(workflow, stream, sort_keys=False)
+                yaml.dump(workflow, stream, Dumper=SafeDumper, sort_keys=False)
             with self.assertRaises(CHECKER.PolicyError):
                 CHECKER.check_workflow(fixture)
 

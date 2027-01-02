@@ -1,4 +1,4 @@
-//! The words of a status, the dates in it, and the status file.
+//! The words of a status, and the status file.
 
 use std::fs::{self, Permissions};
 use std::io;
@@ -14,7 +14,7 @@ use pos_resident_keys::{
 
 use super::{private_directory, put, TestResult, NOW};
 use crate::resident_keys::status_file::{
-    read_resident_status_file, resident_status_text, resident_utc_text, write_resident_status_file,
+    read_resident_status_file, resident_status_text, write_resident_status_file,
     ResidentErasureRefusalV1, ResidentRefusedKeysV1, ResidentRunningStatusV1, ResidentStatusFileV1,
     ResidentTpmBindingV1,
 };
@@ -260,27 +260,6 @@ fn each_answer_of_a_look_has_its_words() -> TestResult {
         );
     }
     Ok(())
-}
-
-#[test]
-fn times_are_utc_dates() {
-    for (seconds, text) in [
-        (0, "1970-01-01 00:00:00 UTC"),
-        (951_782_400, "2000-02-29 00:00:00 UTC"),
-        (951_868_800, "2000-03-01 00:00:00 UTC"),
-        (1_704_067_199, "2023-12-31 23:59:59 UTC"),
-        (1_709_164_800, "2024-02-29 00:00:00 UTC"),
-        (1_798_761_600, "2027-01-01 00:00:00 UTC"),
-        (1_800_000_000, NOW_TEXT),
-        // An hour, a minute and a second that differ.
-        (1_800_003_723, "2027-01-15 09:02:03 UTC"),
-        (4_107_542_400, "2100-03-01 00:00:00 UTC"),
-    ] {
-        assert_eq!(
-            resident_utc_text(WallTime::from_micros(seconds * 1_000_000)),
-            text
-        );
-    }
 }
 
 #[test]

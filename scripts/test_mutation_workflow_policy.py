@@ -20,6 +20,8 @@ from unittest import mock
 
 import yaml
 
+from ci_stage_policy import SafeLoader
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NIGHTLY = "nightly-2026-07-01"
@@ -108,7 +110,7 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --shard "${{ matrix.shard }}" \\
   --assignments "${RUNNER_TEMP}/mutation-assignments"
 """
-PLANNER_SHA256 = "9fc4fdea45e1f98355146c6b59234a4c5a608db0c1b14726baf1d809eba3045e"
+PLANNER_SHA256 = "41bcb50e4f033d29fb6a317e9910a452d23e21a0b8cbf1a71253995ef4f7ddca"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
@@ -402,7 +404,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             },
             {
                 "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
-                "with": {"tool": "cargo-mutants@27.1.0"},
+                "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
             },
             MUTATION_DIFF_STEP,
             {"id": "plan", "name": "Plan the mutation shards", "run": PLAN_RUN},
@@ -429,7 +431,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             },
             {
                 "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
-                "with": {"tool": "cargo-mutants@27.1.0"},
+                "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
             },
             {
                 "name": "Run the deliberately weakened-test canary",
@@ -483,7 +485,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         if step.get("uses", "").startswith("taiki-e/install-action@")
     ]
     if len(installers) != 1 or installers[0].get("with") != {
-        "tool": "cargo-mutants@27.1.0"
+        "tool": "cargo-mutants@27.1.0", "fallback": "none"
     }:
         raise AssertionError("retain the validated cargo-mutants version")
     mutation_step = next(
@@ -503,7 +505,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         },
         {
             "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
-            "with": {"tool": "cargo-mutants@27.1.0"},
+            "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
         },
         MUTATION_DIFF_STEP,
         {"name": "Confirm the shard plan", "run": VERIFY_RUN},
@@ -669,14 +671,16 @@ def check_partition(run: str, parts: list[str], packages: set[str]) -> None:
 
 class MutationWorkflowPolicyTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.workflow = yaml.safe_load(
-            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8")
+        self.workflow = yaml.load(
+            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8"),
+            Loader=SafeLoader,
         )
 
     def test_repository_contract(self) -> None:
         check_contract(self.workflow)
-        ci = yaml.safe_load(
-            (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        ci = yaml.load(
+            (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+            Loader=SafeLoader,
         )
         self.assertIn(
             {"name": "Test mutation workflow policy",
@@ -1375,6 +1379,12 @@ class ShardPlannerTests(unittest.TestCase):
             with self.subTest(total=total):
                 self.assertEqual(len(self.check_plan({"a": total})), shards)
 
+    def test_a_gateway_mutant_weighs_four_others(self) -> None:
+        shards = self.check_plan({"a": 80, "piglor-gateway": 80})
+        slices = {package: of for runs in shards for package, _, of in runs}
+        self.assertEqual(slices["piglor-gateway"], 8)
+        self.assertEqual(slices["a"], 2)
+
     def test_random_mixes_are_covered_once_under_the_stated_bound(self) -> None:
         generator = random.Random(1901)
         for trial in range(1500):
@@ -1537,8 +1547,9 @@ class ShardRunTests(unittest.TestCase):
     def run_step(
         self, assignments: str | None, statuses: dict[str, int],
     ) -> tuple[int, list[str], list[str]]:
-        workflow = yaml.safe_load(
-            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8")
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8"),
+            Loader=SafeLoader,
         )
         run = next(
             step["run"] for step in workflow["jobs"]["mutation"]["steps"]

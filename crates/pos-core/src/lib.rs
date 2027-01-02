@@ -35,6 +35,7 @@ pub mod event;
 pub mod executable_budget;
 pub mod export_seal;
 pub mod factual_dependency;
+pub mod factual_segment;
 pub use canonical_length::CanonicalLengthErrorV1;
 
 pub mod fork_admission;
@@ -448,8 +449,9 @@ pub use counterfactual_dependency::{
     CounterfactualDependencyRecordingPortV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
     DependencyNodeRecordV1, DependencyPageCursorV1, DependencyPageRequestV1, DependencyPageV1,
     DependencyPagedRowV1, DependencyReadScopeV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
-    RecordedSetCountsV1, TickDependencyRecordV1, MAX_DEPENDENCY_EDGE_BYTES_V1,
-    MAX_DEPENDENCY_NODE_INPUTS_V1, MAX_DEPENDENCY_OWNER_ID_BYTES_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    RecordedSetCountsV1, ReferencedRootProofV1, ReferencedRootV1, SealedPrefixV1,
+    TickDependencyRecordV1, MAX_DEPENDENCY_EDGE_BYTES_V1, MAX_DEPENDENCY_NODE_INPUTS_V1,
+    MAX_DEPENDENCY_OWNER_ID_BYTES_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
     MAX_RECORDED_DEPENDENCY_EDGES_V1, MAX_RECORDED_DEPENDENCY_NODES_V1,
     MAX_TICK_DEPENDENCY_EDGES_V1, MAX_TICK_DEPENDENCY_EDGE_BYTES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
 };
@@ -605,12 +607,12 @@ pub use factual_dependency::{
     factual_classification_bundle_digest, factual_event_schema_id,
     factual_fold_checkpoint_content_digest, factual_fold_history_content_digest,
     factual_fold_layout, factual_history_content_digest, factual_ingress_content_digest,
-    factual_output_content_digest, factual_owner_id, factual_provenance_digest,
-    factual_step_content_digest, factual_verified_prefix_content_digest, is_factual_fold_input,
-    EventNodeBindingV1, FactualAdmissionPortV1, FactualCutV1, FactualDependencyErrorV1,
-    FactualDriverStepV1, FactualEventRefV1, FactualFoldBindingV1, FactualFoldChunkV1,
-    FactualFoldCursorV1, FactualFoldEventV1, FactualFoldLayoutV1, FactualFoldRestV1,
-    FactualFoldSourceV1, FactualFoldWindowV1, FactualHeadV1, FactualHostOwnerV1,
+    factual_node_schema_ids, factual_output_content_digest, factual_owner_id,
+    factual_provenance_digest, factual_step_content_digest, factual_verified_prefix_content_digest,
+    is_factual_fold_input, EventNodeBindingV1, FactualAdmissionPortV1, FactualCutV1,
+    FactualDependencyErrorV1, FactualDriverStepV1, FactualEventRefV1, FactualFoldBindingV1,
+    FactualFoldChunkV1, FactualFoldCursorV1, FactualFoldEventV1, FactualFoldLayoutV1,
+    FactualFoldRestV1, FactualFoldSourceV1, FactualFoldWindowV1, FactualHeadV1, FactualHostOwnerV1,
     FactualIngressEventV1, FactualInputV1, FactualNodeKeyV1, FactualOutputV1, FactualOwnerIdV1,
     FactualOwnerSourceV1, FactualPrefixReadPortV1, FactualPriorNodeV1, FactualRuleV1,
     FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1,
@@ -618,12 +620,20 @@ pub use factual_dependency::{
     ProvisionalRootAuthorizationV1, ProvisionalRootV1, ProvisionalTickContextV1,
     ProvisionalTickShapeV1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_RESERVED_EDGES_V1,
     FACTUAL_FOLD_RESERVED_NODES_V1, FACTUAL_FOLD_SCHEMA_ID_V1, FACTUAL_HISTORY_SCHEMA_ID_V1,
-    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
+    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1,
+    FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1, FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1,
+    FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
     MAX_FACTUAL_FOLD_CHECKPOINTS_PER_TICK_V1, MAX_FACTUAL_FOLD_EVENTS_PER_CHECKPOINT_V1,
     MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
     MAX_FACTUAL_FORWARDED_EDGES_PER_TICK_V1, MAX_FACTUAL_FORWARDED_EVENTS_PER_TICK_V1,
     MAX_FORWARDED_EVENTS_PER_DRIVER_V1, MAX_HOST_DERIVED_STEP_INPUTS_V1,
     MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
+};
+pub use factual_segment::{
+    factual_record_chain_digest_v1, generation_graph_digest_v1, prefix_commitment_digest_v1,
+    referenced_root_closure_digest_v1, referenced_roots_digest_v1, FactualNextSegmentV1,
+    FactualSegmentBindingV1, PrefixCommitmentEntryV1, SegmentErrorV1, SegmentFoldBindingV1,
+    SegmentFrontierV1, SegmentSealV1, MAX_SEGMENT_FRONTIER_BYTES_V1, MAX_SEGMENT_SEAL_BYTES_V1,
 };
 pub use fork_admission::{
     ForkAdmissionErrorV1, ForkAdmissionOperationKindV1, ForkAdmissionOperationResultV1,

@@ -276,6 +276,79 @@ fn a_grant_has_at_most_one_memory_key_that_is_not_destroyed() -> TestResult {
 }
 
 #[test]
+fn a_room_has_at_most_one_provenance_key_that_is_not_destroyed() -> TestResult {
+    let of = |room| ResidentKeyAssignmentV1::Provenance { room: entity(room) };
+    let refused = Err(ResidentKeyStoreErrorV1::RoomHasKey);
+    for (name, mut store) in stores()? {
+        // Keys of other roles don't take the room, and don't exclude each other.
+        let speech = ResidentKeyAssignmentV1::RoomSpeech { room: entity(41) };
+        store.assign_resident_key([1; 16], speech, false, UNREAD)?;
+        store.assign_resident_key([2; 16], speech, false, UNREAD)?;
+        store.assign_resident_key([3; 16], of(41), false, UNREAD)?;
+        // Whether the key stays out of the copy makes no difference.
+        for kept_out_of_copy in [false, true] {
+            assert_eq!(
+                store.assign_resident_key([4; 16], of(41), kept_out_of_copy, UNREAD),
+                refused,
+                "{name}"
+            );
+        }
+        assert_eq!(store.resident_key([4; 16])?, None, "{name}");
+        // A key id that has a row is refused as one, before its room.
+        assert_eq!(
+            store.assign_resident_key([3; 16], of(41), false, UNREAD),
+            Err(ResidentKeyStoreErrorV1::Conflict),
+            "{name}"
+        );
+        // Another room is not affected, and the refused id stays free.
+        store.assign_resident_key([4; 16], of(42), false, UNREAD)?;
+        // A lost key is destroyed, so the room takes another one, once.
+        store.record_resident_key_lost([3; 16])?;
+        store.assign_resident_key([5; 16], of(41), false, UNREAD)?;
+        assert_eq!(
+            store.assign_resident_key([6; 16], of(41), false, UNREAD),
+            refused,
+            "{name}"
+        );
+        let active = store.resident_keys(Inference, Active)?;
+        let ids: Vec<[u8; 16]> = active.iter().map(|row| row.key_id).collect();
+        assert_eq!(ids, [[4; 16], [5; 16]], "{name}");
+        // After the end of its retention the room takes no key at all.
+        store.end_resident_room_retention(entity(41))?;
+        assert_eq!(
+            store.assign_resident_key([6; 16], of(41), false, UNREAD),
+            Err(ResidentKeyStoreErrorV1::RetentionEnded),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_row_refuses_a_provenance_key() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let mut store = open(&path)?;
+    // The record kind of the key rows is 0.
+    Connection::open(&path)?.execute(
+        "INSERT INTO resident_records (kind, record_key, record) VALUES (0, ?1, x'ff')",
+        [[9_u8; 16]],
+    )?;
+    let room = entity(41);
+    assert_eq!(
+        store.assign_resident_key(
+            [1; 16],
+            ResidentKeyAssignmentV1::Provenance { room },
+            false,
+            UNREAD
+        ),
+        Err(ResidentKeyStoreErrorV1::Damaged)
+    );
+    assert_eq!(store.resident_key([1; 16])?, None);
+    Ok(())
+}
+
+#[test]
 fn an_erased_key_row_leaves_its_grant_free_and_a_later_key_stays() -> TestResult {
     for (name, mut store) in stores()? {
         let memory = memory_of(21, 24, 25);

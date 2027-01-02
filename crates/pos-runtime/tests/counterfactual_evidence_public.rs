@@ -11,6 +11,9 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
 
+use pos_conformance::counterfactual::dependency::{
+    validate_input_dependency_order_v1, InputDependencyV1,
+};
 use pos_conformance::counterfactual::plan::{
     CounterfactualPlanContractErrorV1, CounterfactualPlanV1, FrozenArtifactDescriptorV1,
     PlanExecutionProfileRefV1, PlanTrustPolicyRefV1,
@@ -31,12 +34,12 @@ use pos_core::{
     DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1,
     EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore, FactualCutV1,
-    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, Plugin, PluginId,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
-    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
-    Timeline, TimelineId, TimelineMeta, FACTUAL_STEP_SCHEMA_ID_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
-    MAX_PIPELINE_DRAFTS_PER_BATCH,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualNextSegmentV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, Plugin, PluginId,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1, Timeline, TimelineId,
+    TimelineMeta, FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1, FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1,
+    FACTUAL_STEP_SCHEMA_ID_V1, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_PIPELINE_DRAFTS_PER_BATCH,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -48,8 +51,8 @@ use pos_runtime::counterfactual::coordinator::{
 use pos_runtime::counterfactual::declared_generation::declare_generation;
 use pos_runtime::counterfactual::evidence::{
     CounterfactualEvidenceErrorV1 as EvidenceError, EvidenceChangeV1, EvidenceInputV1,
-    EvidenceKnowledgeV1, ForkEvidenceHostV1, ForkEvidenceReadV1, ForkEvidenceV1,
-    MAX_EVIDENCE_DECLARED_INPUTS_V1,
+    EvidenceKnowledgeV1, EvidenceReactionV1, ForkEvidenceHostV1, ForkEvidenceReadV1,
+    ForkEvidenceV1, MAX_EVIDENCE_DECLARED_INPUTS_V1,
 };
 use pos_runtime::counterfactual::host_ports::CounterfactualEventReadPortV1;
 use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
@@ -77,6 +80,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SIGNAL_TYPE: &str = "agent.probe.signal";
 const ECHO_TYPE: &str = "agent.probe.echo";
+const REQUEST_TYPE: &str = "agent.request_issued.v1";
+const RESPONSE_TYPE: &str = "runtime.recorded_output";
 /// A consent-sensitive type, which the public may not read.
 const HIDDEN_TYPE: &str = "persona.probe.echo";
 const TARGET_SCHEMA: u32 = 9001;
@@ -319,6 +324,15 @@ fn world_registry(
     echo_type: &'static str,
     extra: &Arc<OnceLock<Vec<Hash>>>,
 ) -> TestResult<PluginRegistry> {
+    observed(probe_registry(signal_outputs, echo_type, extra)?)
+}
+
+/// The `signal` and `echo` Plugins of [`world_registry`].
+fn probe_registry(
+    signal_outputs: u64,
+    echo_type: &'static str,
+    extra: &Arc<OnceLock<Vec<Hash>>>,
+) -> TestResult<PluginRegistry> {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     let mut registry = PluginRegistry::new().with_erasure_gate(gate);
     let signal = ProbeDriver {
@@ -339,6 +353,15 @@ fn world_registry(
         names_interventions: false,
         extra: Arc::default(),
     };
+    let signal_plugin = ProbePlugin::driven("probe-signal", &[SIGNAL_TYPE]);
+    let echo_plugin = ProbePlugin::driven("probe-echo", &[echo_type]);
+    registry.register_generated(&signal_plugin, None, Some(Box::new(signal)))?;
+    registry.register_generated(&echo_plugin, None, Some(Box::new(echo)))?;
+    Ok(registry)
+}
+
+/// `registry` with the observer Driver last, composed.
+fn observed(mut registry: PluginRegistry) -> TestResult<PluginRegistry> {
     let observer = ProbeDriver {
         name: "observer-driver",
         event_type: None,
@@ -348,10 +371,6 @@ fn world_registry(
         names_interventions: false,
         extra: Arc::default(),
     };
-    let signal_plugin = ProbePlugin::driven("probe-signal", &[SIGNAL_TYPE]);
-    let echo_plugin = ProbePlugin::driven("probe-echo", &[echo_type]);
-    registry.register_generated(&signal_plugin, None, Some(Box::new(signal)))?;
-    registry.register_generated(&echo_plugin, None, Some(Box::new(echo)))?;
     registry.register_driver(Box::new(observer))?;
     registry.compose_non_participant_drivers()?;
     Ok(registry)
@@ -512,6 +531,15 @@ fn seeded_tick() -> TestResult<SeededFactualTickV1> {
 struct ReadView<'a, B>(&'a B);
 
 impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1 for ReadView<'_, B> {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        self.0.read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -957,6 +985,157 @@ fn memory_reads_back_what_a_fork_recorded() -> TestResult {
 #[test]
 fn sqlite_reads_back_what_a_fork_recorded() -> TestResult {
     a_fork_reads_back_what_it_recorded::<SqliteStore>()
+}
+
+/// A Fork whose `echo` issues provider requests records them under their
+/// fixed schema ID, reads them back, and stores every edge as `IDP1`.
+fn a_fork_reads_back_its_provider_requests<B: Backend>() -> TestResult {
+    let extra = Arc::default();
+    let registry = world_registry(2, REQUEST_TYPE, &extra)?;
+    let plan = sealed_plan(3, many_interventions())?;
+    let world = recomputed_in::<B>(registry, &extra, plan, seeded_tick()?)?;
+
+    let evidence = world.evidence()?;
+    let issued = evidence
+        .reactions
+        .iter()
+        .filter(|reaction| reaction.event_type.as_str() == REQUEST_TYPE);
+    assert_eq!(issued.count(), 3);
+    let nodes = world.nodes()?;
+    let requests = nodes
+        .iter()
+        .filter(|node| node.coordinate().schema_id() == FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1);
+    assert_eq!(requests.count(), 3);
+
+    let scope = DependencyReadScopeV1::ForkGeneration(generation());
+    let page = DependencyPageRequestV1::try_new(scope, None, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+    let rows = world.store.read_dependency_edges(&page)?;
+    assert!(rows.next().is_none());
+    let edges = rows
+        .items()
+        .iter()
+        .map(|edge| InputDependencyV1::from_canonical_cbor(edge.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_input_dependency_order_v1(&edges)?;
+    assert!(!edges.is_empty());
+    Ok(())
+}
+
+#[test]
+fn memory_reads_back_the_provider_requests_of_a_fork() -> TestResult {
+    a_fork_reads_back_its_provider_requests::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_reads_back_the_provider_requests_of_a_fork() -> TestResult {
+    a_fork_reads_back_its_provider_requests::<SqliteStore>()
+}
+
+/// The node of Driver output `ordinal` at `(tick, position)`; ordinal zero is
+/// the step node.
+fn node_at(
+    nodes: &[DependencyNodeRecordV1],
+    tick: u64,
+    position: u32,
+    ordinal: u32,
+) -> TestResult<&DependencyNodeRecordV1> {
+    let wanted = (tick, position, ordinal);
+    let found = nodes.iter().find(|node| {
+        let at = node.coordinate();
+        (at.tick(), at.scheduler_position(), at.output_ordinal()) == wanted
+    });
+    Ok(found.ok_or("the generation has no such node")?)
+}
+
+/// The reactions of `event_type`, in `Seq` order.
+fn reactions_of<'a>(evidence: &'a ForkEvidenceV1, event_type: &str) -> Vec<&'a EvidenceReactionV1> {
+    evidence
+        .reactions
+        .iter()
+        .filter(|reaction| reaction.event_type.as_str() == event_type)
+        .collect()
+}
+
+/// A Fork whose third Driver answers every request it has seen records each
+/// answer under the fixed response schema ID, reads it back with the requests
+/// it answers, and stores every edge as `IDP1`.
+fn a_fork_reads_back_its_deferred_responses<B: Backend>() -> TestResult {
+    let extra = Arc::default();
+    let mut registry = probe_registry(2, REQUEST_TYPE, &extra)?;
+    let recorder = ProbeDriver {
+        name: "recorder-driver",
+        event_type: Some(RESPONSE_TYPE),
+        outputs: 1,
+        subscriptions: vec![Kind::new(REQUEST_TYPE)],
+        targets: Vec::new(),
+        names_interventions: false,
+        extra: Arc::default(),
+    };
+    let plugin = ProbePlugin::driven("probe-recorder", &[RESPONSE_TYPE]);
+    registry.register_generated(&plugin, None, Some(Box::new(recorder)))?;
+    let plan = sealed_plan(3, many_interventions())?;
+    let world = recomputed_in::<B>(observed(registry)?, &extra, plan, seeded_tick()?)?;
+
+    let evidence = world.evidence()?;
+    let asked = reactions_of(&evidence, REQUEST_TYPE);
+    let seqs: Vec<Seq> = asked.iter().map(|reaction| reaction.seq).collect();
+    assert_eq!(seqs.len(), 3);
+    let read_back: Vec<Vec<EvidenceInputV1>> = reactions_of(&evidence, RESPONSE_TYPE)
+        .iter()
+        .map(|reaction| reaction.inputs.clone())
+        .collect();
+    let named = [&seqs[..0], &seqs[..1], &seqs[..2]].map(event_inputs);
+    assert_eq!(read_back, named);
+
+    let nodes = world.nodes()?;
+    let first = node_at(&nodes, FIRST_TICK, 3, 1)?;
+    assert_eq!(
+        first.coordinate().schema_id(),
+        factual_event_schema_id(RESPONSE_TYPE)
+    );
+    for tick in [FIRST_TICK + 1, FIRST_TICK + 2] {
+        let response = node_at(&nodes, tick, 3, 1)?;
+        assert_eq!(
+            response.coordinate().schema_id(),
+            FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1
+        );
+        let mut expected = vec![node_at(&nodes, tick, 3, 0)?.coordinate().artifact_digest()];
+        for asked_at in FIRST_TICK..tick {
+            let request = node_at(&nodes, asked_at, 2, 1)?.coordinate();
+            assert_eq!(request.schema_id(), FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1);
+            expected.push(request.artifact_digest());
+        }
+        expected.sort_unstable();
+        assert_eq!(response.input_digests(), expected);
+    }
+
+    let scope = DependencyReadScopeV1::ForkGeneration(generation());
+    let page = DependencyPageRequestV1::try_new(scope, None, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+    let rows = world.store.read_dependency_edges(&page)?;
+    assert!(rows.next().is_none());
+    let edges = rows
+        .items()
+        .iter()
+        .map(|edge| InputDependencyV1::from_canonical_cbor(edge.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_input_dependency_order_v1(&edges)?;
+    let answering = edges
+        .iter()
+        .filter(|edge| edge.consumer.scheduler_position == 3)
+        .filter(|edge| edge.source.scheduler_position == 2)
+        .count();
+    assert_eq!(answering, 3);
+    Ok(())
+}
+
+#[test]
+fn memory_reads_back_the_deferred_responses_of_a_fork() -> TestResult {
+    a_fork_reads_back_its_deferred_responses::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_reads_back_the_deferred_responses_of_a_fork() -> TestResult {
+    a_fork_reads_back_its_deferred_responses::<SqliteStore>()
 }
 
 /// One Tick: the Interventions are effective at the last committed Tick, and
@@ -1421,6 +1600,16 @@ fn alter(
 }
 
 impl<B: Backend> CounterfactualDependencyReadPortV1 for Faulty<'_, B> {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        self.store
+            .read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -1507,8 +1696,11 @@ impl<B: Backend> FactualPrefixReadPortV1 for Faulty<'_, B> {
         self.store.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.store.factual_set_counts(timeline)
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.store.next_factual_segment(timeline)
     }
 
     fn fold_cursor(&self, timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError> {
@@ -1754,6 +1946,7 @@ fn room(registry: &PluginRegistry) -> TestResult<ScenarioRoomDescriptorV1> {
         initial_conditions: Vec::new(),
         governance_ref: entity(),
         privacy_export_ref: entity(),
+        resident_key_backup: None,
     };
     Ok(ScenarioRoomDescriptorV1::admit_first(
         entity(),

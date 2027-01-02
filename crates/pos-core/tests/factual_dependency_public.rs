@@ -17,24 +17,27 @@ use pos_core::{
     factual_classification_bundle_bytes, factual_classification_bundle_digest,
     factual_event_schema_id, factual_fold_checkpoint_content_digest,
     factual_fold_history_content_digest, factual_fold_layout, factual_history_content_digest,
-    factual_ingress_content_digest, factual_output_content_digest, factual_owner_id,
-    factual_provenance_digest, factual_step_content_digest, factual_verified_prefix_content_digest,
-    is_factual_fold_input, pipeline_draft_vector_digest_v1, AppendDedupKey, CanonicalBytes,
-    CoreError, CounterfactualDependencyErrorV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
-    EntityId, EventDraft, EventNodeBindingV1, FactualAdmissionPortV1, FactualCutV1,
-    FactualDependencyErrorV1, FactualDriverStepV1, FactualEventRefV1, FactualFoldBindingV1,
-    FactualFoldChunkV1, FactualFoldCursorV1, FactualFoldEventV1, FactualFoldLayoutV1,
-    FactualFoldRestV1, FactualFoldSourceV1, FactualFoldWindowV1, FactualHeadV1, FactualHostOwnerV1,
-    FactualIngressEventV1, FactualInputV1, FactualNodeKeyV1, FactualOutputV1, FactualOwnerIdV1,
+    factual_ingress_content_digest, factual_node_schema_ids, factual_output_content_digest,
+    factual_owner_id, factual_provenance_digest, factual_step_content_digest,
+    factual_verified_prefix_content_digest, is_factual_fold_input, pipeline_draft_vector_digest_v1,
+    AppendDedupKey, CanonicalBytes, CoreError, CounterfactualDependencyErrorV1,
+    DependencyNodeCoordinateV1, DependencyNodeRecordV1, EntityId, EventDraft, EventNodeBindingV1,
+    FactualAdmissionPortV1, FactualCutV1, FactualDependencyErrorV1, FactualDriverStepV1,
+    FactualEventRefV1, FactualFoldBindingV1, FactualFoldChunkV1, FactualFoldCursorV1,
+    FactualFoldEventV1, FactualFoldLayoutV1, FactualFoldRestV1, FactualFoldSourceV1,
+    FactualFoldWindowV1, FactualHeadV1, FactualHostOwnerV1, FactualIngressEventV1, FactualInputV1,
+    FactualNextSegmentV1, FactualNodeKeyV1, FactualOutputV1, FactualOwnerIdV1,
     FactualOwnerSourceV1, FactualPrefixReadPortV1, FactualPriorNodeV1, FactualRuleV1,
-    FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1,
-    Hash, Kind, OutputNodeBindingV1, PipelineAdmissionBasisV1, PipelineAdmissionPortV1,
-    PipelineAttemptIdV1, PipelineIngressV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
-    PurgeOutcome, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
-    TickDependencyRecordV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1,
-    FACTUAL_FOLD_RESERVED_EDGES_V1, FACTUAL_FOLD_RESERVED_NODES_V1, FACTUAL_FOLD_SCHEMA_ID_V1,
-    FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
+    FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
+    FactualTickDependenciesV1, FactualTickShapeV1, Hash, Kind, OutputNodeBindingV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineIngressV1,
+    PipelineOutcomeV1, PipelineReceiptLookupV1, PurgeOutcome, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Seq, TickDependencyRecordV1, TimelineId, WallTime,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_RESERVED_EDGES_V1,
+    FACTUAL_FOLD_RESERVED_NODES_V1, FACTUAL_FOLD_SCHEMA_ID_V1, FACTUAL_HISTORY_SCHEMA_ID_V1,
+    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1,
+    FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
     FACTUAL_STEP_SCHEMA_ID_V1, GEOGRAPHIC_CELL_EVENT_TYPE, GEOGRAPHIC_EVENT_TYPE,
     HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_DEPENDENCY_NODE_INPUTS_V1,
     MAX_FACTUAL_FOLD_CHECKPOINTS_PER_TICK_V1, MAX_FACTUAL_FOLD_EVENTS_PER_CHECKPOINT_V1,
@@ -61,6 +64,11 @@ const HUMAN: PipelineIngressV1 = PipelineIngressV1::HumanProposedAction;
 const ENDOGENOUS: RecordedDependencyClassV1 = RecordedDependencyClassV1::EndogenousRecomputed;
 const PRESENTATION: RecordedDependencyClassV1 = RecordedDependencyClassV1::PresentationOnly;
 const EXOGENOUS: RecordedDependencyClassV1 = RecordedDependencyClassV1::ExogenousFrozen;
+const REQUEST_EVENT: &str = "agent.request_issued.v1";
+const DECISION_EVENT: &str = "runtime.recorded_output";
+const ACTION_EVENT: &str = "agent.action";
+const SPEECH_EVENT: &str = "speech.rendered.v1";
+const REQUEST_TICK: u64 = 2;
 
 fn hex(value: Hash) -> String {
     blake3::Hash::from_bytes(*value.as_bytes())
@@ -83,6 +91,7 @@ fn context(tick: u64) -> FactualTickContextV1 {
         attempt_id: attempt(),
         evidence_digest: hash(0x0e),
         authority_grant: hash(0x0f),
+        segment: FactualSegmentBindingV1::FIRST,
     }
 }
 
@@ -211,6 +220,8 @@ fn the_budgets_partition_the_step_node_input_cap() {
     assert_eq!(FACTUAL_HISTORY_SCHEMA_ID_V1, 4);
     assert_eq!(FACTUAL_FOLD_SCHEMA_ID_V1, 5);
     assert_eq!(FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, 6);
+    assert_eq!(FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1, 7);
+    assert_eq!(FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1, 8);
 }
 
 #[test]
@@ -294,7 +305,7 @@ fn host_owners_are_the_documented_literals() {
 }
 
 #[test]
-fn the_rule_registry_lists_nine_rules_with_one_class_each() {
+fn the_rule_registry_lists_eleven_rules_with_one_class_each() {
     let table = [
         (
             FactualRuleV1::DriverOutput,
@@ -341,6 +352,16 @@ fn the_rule_registry_lists_nine_rules_with_one_class_each() {
             "pos.factual.fold-history",
             ENDOGENOUS,
         ),
+        (
+            FactualRuleV1::ProviderRequest,
+            "pos.factual.provider-request",
+            ENDOGENOUS,
+        ),
+        (
+            FactualRuleV1::ProviderResponseDeferred,
+            "pos.factual.provider-response-deferred",
+            ENDOGENOUS,
+        ),
     ];
     assert_eq!(FactualRuleV1::ALL.len(), table.len());
     assert_eq!(FactualRuleV1::VERSION, 1);
@@ -377,20 +398,22 @@ fn the_classification_bundle_is_pinned_by_vector() {
     assert_eq!(
         bytes_hex(&factual_classification_bundle_bytes()),
         concat!(
-            "8983781c706f732e6661637475616c2e636f6e73756d65642d686973746f727901028378",
+            "8b83781c706f732e6661637475616c2e636f6e73756d65642d686973746f727901028378",
             "19706f732e6661637475616c2e6472697665722d6f75747075740102837823706f732e66",
             "61637475616c2e6472697665722d6f75747075742e657068656d6572616c01048377706f",
             "732e6661637475616c2e6472697665722d73746570010283781c706f732e666163747561",
             "6c2e65787465726e616c2d696e6772657373010083781b706f732e6661637475616c2e66",
             "6f6c642d636865636b706f696e740102837818706f732e6661637475616c2e666f6c642d",
             "686973746f72790102837820706f732e6661637475616c2e6f62736572766174696f6e2d",
-            "736e617073686f74010283781b706f732e6661637475616c2e76657269666965642d7072",
-            "656669780102"
+            "736e617073686f74010283781c706f732e6661637475616c2e70726f76696465722d7265",
+            "71756573740102837826706f732e6661637475616c2e70726f76696465722d726573706f",
+            "6e73652d6465666572726564010283781b706f732e6661637475616c2e76657269666965",
+            "642d7072656669780102"
         )
     );
     assert_eq!(
         hex(factual_classification_bundle_digest()),
-        "fe9d314c97471c02a9d099a3f876ffd756b3ff61049ee362426695abafc9baf6"
+        "042d4eddad6f6413ce2eac3f0782293223ad873c73fc3be5c20a872dfb08aaec"
     );
 }
 
@@ -924,6 +947,7 @@ fn assembly_is_deterministic_and_the_digest_binds_every_part() {
                 bindings.to_vec(),
                 events.to_vec(),
                 FactualFoldBindingV1::default(),
+                FactualSegmentBindingV1::FIRST,
             )
         };
     assert_eq!(rebuilt(TICK, &record, &bindings, &events).digest(), digest);
@@ -1284,8 +1308,12 @@ impl FactualPrefixReadPortV1 for FakeStore {
         Ok(self.steps.get(owner.as_str()).cloned())
     }
 
-    fn factual_set_counts(&self, _timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(self.counts)
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
+        Ok(FactualNextSegmentV1 {
+            open_counts: self.counts,
+            binding: FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     fn fold_cursor(
@@ -1448,7 +1476,7 @@ fn the_reference_store_resolves_nodes_in_request_order() {
     assert_eq!(step.map(|node| node.coordinate().output_ordinal()), Some(0));
     let unknown = FactualOwnerIdV1::new(OWNER_B.to_owned());
     assert!(ok(store.last_step_node(timeline(), &unknown)).is_none());
-    let counts = ok(store.factual_set_counts(timeline()));
+    let counts = ok(store.next_factual_segment(timeline())).open_counts;
     assert_eq!(counts.nodes, 9);
     assert_eq!(ensure_factual_set_headroom(counts), Ok(()));
 }
@@ -1486,6 +1514,7 @@ fn the_digest_binds_the_fold_binding_list_by_list() {
                 checkpoints,
                 history,
             },
+            dependencies.segment(),
         )
         .digest()
     };
@@ -1507,7 +1536,8 @@ fn bare_digest(fold: FactualFoldBindingV1) -> Hash {
     let record = ok(Record::try_new(TICK, origin, Vec::new(), Vec::new()));
     let outputs = Vec::new();
     let events = Vec::new();
-    let declared = FactualTickDependenciesV1::new(TICK, record, outputs, events, fold);
+    let segment = FactualSegmentBindingV1::FIRST;
+    let declared = FactualTickDependenciesV1::new(TICK, record, outputs, events, fold, segment);
     declared.digest()
 }
 
@@ -1515,7 +1545,7 @@ fn bare_digest(fold: FactualFoldBindingV1) -> Hash {
 fn the_fold_binding_digest_bytes_are_pinned_by_vector() {
     assert_eq!(
         hex(bare_digest(FactualFoldBindingV1::default())),
-        "9733350e64378cdda42519f9be8ef92afb1b5bde51d921e8d401787b64bcc8dd"
+        "0553df3614e33bf1969a5d0854fe5685275ac0a823ee47c12a80db6b78b16705"
     );
     let bound = FactualFoldBindingV1 {
         checkpoints: vec![3, 1],
@@ -1523,7 +1553,7 @@ fn the_fold_binding_digest_bytes_are_pinned_by_vector() {
     };
     assert_eq!(
         hex(bare_digest(bound)),
-        "db2c8a93a18b0bb983d760f79e60fc1212a5fe6fb5df1cf6fcd7e87d5825c84e"
+        "01fe2ddbe5ee8216ff6657cb7d620145df383a14252f8787dba97abcdf79913b"
     );
 }
 
@@ -2216,4 +2246,141 @@ fn a_truncated_headless_window_counts_the_coarse_edges_in_the_rest() {
     let fitted = ok(assemble(TICK, &FactualTickShapeV1::Scheduled(within)));
     assert_eq!(fitted.fold().history.len(), 1);
     assert!(fitted.record().edges().len() <= MAX_TICK_DEPENDENCY_EDGES_V1);
+}
+
+// ── Provider requests and deferred responses ───────────────────────────────
+
+fn authoritative(kind: &str, inputs: Vec<FactualInputV1>) -> FactualOutputV1 {
+    output(kind, b"provider", OutputAuthorityV1::Authoritative, inputs)
+}
+
+fn rule_provenance(tick: u64, rule: FactualRuleV1) -> Hash {
+    factual_provenance_digest(&context(tick), SCHEDULED, OWNER_A, hash(0x11), rule)
+}
+
+/// The Tick at [`REQUEST_TICK`] in which one Driver issues one request.
+fn request_tick() -> FactualTickDependenciesV1 {
+    let outputs = vec![authoritative(REQUEST_EVENT, Vec::new())];
+    let shape = scheduled(vec![driver(OWNER_A, Vec::new(), outputs)]);
+    ok(assemble(
+        REQUEST_TICK,
+        &FactualTickShapeV1::Scheduled(shape),
+    ))
+}
+
+#[test]
+fn a_node_schema_is_the_event_schema_or_a_fixed_provider_schema() {
+    let ids = |kind: &str| factual_node_schema_ids(kind).collect::<Vec<_>>();
+    assert_eq!(
+        ids("world.action"),
+        [factual_event_schema_id("world.action")]
+    );
+    assert_eq!(
+        ids(REQUEST_EVENT),
+        [factual_event_schema_id(REQUEST_EVENT), 7]
+    );
+    assert_eq!(
+        ids(DECISION_EVENT),
+        [factual_event_schema_id(DECISION_EVENT), 8]
+    );
+    assert_eq!(
+        ids(ACTION_EVENT),
+        [factual_event_schema_id(ACTION_EVENT), 8]
+    );
+}
+
+#[test]
+fn a_provider_request_node_takes_the_request_rule_and_its_fixed_schema() {
+    let dependencies = request_tick();
+    let record = dependencies.record();
+    let request = find(record, OWNER_A, 1);
+    assert_eq!(
+        request.coordinate().schema_id(),
+        FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1
+    );
+    assert_eq!(request.class(), ENDOGENOUS);
+    assert_eq!(request.input_digests(), [digest_of(record, OWNER_A, 0)]);
+    assert_eq!(
+        request.provenance_digest(),
+        rule_provenance(REQUEST_TICK, FactualRuleV1::ProviderRequest)
+    );
+}
+
+#[test]
+fn a_deferred_record_and_action_input_the_step_node_and_the_request_node() {
+    let issued = request_tick();
+    let request = find(issued.record(), OWNER_A, 1);
+    let inputs = || {
+        vec![FactualInputV1::Prior(FactualPriorNodeV1::from_record(
+            request,
+        ))]
+    };
+    let outputs = vec![
+        authoritative(DECISION_EVENT, inputs()),
+        authoritative(ACTION_EVENT, inputs()),
+        authoritative(SPEECH_EVENT, inputs()),
+    ];
+    let dependencies = ok(assemble_scheduled(vec![driver(
+        OWNER_A,
+        Vec::new(),
+        outputs,
+    )]));
+    let record = dependencies.record();
+    let source = request.coordinate().artifact_digest();
+    let mut expected = vec![digest_of(record, OWNER_A, 0), source];
+    expected.sort_unstable();
+    for ordinal in [1, 2] {
+        let node = find(record, OWNER_A, ordinal);
+        assert_eq!(
+            node.coordinate().schema_id(),
+            FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1
+        );
+        assert_eq!(node.class(), ENDOGENOUS);
+        assert_eq!(node.input_digests(), expected);
+        assert_eq!(
+            node.provenance_digest(),
+            rule_provenance(TICK, FactualRuleV1::ProviderResponseDeferred)
+        );
+        let edge = expected_edge(
+            node,
+            request.coordinate(),
+            ENDOGENOUS,
+            FactualRuleV1::ProviderResponseDeferred,
+        );
+        assert_eq!(edge_bytes_between(record, node, source), edge);
+    }
+    // Any other output that inputs the request stays a Driver output.
+    let speech = find(record, OWNER_A, 3);
+    assert_eq!(
+        speech.coordinate().schema_id(),
+        factual_event_schema_id(SPEECH_EVENT)
+    );
+    assert_eq!(
+        speech.provenance_digest(),
+        rule_provenance(TICK, FactualRuleV1::DriverOutput)
+    );
+}
+
+#[test]
+fn a_response_that_inputs_no_request_stays_a_driver_output() {
+    let issued = request_tick();
+    let earlier_step = FactualPriorNodeV1::from_record(find(issued.record(), OWNER_A, 0));
+    let outputs = vec![
+        authoritative(DECISION_EVENT, vec![FactualInputV1::Prior(earlier_step)]),
+        authoritative(ACTION_EVENT, Vec::new()),
+    ];
+    let dependencies = ok(assemble_scheduled(vec![driver(
+        OWNER_A,
+        Vec::new(),
+        outputs,
+    )]));
+    let record = dependencies.record();
+    for (ordinal, kind) in [(1, DECISION_EVENT), (2, ACTION_EVENT)] {
+        let node = find(record, OWNER_A, ordinal);
+        assert_eq!(node.coordinate().schema_id(), factual_event_schema_id(kind));
+        assert_eq!(
+            node.provenance_digest(),
+            rule_provenance(TICK, FactualRuleV1::DriverOutput)
+        );
+    }
 }

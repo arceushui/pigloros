@@ -27,6 +27,7 @@ import test_merge_owner_bridge_lcov as native_lcov_tests
 import test_qemu_guest_packages as qemu_guest_package_tests
 import test_qemu_guest_sources as qemu_guest_source_tests
 import owner_bridge_windows_workflow_policy as native_policy
+from check_memory_store_benchmark_ci_policy import GithubActionsLoader
 from check_owner_runtime_custody_policy import UniqueKeys
 from check_asan_ci_policy import EXPECTED_DISK_REPORT_STEP
 from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_STEP
@@ -370,6 +371,10 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test agent edit guard",
             "run": "python scripts/test_agent_edit_guard.py",
+        },
+        {
+            "name": "Test pinned tool installs",
+            "run": "python scripts/test_install_pinned_tool.py",
         },
         {
             "name": "Test the pre-commit lockfile check",
@@ -3121,6 +3126,24 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             ):
                 assert_ci_gate_contract(mutated)
 
+    def test_the_fast_parser_reads_every_workflow_as_the_python_one_does(self) -> None:
+        paths = sorted(
+            path for path in (ROOT / ".github").rglob("*") if path.suffix in (".yml", ".yaml")
+        )
+        self.assertIn(CI_WORKFLOW_PATH, paths)
+        for fast in (stages.SafeLoader, UniqueKeys, GithubActionsLoader):
+            python = type("PythonLoader", (yaml.SafeLoader,), {
+                "yaml_constructors": fast.yaml_constructors,
+                "yaml_implicit_resolvers": fast.yaml_implicit_resolvers,
+            })
+            for path in paths:
+                with self.subTest(loader=fast.__name__, path=path.name):
+                    text = path.read_text(encoding="utf-8")
+                    # The text form also tells True, 1 and 1.0 apart.
+                    self.assertEqual(
+                        repr(yaml.load(text, Loader=fast)), repr(yaml.load(text, Loader=python))
+                    )
+
     def test_ci_gate_accepts_only_the_expected_result_of_each_job(self) -> None:
         jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
         needs = jobs["ci-gate"]["needs"]
@@ -3174,7 +3197,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
-        self.assertEqual(job["steps"][-10:], [
+        self.assertEqual(job["steps"][-12:], [
             {"name": "Build the Gateway as deployed",
              "run": "cargo build -p piglor-gateway --locked"},
             {"name": "Load credentials through systemd as a non-root user and as root",
@@ -3196,6 +3219,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             {"name": "Back up, restore and roll back an installed Gateway under systemd",
              "run": "scripts/check_gateway_restore_systemd.py target/debug/piglor-gateway "
                     "target/debug/sign-conformance-report\n"},
+            {"name": "Build the inference service",
+             "run": "cargo build -p piglor-inference --locked"},
+            {"name": "Run the provenance key script and its units under systemd",
+             "run": "scripts/check_provenance_keys_systemd.py target/debug/piglor-gateway "
+                    "target/debug/piglor-inference target/debug/sign-conformance-report\n"},
             {"name": "Refuse a release build of the hand-built credential feature",
              "run": "set -euo pipefail\n"
                     'if output="$(cargo check --color=never --release -p pos-local-erasure-loader \\\n'

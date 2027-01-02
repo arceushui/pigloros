@@ -8,8 +8,8 @@ use pos_core::factual_dependency::BoundFactualNodeV1;
 use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, EventDraft, FactualCutV1, FactualDependencyErrorV1,
-    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1, Hash, Kind,
-    RecordedSetCountsV1, SchemaVersion, Seq, TimelineId, MAX_PIPELINE_DRAFT_BATCH_BYTES,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualNextSegmentV1,
+    FactualOwnerIdV1, Hash, Kind, SchemaVersion, Seq, TimelineId, MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use ulid::Ulid;
 
@@ -71,7 +71,7 @@ impl FactualPrefixReadPortV1 for Prefix {
         Ok(None)
     }
 
-    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
         Self::unused()
     }
 

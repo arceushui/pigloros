@@ -14,7 +14,7 @@
 //! epoch differs from the persisted one or that an unattached instance makes
 //! to a bound store.
 
-use std::num::NonZeroU64;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 use crate::{Seq, TimelineId};
 
@@ -392,6 +392,18 @@ pub trait GatewayModeBindingPortV1 {
         timeline: TimelineId,
         local_seq: Seq,
     ) -> Result<Option<NonZeroU64>, GatewayModeBindingErrorV1>;
+
+    /// Load, in one lookup, the distinct epochs recorded for the commits
+    /// that wrote segment-local sequences `first` to `last` of `timeline`.
+    ///
+    /// # Errors
+    /// Returns a closed invalid-record or unavailable error.
+    fn load_commit_epochs(
+        &self,
+        timeline: TimelineId,
+        first: Seq,
+        last: Seq,
+    ) -> Result<BTreeSet<NonZeroU64>, GatewayModeBindingErrorV1>;
 }
 
 /// The append choke point's decision for one Event range.

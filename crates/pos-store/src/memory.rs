@@ -88,6 +88,7 @@ use pos_core::{
     GEOGRAPHIC_EVENT_TYPE,
 };
 
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::fork_admission_authority::{
     admitted_fork_context_containment, admitted_fork_may_have_changed_topology, advance_wall_fence,
     begin_initialize, begin_open, finalize_initialize, finalize_open, fork_commitment_with_context,
@@ -117,7 +118,8 @@ use crate::fork_manifest_publication::{
 };
 use crate::fork_replay::NativeReadContextV1;
 use crate::person_seal::{
-    ensure_opened_bytes_bound, planned_event_bytes, PersonKeyAtV1, PersonSealerV1, PersonStoreKeyV1,
+    ensure_opened_bytes_bound, least_payload_bytes, planned_event_bytes, PersonKeyAtV1,
+    PersonSealerV1, PersonStoreKeyV1,
 };
 use crate::{
     ForkAppendSourcePermitV1, ForkClassifiedAppendReceiptV1, ForkClassifierRegistrarPermitV1,
@@ -304,7 +306,7 @@ pub struct MemoryStore {
     /// Last generation of each deleted generic Fork, so a re-created id never resumes lower.
     counterfactual_generation_floors: HashMap<TimelineId, u64>,
     /// ADR-064 committed dependency prefix of each parent Timeline.
-    dependency_prefixes: HashMap<TimelineId, counterfactual_store::DependencyRowsV1>,
+    dependency_prefixes: counterfactual_store::DependencyPrefixesV1,
     /// Retained ADR-021 admitted-batch receipts keyed by opaque idempotency key.
     pipeline_admission_receipts:
         HashMap<AppendDedupKey, pipeline_admission::PipelineReceiptRecordV1>,
@@ -822,6 +824,23 @@ impl MemoryStore {
         Ok(crate::timeline_ids_named_from(timelines, prefix))
     }
 
+    /// The person key that `timeline` is written under, also for one that an
+    /// erasure has frozen. No content is read.
+    ///
+    /// # Errors
+    /// The containment error of a store without a usable erasure gate or given
+    /// a permit of another gate, and [`CoreError::Storage`] for a key that
+    /// can't be read.
+    pub fn timeline_person_key(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
+        self.person_key_at(timeline)
+    }
+
     /// The owner recorded for `timeline`, also for one that an erasure has
     /// frozen. No content is read.
     ///
@@ -1039,6 +1058,7 @@ impl MemoryStore {
         self.new_key_epoch(timeline.id(), timeline.meta.owner)
             .map(|epoch| {
                 self.note_key_epoch(timeline.id(), epoch);
+                self.inherit_community_binding(&timeline);
                 self.timelines.insert(
                     timeline.id(),
                     TimelineState::new(timeline.clone(), chain_head),
@@ -1145,7 +1165,7 @@ impl MemoryStore {
             pipeline_admission_fences: HashMap::new(),
             counterfactual_forks: HashMap::new(),
             counterfactual_generation_floors: HashMap::new(),
-            dependency_prefixes: HashMap::new(),
+            dependency_prefixes: counterfactual_store::DependencyPrefixesV1::default(),
             pipeline_admission_receipts: HashMap::new(),
             authority_persistence_binding: None,
             fork_admission_authority: ForkAdmissionAuthorityStateV1::default(),
@@ -1224,6 +1244,26 @@ impl MemoryStore {
     /// (ADR-129 revision 9, R9.3 and R9.6).
     pub(crate) fn event_hasher(&self) -> &dyn Hasher {
         self.hasher.as_ref()
+    }
+
+    /// Choose whether a full dependency segment is closed by the next Tick.
+    ///
+    /// A host switches it off while it looks into a rollover fault: a
+    /// Timeline is then refused at its open segment's bound. Stored segments
+    /// are still never counted together.
+    #[must_use]
+    pub const fn with_segment_rollover(mut self, rollover: SegmentRolloverV1) -> Self {
+        self.dependency_prefixes.rollover = rollover;
+        self
+    }
+
+    /// The chosen segment rollover, for a test of the host's choice.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub const fn segment_rollover_for_test(&self) -> SegmentRolloverV1 {
+        self.dependency_prefixes.rollover
     }
 
     /// Construct a store with a deterministic or host-provided admission clock.
@@ -1506,27 +1546,28 @@ impl MemoryStore {
         // Collect the chain of timelines from root to this one
         let chain = self.fork_chain(timeline_id)?;
 
-        // Build the full logical event sequence
+        // Collect the selected window of each segment, numbered logically.
         chain
             .timelines
             .iter()
             .enumerate()
             .try_fold(Vec::new(), |mut all, (i, tid)| {
-                self.timeline(*tid).and_then(|_| {
-                    let state = self.state(*tid);
-                    let events = &state.events;
-                    let length = chain.segment_length(self, i, *tid)?;
-                    let held = all.len();
-                    all.extend(
-                        events
-                            .iter()
-                            .filter(|event| event.seq.as_u64() <= length)
-                            .cloned(),
-                    );
-                    self.open_events(*tid, &mut all[held..]).map(|()| all)
-                })
+                self.timeline(*tid)
+                    .and_then(|_| chain.segment_prefix(i))
+                    .and_then(|prefix| {
+                        chain.segment_length(self, i, *tid).and_then(|length| {
+                            let held = all.len();
+                            let events = &self.state(*tid).events;
+                            all.extend_from_slice(crate::stitch::selected(
+                                events, prefix, length, range,
+                            ));
+                            self.open_events(*tid, &mut all[held..]).map(|()| {
+                                crate::stitch::renumber(prefix, &mut all[held..]);
+                                all
+                            })
+                        })
+                    })
             })
-            .map(|all| crate::stitch::renumber_and_filter(all, range))
     }
 
     /// Select a logical page without cloning Events outside the requested range.
@@ -1547,7 +1588,39 @@ impl MemoryStore {
             bounds.max_elapsed_micros(),
         )?;
         self.plan_bounded_events(&chain, range, bounds, started)
+            .and_then(|plans| self.plans_before_stop(plans, bounds))
             .and_then(|plans| self.materialize_bounded_events(&plans, bounds, started))
+            .map(|mut events| {
+                let kept = bounds.events_before_stop(&events);
+                events.truncate(kept);
+                events
+            })
+    }
+
+    /// Cut the plans of a stopping read after the Event whose least opened
+    /// size brings the read to its stop, so no later Event is opened.
+    fn plans_before_stop(
+        &self,
+        plans: Vec<BoundedSegmentPage>,
+        bounds: EventReadBounds,
+    ) -> Result<Vec<BoundedSegmentPage>, CoreError> {
+        if !bounds.stops_at_bytes() {
+            return Ok(plans);
+        }
+        let mut counted = 0;
+        let mut kept = Vec::with_capacity(plans.len());
+        for mut plan in plans {
+            let sealed = self.person_key_at(plan.timeline)?.is_some();
+            let start = usize::try_from(plan.raw_start - 1).unwrap_or(usize::MAX);
+            let events = &self.state(plan.timeline).events[start..start.saturating_add(plan.take)];
+            let sizes = events.iter().map(|event| {
+                let name = event.event_type.as_str().len();
+                least_payload_bytes(event.payload.len(), name, sealed).saturating_add(name)
+            });
+            plan.take = bounds.take_before_stop(&mut counted, sizes);
+            kept.push(plan);
+        }
+        Ok(kept)
     }
 
     fn plan_bounded_events(
@@ -3832,6 +3905,7 @@ impl MemoryStore {
                 admission_digest: admission.digest(),
             };
             self.note_key_epoch(receipt.child_id, epoch);
+            self.inherit_community_binding(&child);
             self.timelines
                 .insert(child.id(), TimelineState::new(child, chain_head));
             self.fork_admissions.insert(receipt.child_id, admission);
@@ -4549,6 +4623,7 @@ impl MemoryStore {
             );
         }
         self.note_key_epoch(timeline.id(), epoch);
+        self.inherit_community_binding(&timeline);
         self.timelines
             .insert(timeline.id(), TimelineState::new(timeline, chain_head));
         let result = admission.recovery_result()?;
@@ -6305,6 +6380,33 @@ impl MemoryStore {
     }
 }
 
+const EXPORT_REQUEST_EVENT_TYPE: &str = "export.request.v1";
+const EXPORT_VOLUME_EVENT_TYPE: &str = "export.volume.v1";
+
+fn is_export_claim_event(event: &Event) -> bool {
+    [EXPORT_REQUEST_EVENT_TYPE, EXPORT_VOLUME_EVENT_TYPE].contains(&event.event_type.as_str())
+}
+
+impl MemoryStore {
+    /// The claim Event of `timeline` that `matches`, read by its ID.
+    fn read_located_export_claim(
+        &self,
+        timeline: TimelineId,
+        matches: impl Fn(&Event) -> bool,
+    ) -> Result<Option<Event>, CoreError> {
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            Ok(store.timelines.get(&timeline).and_then(|state| {
+                state
+                    .events
+                    .iter()
+                    .find(|event| matches(event))
+                    .map(|event| event.id)
+            }))
+        })
+        .and_then(|located| located.map_or(Ok(None), |id| self.read_event_by_id(timeline, id)))
+    }
+}
+
 impl EventStore for MemoryStore {
     fn commit_artifact_registration_batch(
         &mut self,
@@ -6859,6 +6961,7 @@ impl EventStore for MemoryStore {
         permit: &pos_core::HostTimelineReadPermitV1,
         owner: pos_core::EntityId,
         excluded: &[TimelineId],
+        from: Option<TimelineId>,
         maximum: usize,
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
         crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
@@ -6874,7 +6977,7 @@ impl EventStore for MemoryStore {
                 withheld: false,
             })
             .collect();
-        pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum)
+        pos_core::select_subject_timeline_scope(rows, owner, excluded, from, maximum)
             .into_iter()
             .map(|row| {
                 let fence = self.with_erasure_read_filter(
@@ -6886,6 +6989,44 @@ impl EventStore for MemoryStore {
                 crate::subject_scope_row_with_flags(row, fence, geographic)
             })
             .collect()
+    }
+
+    fn read_export_claim_by_entity(
+        &self,
+        timeline: TimelineId,
+        entity: pos_core::EntityId,
+    ) -> Result<Option<Event>, CoreError> {
+        self.read_located_export_claim(timeline, |event| {
+            event.entity == entity && is_export_claim_event(event)
+        })
+    }
+
+    fn read_export_claim_by_correlation(
+        &self,
+        timeline: TimelineId,
+        correlation: pos_core::CorrelationId,
+    ) -> Result<Option<Event>, CoreError> {
+        self.read_located_export_claim(timeline, |event| {
+            event.event_type.as_str() == EXPORT_VOLUME_EVENT_TYPE
+                && event.correlation_id == Some(correlation)
+        })
+    }
+
+    fn count_export_requests(
+        &self,
+        timeline: TimelineId,
+        maximum: usize,
+    ) -> Result<usize, CoreError> {
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            Ok(store.timelines.get(&timeline).map_or(0, |state| {
+                state
+                    .events
+                    .iter()
+                    .filter(|event| event.event_type.as_str() == EXPORT_REQUEST_EVENT_TYPE)
+                    .take(maximum.saturating_add(1))
+                    .count()
+            }))
+        })
     }
 
     fn root_timeline_count_bounded(&self, maximum: usize) -> Result<usize, CoreError> {
@@ -11219,6 +11360,66 @@ mod tests {
         BOUNDED_EVENTS_EXAMINED.with(|count| assert_eq!(count.get(), 1));
     }
 
+    /// A stopping read counts no Event of an owned Timeline whose key epoch is
+    /// missing.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_stopping_read_refuses_an_owned_timeline_without_a_key_epoch() {
+        let mut store = new_store();
+        let meta = TimelineMeta::root_owned("owned", EntityId::new());
+        let timeline = store.create_timeline_with_meta(meta).test_ok().id();
+        let draft = make_draft(EntityId::new(), b"0123456789");
+        store.append(timeline, &[draft]).test_ok();
+        store.key_epochs.remove(&timeline);
+        let bounds = EventReadBounds::new(64, 64, 1, 8).with_stop_after_bytes(0, 0);
+
+        let refused = store.read_bounded(timeline, SeqRange::all(), bounds);
+        assert!(matches!(
+            refused,
+            Err(CoreError::Storage(text)) if text == "an owned Timeline has no key epoch"
+        ));
+    }
+
+    /// Three Events on a root and two on its Fork, each of 20 payload and
+    /// type bytes, which a stopping read counts as 84.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_stopping_read_answers_through_the_event_that_reaches_its_stop() {
+        let mut store = new_store();
+        let root = store.create_timeline("root").test_ok();
+        let entity = EntityId::new();
+        let drafts: Vec<_> = (0..3).map(|_| make_draft(entity, b"0123456789")).collect();
+        store.append(root.id(), &drafts).test_ok();
+        let child = store.fork(root.id(), Seq::from_u64(3), "child").test_ok();
+        store.append(child.id(), &drafts[..2]).test_ok();
+        let bounds = EventReadBounds::new(64, 64, 1, 8);
+
+        for (stop, events, takes) in [
+            (0, 1, [1, 0]),
+            (168, 2, [2, 0]),
+            (169, 3, [3, 0]),
+            (253, 4, [3, 1]),
+            (100_000, 5, [3, 2]),
+        ] {
+            let stopping = bounds.with_stop_after_bytes(stop, 64);
+            let read = store
+                .read_bounded(child.id(), SeqRange::all(), stopping)
+                .test_ok();
+            assert_eq!(read.len(), events, "stop {stop}");
+            let chain = [root.id(), child.id()];
+            let planned = store
+                .plan_bounded_events(&chain, SeqRange::all(), stopping, Instant::now())
+                .and_then(|plans| store.plans_before_stop(plans, stopping))
+                .test_ok();
+            let planned: Vec<_> = planned.iter().map(|plan| plan.take).collect();
+            assert_eq!(planned, takes, "stop {stop}");
+        }
+        let whole = store
+            .read_bounded(child.id(), SeqRange::all(), bounds)
+            .test_ok();
+        assert_eq!(whole.len(), 5);
+    }
+
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn bounded_read_fails_closed_when_memory_sequence_metadata_is_corrupt() {
@@ -11796,7 +11997,7 @@ mod tests {
         gate.freeze_timeline_for_test(both);
         let permit = gate.host_timeline_read_permit();
         let rows = store
-            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], None, 10)
             .test_ok();
         let flags = rows
             .iter()
@@ -11829,7 +12030,7 @@ mod tests {
             .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
         let permit = gate.host_timeline_read_permit();
         let rows = store
-            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], None, 10)
             .test_ok();
         let withheld = rows
             .iter()
@@ -18078,7 +18279,7 @@ mod admitted_fork_deletion {
             store.pipeline_admission_receipts.len(),
             store.counterfactual_forks.len(),
             store.counterfactual_generation_floors.len(),
-            store.dependency_prefixes.len(),
+            store.dependency_prefixes.sets.len(),
             store.fork_admissions.len(),
             store.fork_admission_operations.len(),
             store.fork_classifier_sources.len(),

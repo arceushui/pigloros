@@ -21,8 +21,8 @@
 use pos_core::{
     assemble_factual_tick, pipeline_draft_vector_digest_v1, AppendIdentity, CoreError, EventDraft,
     FactualAdmissionPortV1, FactualDependencyErrorV1, FactualPrefixReadPortV1,
-    FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1, Hash,
-    PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1, PipelineAttemptDraftV1,
+    FactualSegmentBindingV1, FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1,
+    Hash, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1, PipelineAttemptDraftV1,
     PipelineAttemptIdV1, PipelineAttemptV1, PipelineCommitReceiptV1, PipelineContractErrorV1,
     PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1, PipelineObservationAnchorV1,
     PipelineOutcomeV1, PipelinePreconditionV1, PipelineReceiptLookupV1,
@@ -30,7 +30,7 @@ use pos_core::{
     PIPELINE_CONTRACT_VERSION_V1,
 };
 
-use super::{ensure_set_headroom_with, factual_dependencies::next_factual_tick, PluginRegistry};
+use super::{factual_dependencies::next_factual_tick, next_segment_with, PluginRegistry};
 use crate::error::ActionSubmissionError;
 
 const APPROVAL_DOMAIN: &[u8] = b"PiglorOS.HumanDomainApproval.v1\0";
@@ -155,18 +155,21 @@ impl PluginRegistry {
         let timeline = admission.observation.timeline_id();
         // Refuse the action while the Timeline cannot take one more worst-case
         // Tick (ADR-064 Revision 3, R3.10), before the `ActionApprover` runs.
-        let headroom = ensure_set_headroom_with(
+        let segment = next_segment_with(
             &*port,
             timeline,
             HumanActionAdmissionErrorV1::Store,
             HumanActionAdmissionErrorV1::DependencyDeclaration,
         );
-        headroom
-            .and_then(|()| {
+        segment
+            .and_then(|segment| {
                 self.submit_action(timeline, proposal)
+                    .map(|draft| (segment, draft))
                     .map_err(HumanActionAdmissionErrorV1::Submission)
             })
-            .and_then(|draft| bound_human_basis(port, admission, proposal, draft))
+            .and_then(|(segment, draft)| {
+                bound_human_basis(port, (admission, segment), proposal, draft)
+            })
             .and_then(|basis| {
                 port.admit_pipeline_batch(&basis)
                     .map_err(HumanActionAdmissionErrorV1::Store)
@@ -198,13 +201,14 @@ fn settle_human_outcome(
 /// is at (ADR-064 R3.8.3).
 fn bound_human_basis(
     port: &dyn FactualAdmissionPortV1,
-    admission: &HumanActionAdmissionV1,
+    (admission, segment): (&HumanActionAdmissionV1, FactualSegmentBindingV1),
     proposal: &ProposedAction,
     draft: EventDraft,
 ) -> Result<PipelineAdmissionBasisV1, HumanActionAdmissionErrorV1> {
     let drafts = vec![draft];
     let evidence = approval_evidence(admission, proposal, &drafts);
-    human_dependencies(port, admission, evidence, &drafts).and_then(|dependencies| {
+    let attempt = (admission, segment);
+    human_dependencies(port, attempt, evidence, &drafts).and_then(|dependencies| {
         human_basis(admission, evidence, drafts, dependencies)
             .map_err(HumanActionAdmissionErrorV1::Contract)
     })
@@ -214,7 +218,7 @@ fn bound_human_basis(
 /// human-ingress node per draft and no edge (R3.4.5).
 fn human_dependencies(
     port: &dyn FactualPrefixReadPortV1,
-    admission: &HumanActionAdmissionV1,
+    (admission, segment): (&HumanActionAdmissionV1, FactualSegmentBindingV1),
     evidence: Hash,
     drafts: &[EventDraft],
 ) -> Result<FactualTickDependenciesV1, HumanActionAdmissionErrorV1> {
@@ -233,6 +237,7 @@ fn human_dependencies(
                 attempt_id: admission.attempt_id,
                 evidence_digest: evidence,
                 authority_grant: admission.authority_grant,
+                segment,
             };
             let shape = FactualTickShapeV1::Human(drafts.to_vec());
             assemble_factual_tick(&context, &shape)

@@ -725,6 +725,15 @@ const MAX_CHECK_CALLS: usize = 1_000;
 struct FailingReads(CounterfactualStoreErrorV1);
 
 impl CounterfactualDependencyReadPortV1 for FailingReads {
+    fn read_sealed_prefix(
+        &self,
+        _: pos_core::TimelineId,
+        _: u64,
+        _: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        Err(self.0)
+    }
+
     fn read_dependency_nodes(
         &self,
         _: &DependencyPageRequestV1,

@@ -225,12 +225,14 @@ journalctl -u piglor-gateway-export-signer-provision.service
 
 With the drop-in of step 5, the Gateway signs each export with this key, and the page says "The
 export manifest is signed." Give the public key line to whoever checks an export, apart from the
-export itself. **Save export** puts the signature in `signature.json`, beside the export's parts in
-`members/`.
+export itself. **Save export** saves one file for each volume of an export, with that volume's
+signature in `signature.json` beside its parts in `members/`.
 
 The encrypted credential is the only copy of this key. If it is lost, the Gateway no longer starts with the drop-in of step 5.
 Run the first two commands above again (they make a new key and register it),
-then start the Gateway. The journal shows a new public key line, which replaces the old one.
+then start the Gateway. The journal shows a new public key line, which replaces the old one. Keep
+the old line too: exports signed before are checked with it, and a series whose volumes were signed
+with both keys needs both.
 
 ## 5. Serve with erasure
 
@@ -409,8 +411,8 @@ reaches that session's compositor and no other. What the person copies can be pa
 closes when the Gateway stops. After a start, the person opens the icon again.
 
 The browser keeps its profile and downloads in `/var/lib/piglor-browser/<user id>`. It can put links
-there, so never copy from it as root. To give the person the files they downloaded, such as export
-members, run this as root with a folder that does not exist yet:
+there, so never copy from it as root. To give the person the files they downloaded, such as saved
+exports, run this as root with a folder that does not exist yet:
 
 ```bash
 piglor-copy-downloads <user> /home/<user>/piglor-downloads

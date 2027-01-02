@@ -15,6 +15,8 @@ pub use consent_snapshot::ConsentSnapshotReadErrorV1;
 pub use person_data::{OpenedDataHoldV1, PersonDataSupportV1};
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 pub use qualified_store::ErasureHostCloseErrorV1;
+pub use subject_export_pins::{ExportPersonKeyV1, ExportRevisionRowV1};
+pub use subject_export_reads::export_logical_history_v1;
 #[cfg(target_os = "linux")]
 mod local_lifecycle;
 #[cfg(target_os = "linux")]
@@ -25,6 +27,7 @@ mod person_data;
 mod qualified_store;
 mod revision_fence;
 mod signed_range_read;
+mod subject_export_pins;
 mod subject_export_reads;
 #[cfg(any(test, feature = "test-support"))]
 mod test_person_keys;
@@ -86,6 +89,7 @@ use pos_core::{
     LocalErasureIdempotencyV1, LocalErasureSelectorV1, PrincipalRefV1,
     ERASURE_RETAINED_OBJECT_MAX_BYTES_V1, LOCAL_ERASURE_ATTEMPT_WINDOW_V1,
 };
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 #[cfg(target_os = "linux")]
 use pos_store::plugin_trust_registry::PluginTrustPolicyRegistryV1;
 use pos_store::{
@@ -779,6 +783,7 @@ pub struct ErasureCoordinatorCompositionV1 {
     coordinator: ErasureReferenceV1,
     world_replay_verifier: Option<Arc<dyn WorldReplayVerifierV1>>,
     local_submission: Option<LocalErasureSubmissionBindingV1>,
+    segment_rollover: SegmentRolloverV1,
 }
 
 /// What the host needs to build a Local erasure submission (ADR-136 §6).
@@ -1242,7 +1247,23 @@ impl ErasureCoordinatorCompositionV1 {
             coordinator,
             world_replay_verifier: None,
             local_submission: None,
+            segment_rollover: SegmentRolloverV1::Active,
         })
+    }
+
+    /// Open the store with `rollover` for its factual dependency segments;
+    /// rollover is active unless a host chooses otherwise.
+    #[must_use]
+    pub const fn with_segment_rollover(mut self, rollover: SegmentRolloverV1) -> Self {
+        self.segment_rollover = rollover;
+        self
+    }
+
+    /// The chosen segment rollover, for a test of a host's choice.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn segment_rollover(&self) -> SegmentRolloverV1 {
+        self.segment_rollover
     }
 
     /// The composed authority, for public tests that evaluate it directly
@@ -1289,6 +1310,7 @@ impl ErasureCoordinatorCompositionV1 {
             coordinator: ErasureReferenceV1::from_digest([0xee; 32]),
             world_replay_verifier: None,
             local_submission: None,
+            segment_rollover: SegmentRolloverV1::Active,
         }
     }
 
@@ -2126,14 +2148,34 @@ impl OwnedErasureStoreV1 {
     }
 }
 
-fn open_host_store(config: StoreConfig) -> Result<Box<HostStoreObjectV1>, CoreError> {
+fn open_host_store(
+    config: StoreConfig,
+    rollover: SegmentRolloverV1,
+) -> Result<Box<HostStoreObjectV1>, CoreError> {
     match config {
-        StoreConfig::Memory => Ok(Box::new(pos_store::memory::MemoryStore::new())),
-        StoreConfig::Sqlite { path } => pos_store::sqlite::SqliteStore::open(&path)
-            .map(|store| Box::new(store) as Box<HostStoreObjectV1>),
-        StoreConfig::SqliteInMemory => pos_store::sqlite::SqliteStore::open_in_memory()
-            .map(|store| Box::new(store) as Box<HostStoreObjectV1>),
+        StoreConfig::Memory => Ok(Box::new(memory_host_store(rollover))),
+        StoreConfig::Sqlite { path } => {
+            sqlite_host_store(pos_store::sqlite::SqliteStore::open(&path), rollover)
+                .map(|store| Box::new(store) as Box<HostStoreObjectV1>)
+        }
+        StoreConfig::SqliteInMemory => {
+            sqlite_host_store(pos_store::sqlite::SqliteStore::open_in_memory(), rollover)
+                .map(|store| Box::new(store) as Box<HostStoreObjectV1>)
+        }
     }
+}
+
+/// A new Memory store for a host, with its choice of segment rollover.
+fn memory_host_store(rollover: SegmentRolloverV1) -> pos_store::memory::MemoryStore {
+    pos_store::memory::MemoryStore::new().with_segment_rollover(rollover)
+}
+
+/// An opened `SQLite` store for a host, with its choice of segment rollover.
+fn sqlite_host_store(
+    opened: Result<pos_store::sqlite::SqliteStore, CoreError>,
+    rollover: SegmentRolloverV1,
+) -> Result<pos_store::sqlite::SqliteStore, CoreError> {
+    opened.map(|store| store.with_segment_rollover(rollover))
 }
 
 const fn is_leased(permit: &ConsentAppendPermit) -> bool {
@@ -2156,13 +2198,18 @@ fn committed_fork_child(execution: &ForkDeliveryExecutionV1) -> Option<TimelineI
 
 fn open_gateway_host_store(
     config: StoreConfig,
+    rollover: SegmentRolloverV1,
 ) -> Result<Box<dyn ErasureGatewayHostStore>, CoreError> {
     match config {
-        StoreConfig::Memory => Ok(Box::new(pos_store::memory::MemoryStore::new())),
-        StoreConfig::Sqlite { path } => pos_store::sqlite::SqliteStore::open(&path)
-            .map(|store| Box::new(store) as Box<dyn ErasureGatewayHostStore>),
-        StoreConfig::SqliteInMemory => pos_store::sqlite::SqliteStore::open_in_memory()
-            .map(|store| Box::new(store) as Box<dyn ErasureGatewayHostStore>),
+        StoreConfig::Memory => Ok(Box::new(memory_host_store(rollover))),
+        StoreConfig::Sqlite { path } => {
+            sqlite_host_store(pos_store::sqlite::SqliteStore::open(&path), rollover)
+                .map(|store| Box::new(store) as Box<dyn ErasureGatewayHostStore>)
+        }
+        StoreConfig::SqliteInMemory => {
+            sqlite_host_store(pos_store::sqlite::SqliteStore::open_in_memory(), rollover)
+                .map(|store| Box::new(store) as Box<dyn ErasureGatewayHostStore>)
+        }
     }
 }
 
@@ -2311,7 +2358,8 @@ impl ErasureExecutionHostV1 {
         config: StoreConfig,
         limits: ErasureRecoveryLimitsV1,
     ) -> Result<Self, ErasureHostErrorV1> {
-        let store = open_host_store(config).map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+        let store = open_host_store(config, SegmentRolloverV1::Active)
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
         Self::recover_verified_empty_with_limits(store, limits)
     }
 
@@ -2344,7 +2392,8 @@ impl ErasureExecutionHostV1 {
         composition: &ErasureCoordinatorCompositionV1,
         limits: ErasureRecoveryLimitsV1,
     ) -> Result<Self, ErasureHostErrorV1> {
-        let store = open_host_store(config).map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+        let store = open_host_store(config, composition.segment_rollover)
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
         Self::recover_with_composition(store, composition, limits)
     }
 
@@ -2442,8 +2491,8 @@ impl ErasureExecutionHostV1 {
         config: StoreConfig,
         limits: ErasureRecoveryLimitsV1,
     ) -> Result<Self, ErasureHostErrorV1> {
-        let store =
-            open_gateway_host_store(config).map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+        let store = open_gateway_host_store(config, SegmentRolloverV1::Active)
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
         Self::recover_verified_empty_gateway_with_limits(store, limits)
     }
 
@@ -2457,8 +2506,8 @@ impl ErasureExecutionHostV1 {
         composition: &ErasureCoordinatorCompositionV1,
         limits: ErasureRecoveryLimitsV1,
     ) -> Result<Self, ErasureHostErrorV1> {
-        let store =
-            open_gateway_host_store(config).map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+        let store = open_gateway_host_store(config, composition.segment_rollover)
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
         Self::recover_gateway_with_composition(store, composition, limits)
     }
 
@@ -2496,6 +2545,14 @@ impl ErasureExecutionHostV1 {
     #[cfg(any(test, feature = "test-support"))]
     pub fn freeze_timeline_for_test(&self, timeline: TimelineId) {
         self.gate.freeze_timeline_for_test(timeline);
+    }
+
+    /// Lift that freeze again, as a rejected erasure request does.
+    ///
+    /// This is available only to test targets.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_timeline_freeze_for_test(&self, timeline: TimelineId) {
+        self.gate.lift_timeline_freeze_for_test(timeline);
     }
 
     /// Borrow the owned store's ADR-106 bootstrap port.
@@ -3078,6 +3135,21 @@ impl ErasureExecutionHostV1 {
         stop: Arc<AtomicBool>,
     ) -> OpenedDataHoldV1 {
         self.opened_data.hold(timeline, stop)
+    }
+
+    /// Say that a run now holds data opened under `person`'s key in memory,
+    /// until the returned value is dropped.
+    ///
+    /// A key step of that person meanwhile records their key as pending,
+    /// leaves it in its key file and sets `stop`, as
+    /// [`Self::hold_opened_data`] does for a Timeline.
+    #[must_use]
+    pub fn hold_opened_person_data(
+        &self,
+        person: EntityId,
+        stop: Arc<AtomicBool>,
+    ) -> OpenedDataHoldV1 {
+        self.opened_data.hold_person(person, stop)
     }
 
     /// Bind the independently owned consent authority before Gateway commands
@@ -6909,6 +6981,41 @@ mod tests {
         ErasureReferenceV1::from_digest([seed; 32])
     }
 
+    /// A composition keeps segment rollover on until its host switches it
+    /// off, and each host store takes the choice.
+    #[test]
+    fn a_host_store_takes_the_composition_segment_rollover(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let closed = ErasureCoordinatorCompositionV1::closed();
+        assert_eq!(closed.segment_rollover(), SegmentRolloverV1::Active);
+        for rollover in [SegmentRolloverV1::Off, SegmentRolloverV1::Active] {
+            let composition = closed.clone().with_segment_rollover(rollover);
+            assert_eq!(composition.segment_rollover(), rollover);
+            let memory = memory_host_store(rollover);
+            assert_eq!(memory.segment_rollover_for_test(), rollover);
+            let opened = pos_store::sqlite::SqliteStore::open_in_memory();
+            let sqlite = sqlite_host_store(opened, rollover)?;
+            assert_eq!(sqlite.segment_rollover_for_test(), rollover);
+            for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+                let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+                let standard = ErasureExecutionHostV1::open_with_authority(
+                    config.clone(),
+                    &composition,
+                    limits,
+                )?
+                .segment_rollover_for_test();
+                let gateway = ErasureExecutionHostV1::open_gateway_with_authority(
+                    config,
+                    &composition,
+                    limits,
+                )?
+                .segment_rollover_for_test();
+                assert_eq!([standard, gateway], [rollover; 2]);
+            }
+        }
+        Ok(())
+    }
+
     fn empty_authority_view() -> Result<HostAuthorityViewV1<'static>, ErasureErrorV1> {
         ErasurePersistenceInventorySnapshotV1::new(Vec::new(), Vec::new(), 1)
             .and_then(|inventory| {
@@ -7936,11 +8043,11 @@ mod tests {
             pos_core::FactualPrefixReadPortV1::last_step_node(&self.inner, timeline, owner)
         }
 
-        fn factual_set_counts(
+        fn next_factual_segment(
             &self,
             timeline: TimelineId,
-        ) -> Result<pos_core::RecordedSetCountsV1, CoreError> {
-            pos_core::FactualPrefixReadPortV1::factual_set_counts(&self.inner, timeline)
+        ) -> Result<pos_core::FactualNextSegmentV1, CoreError> {
+            pos_core::FactualPrefixReadPortV1::next_factual_segment(&self.inner, timeline)
         }
 
         fn fold_cursor(
@@ -8188,6 +8295,21 @@ mod tests {
     }
 
     impl pos_core::CounterfactualDependencyReadPortV1 for FaultStoreV1 {
+        fn read_sealed_prefix(
+            &self,
+            timeline: pos_core::TimelineId,
+            through_tick: u64,
+            digests: &[pos_core::Hash],
+        ) -> Result<Option<pos_core::SealedPrefixV1>, pos_core::CounterfactualStoreErrorV1>
+        {
+            pos_core::CounterfactualDependencyReadPortV1::read_sealed_prefix(
+                &self.inner,
+                timeline,
+                through_tick,
+                digests,
+            )
+        }
+
         fn read_dependency_nodes(
             &self,
             request: &pos_core::DependencyPageRequestV1,
@@ -8583,6 +8705,14 @@ mod tests {
             person_data::PersonDataStoreV1::recorded_timeline_owner(&self.inner, permit, timeline)
         }
 
+        fn timeline_person_key(
+            &self,
+            permit: &pos_core::HostTimelineReadPermitV1,
+            timeline: TimelineId,
+        ) -> Result<Option<pos_store::person_seal::PersonKeyAtV1>, CoreError> {
+            person_data::PersonDataStoreV1::timeline_person_key(&self.inner, permit, timeline)
+        }
+
         fn room_request_mac(
             &self,
             person: EntityId,
@@ -8708,6 +8838,10 @@ mod tests {
 
         fn is_owner_store(&self) -> bool {
             false
+        }
+
+        fn segment_rollover(&self) -> SegmentRolloverV1 {
+            self.inner.segment_rollover_for_test()
         }
 
         fn close_store(self: Box<Self>) -> Result<(), super::ErasureHostCloseErrorV1> {
@@ -9124,6 +9258,23 @@ mod tests {
             local_seq: Seq,
         ) -> Result<Option<std::num::NonZeroU64>, pos_core::GatewayModeBindingErrorV1> {
             pos_core::GatewayModeBindingPortV1::load_commit_epoch(&self.inner, timeline, local_seq)
+        }
+
+        fn load_commit_epochs(
+            &self,
+            timeline: TimelineId,
+            first: Seq,
+            last: Seq,
+        ) -> Result<
+            std::collections::BTreeSet<std::num::NonZeroU64>,
+            pos_core::GatewayModeBindingErrorV1,
+        > {
+            pos_core::GatewayModeBindingPortV1::load_commit_epochs(
+                &self.inner,
+                timeline,
+                first,
+                last,
+            )
         }
     }
 
@@ -10747,7 +10898,7 @@ mod tests {
         assert!(bound[1].is_none());
         let owner = FactualOwnerIdV1::new(owner_name);
         assert_eq!(store.last_step_node(timeline, &owner)?, Some(step));
-        let counts = store.factual_set_counts(timeline)?;
+        let counts = store.next_factual_segment(timeline)?.open_counts;
         assert_eq!(counts.nodes, 1);
         Ok(())
     }
@@ -12142,11 +12293,18 @@ mod tests {
         let host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
         let timeline = TimelineId::new();
         let stop = Arc::<AtomicBool>::default();
+        let person = EntityId::new();
+        let owner = pos_crypto::subject_key::subject_owner_id(person)?;
+        let owner = pos_core::OwnerIdV1::new(owner)?;
         let hold = host.hold_opened_data(timeline, Arc::clone(&stop));
-        assert!(host.opened_data.ask_to_stop(&[timeline]));
+        assert!(host.opened_data.ask_to_stop(&[timeline], owner));
         assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
         drop(hold);
-        assert!(!host.opened_data.ask_to_stop(&[timeline]));
+        assert!(!host.opened_data.ask_to_stop(&[timeline], owner));
+        let hold = host.hold_opened_person_data(person, Arc::clone(&stop));
+        assert!(host.opened_data.ask_to_stop(&[], owner));
+        drop(hold);
+        assert!(!host.opened_data.ask_to_stop(&[], owner));
         Ok(())
     }
 

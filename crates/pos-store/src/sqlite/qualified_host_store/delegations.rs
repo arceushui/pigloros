@@ -1,7 +1,9 @@
 #![cfg(any(test, feature = "test-support"))]
 //! The one-line delegations of the host store ports: each is one guarded call.
 
-use std::num::NonZeroUsize;
+use std::{collections::BTreeSet, num::NonZeroUsize};
+
+use crate::person_seal::PersonKeyAtV1;
 
 use pos_core::{
     AdapterCallReservationOutcomeV1, AdapterCallReservationV1, AdapterRecordingSessionV1,
@@ -20,22 +22,21 @@ use pos_core::{
     ErasureReferenceV1, ErasureStateV1, ErasureTopologyTransitionPermitV1,
     ErasureVerifiedInventoryV1, Event, EventDraft, EventId, EventReadBounds, ExportSealDraftV1,
     ExportSealErasurePermitV1, ExportSealErrorV1, ExportSealStateV1, FactualCutV1,
-    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    ForkAdmissionHostCommandV1, ForkAdmissionHostRecordV1, ForkAdmissionInitializeChallengeV1,
-    ForkAdmissionOpenChallengeV1, ForkAdmissionOperationResultV1, ForkAdmissionRecordV1,
-    ForkAdmissionRecoveryProofV1, ForkAppendSourceIdentityV1, ForkClassifierSourceV1,
-    ForkGenerationV1, GatewayModeBindPermitV1, GatewayModeBindingErrorV1,
-    GatewayModeBindingHistoryEntryV1, GatewayModeBindingRecordV1, GatewayModeMigrationPermitV1,
-    GatewayModeProfileRefV1, GatewayModeRotationPermitV1, GatewayRevisionCommitV1,
-    GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1,
-    GatewayRevisionKeyV1, GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash,
-    KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryStateV1,
-    OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PipelineAdmissionBasisV1,
-    PipelineAdmissionFenceV1, PipelineAttemptIdV1, PipelineDraftBatchV1, PipelineOutcomeV1,
-    PipelineReceiptLookupV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
-    PreparedErasureRecoveryErrorV1, PublicKey, PurgeOutcome, RecordedSetCountsV1, Seq, SeqRange,
-    Signature, StoredErasureManifestV1, TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta,
-    WallTime,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualNextSegmentV1,
+    FactualOwnerIdV1, ForkAdmissionHostCommandV1, ForkAdmissionHostRecordV1,
+    ForkAdmissionInitializeChallengeV1, ForkAdmissionOpenChallengeV1,
+    ForkAdmissionOperationResultV1, ForkAdmissionRecordV1, ForkAdmissionRecoveryProofV1,
+    ForkAppendSourceIdentityV1, ForkClassifierSourceV1, ForkGenerationV1, GatewayModeBindPermitV1,
+    GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1, GatewayModeBindingRecordV1,
+    GatewayModeMigrationPermitV1, GatewayModeProfileRefV1, GatewayModeRotationPermitV1,
+    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1,
+    GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionStateV1,
+    GatewayRevisionTombstoneV1, Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistryStateV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionFenceV1, PipelineAttemptIdV1, PipelineDraftBatchV1,
+    PipelineOutcomeV1, PipelineReceiptLookupV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
+    PreparedErasureRecoveryErrorV1, PublicKey, PurgeOutcome, Seq, SeqRange, Signature,
+    StoredErasureManifestV1, TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta, WallTime,
 };
 
 use pos_conformance::PluginTrustPolicyAnchorV1;
@@ -136,7 +137,10 @@ delegate! {
         exclusive fork(parent: TimelineId, at_seq: Seq, name: &str) -> Result<Timeline, CoreError>;
         exclusive fork_for_host_transition_with_meta(permit: &ErasureTopologyTransitionPermitV1, parent: TimelineId, at_seq: Seq, meta: TimelineMeta) -> Result<Timeline, CoreError>;
         shared list_timelines() -> Result<Vec<Timeline>, CoreError>;
-        shared list_subject_timeline_scope_for_host(permit: &pos_core::HostTimelineReadPermitV1, owner: pos_core::EntityId, excluded: &[TimelineId], maximum: usize) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError>;
+        shared list_subject_timeline_scope_for_host(permit: &pos_core::HostTimelineReadPermitV1, owner: pos_core::EntityId, excluded: &[TimelineId], from: Option<TimelineId>, maximum: usize) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError>;
+        shared read_export_claim_by_entity(timeline: TimelineId, entity: pos_core::EntityId) -> Result<Option<Event>, CoreError>;
+        shared read_export_claim_by_correlation(timeline: TimelineId, correlation: pos_core::CorrelationId) -> Result<Option<Event>, CoreError>;
+        shared count_export_requests(timeline: TimelineId, maximum: usize) -> Result<usize, CoreError>;
         shared root_timeline_count_bounded(maximum: usize) -> Result<usize, CoreError>;
         shared get_timeline(id: TimelineId) -> Result<Option<Timeline>, CoreError>;
         shared get_timeline_for_host_transition(permit: &ErasureTopologyTransitionPermitV1, id: TimelineId) -> Result<Option<Timeline>, CoreError>;
@@ -289,6 +293,7 @@ delegate! {
         shared load_mode_binding() -> Result<Option<GatewayModeBindingRecordV1>, GatewayModeBindingErrorV1>;
         shared load_mode_binding_history() -> Result<Vec<GatewayModeBindingHistoryEntryV1>, GatewayModeBindingErrorV1>;
         shared load_commit_epoch(timeline: TimelineId, local_seq: Seq) -> Result<Option<NonZeroU64>, GatewayModeBindingErrorV1>;
+        shared load_commit_epochs(timeline: TimelineId, first: Seq, last: Seq) -> Result<BTreeSet<NonZeroU64>, GatewayModeBindingErrorV1>;
     }
     crate::ForkReplayAuthorityReadPortV1 => {
         shared fork_replay_logical_head(timeline_id: TimelineId, effective_max_fork_depth: usize, budget: &mut ForkReplayReadBudgetV1<'_>) -> Result<pos_core::Seq, ForkReplayLineageReadErrorV1>;
@@ -382,6 +387,7 @@ delegate! {
         shared read_dependency_nodes(request: &DependencyPageRequestV1) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1>;
         shared read_dependency_edges(request: &DependencyPageRequestV1) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1>;
         shared count_dependency_edges(scope: pos_core::DependencyReadScopeV1) -> Result<u64, CounterfactualStoreErrorV1>;
+        shared read_sealed_prefix(timeline: TimelineId, through_tick: u64, digests: &[Hash]) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1>;
     }
     pos_core::FactualPrefixReadPortV1 => {
         shared last_committed_factual_tick(timeline: TimelineId) -> Result<FactualHeadV1, CoreError>;
@@ -389,7 +395,7 @@ delegate! {
         shared nodes_for_committed_events(timeline: TimelineId, seqs: &[Seq]) -> Result<Vec<Option<DependencyNodeRecordV1>>, CoreError>;
         shared nodes_by_digest(timeline: TimelineId, digests: &[Hash]) -> Result<Vec<Option<pos_core::factual_dependency::BoundFactualNodeV1>>, CoreError>;
         shared last_step_node(timeline: TimelineId, owner: &FactualOwnerIdV1) -> Result<Option<DependencyNodeRecordV1>, CoreError>;
-        shared factual_set_counts(timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError>;
+        shared next_factual_segment(timeline: TimelineId) -> Result<FactualNextSegmentV1, CoreError>;
         shared fold_cursor(timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError>;
         shared fold_window(timeline: TimelineId, after: Seq, through: Seq) -> Result<FactualFoldWindowV1, CoreError>;
     }
@@ -442,6 +448,18 @@ impl QualifiedHostStoreV1 {
         timeline: TimelineId,
     ) -> Result<Option<pos_core::EntityId>, CoreError> {
         self.call(|store| store.recorded_timeline_owner(permit, timeline))
+    }
+
+    /// [`SqliteStore::timeline_person_key`] in one guarded call.
+    ///
+    /// # Errors
+    /// Returns the error of the read, or of a call refused before it began.
+    pub fn timeline_person_key(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        self.call(|store| store.timeline_person_key(permit, timeline))
     }
 
     /// [`SqliteStore::timeline_ids_with_name_prefix`] in one guarded call.

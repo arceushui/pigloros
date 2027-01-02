@@ -114,6 +114,12 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   `getScenarioRoomRevision`, `deriveScenarioRoomRevision` and an exact retry of the request that
   created the room answer its maker `410 deleted`, after the authority decision and the consent
   check.
+- A room may ask for no backup of its resident keys with `resident_key_backup`, whose only value
+  is `none`; any other value, `null` included, is `400 invalid-request`. The descriptor has the
+  member only when the room set it, so a room without it keeps its bytes and its
+  `descriptor_hash`. The choice is fixed when the room is created: a derived revision may repeat
+  it, or leave it out and keep the room's own value, and one that names `none` for a room that did
+  not set it is `400 invalid-request`. The Gateway records the choice; it assigns no room keys yet.
 - A malformed body, a missing or malformed `Idempotency-Key` and a malformed room ID are
   `400 invalid-request` before the authority decision and before any lookup; every other
   answer of a room operation follows the decision. An `Idempotency-Key` of a room operation is
@@ -861,10 +867,12 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   engine, a `degraded` resource never claims `exact`, and an ensemble's claim is
   `incompatible-profile` if any Fork's is and otherwise the weakest Fork claim.
 - **Replay.** `createReplay` names an export of the acting entity (`export_id`), its current
-  manifest digest (`expected_manifest_digest`) and one `events` member (`timeline_id`); an unknown
+  manifest digest (`expected_manifest_digest`) and one Timeline with `events` members
+  (`timeline_id`); an unknown
   or foreign export, another Timeline or another digest is `404`. The Gateway rebuilds the export
-  to check it, under the export build slot: a running build is a retryable `429`, and a rebuild
-  past its time limit a retryable `504`. A Timeline without a Replay record is
+  to check it, under the export build slot: a running build is a retryable `429`, a rebuild past
+  its time limit a retryable `504`, and an item that changes during the rebuild a retryable
+  `503`. A Timeline without a Replay record is
   `409 artifact-missing`, an export of another release `409 incompatible-profile`, and a record
   weaker than `minimum_replay_claim` `409 replay-claim-insufficient`. If the subject's own erasure
   reaches the Replay before it runs it ends `failed` with `input-deleted`, and if the manifest
@@ -1068,9 +1076,13 @@ to the TRX1 `export_id`.
   erased one a member that keeps only the
   revision's identity and subject and is `structural-only`, so an export that lists an erased
   revision never claims `exact`. No other subject's revision is listed.
-- **Counterfactual requests and results.** An `include` of `ensemble` adds at most one member,
-  after the revisions, when the actor's `counterfactual-results` root exists: an `EXC1` record of
-  that root up to its pinned head. A request content or result record, an ensemble's result
+- **Parts.** A Timeline is one or more `events` members, in order, each an `EXE3` record of at
+  most `export_member_bytes`; an empty Timeline is one part with no rows. A part also ends before
+  the rows it reads would pass 8 MiB or name a 65th produced-under binding. Each row keeps its
+  own local sequence, and every part of a Timeline has the same header fields.
+- **Counterfactual requests and results.** An `include` of `ensemble` adds one or more members,
+  after the revisions, when the actor's `counterfactual-results` root exists: `EXC2` records, the
+  parts of that root up to its pinned head. A request content or result record, an ensemble's result
   included, is a disclosed row, also for
   Forks that never ran; an ensemble's result keeps its measured values whatever the grant; every other Event is a withheld row, with reason 1 for a
   subject-controlled type and reason 2 for any other. A disclosed row is a form of the stored
@@ -1078,60 +1090,87 @@ to the TRX1 `export_id`.
   kept whatever the Event's entity, and it holds what the subject wrote, any Intervention target
   text included. It also holds the request digest and the provenance items of a result
   (descriptor hash, parent head and Tick boundary sequences, scheduler seed and Plugin composition
-  hash), which the Fork and ensemble reads do not show. The member counts against the same bounds
-  as the other data members, so an export of `ensemble` can pass `export_read_bytes` while an
-  export of `events` succeeds. No complete access copy is promised: the computed suffixes are not
-  exported.
+  hash), which the Fork and ensemble reads do not show. These members count against the same
+  bounds as the other data members, so the root may need volumes of its own. No complete access
+  copy is promised: the computed suffixes are not exported.
+- **Series.** An export is one **volume** of a **series**, and a large history takes several.
+  Items have one fixed order: the subject's Timelines by ID, parts and rows ascending, then the
+  revisions by key, then the counterfactual root by parts. A volume takes the longest run of
+  items from its start that stays within `export_members` (its data members at most 1,022, so
+  that an `EXP1` member always fits), `export_bytes`, `export_read_bytes` and
+  `export_mode_profiles`. Reaching a bound ends the volume and is never a refusal, and neither
+  the number of volumes nor the total size of a series is limited. A Timeline is cut between two
+  parts only if it does not fit in one volume; otherwise the volume ends before it.
+  `createExport` without `continue_from` starts a series; with `continue_from`, the `export_id`
+  of a volume whose `series.more` is true, it makes the next volume, with the same `include`. A
+  volume has at most one successor, so a series is a chain.
+- **Not one moment.** Each volume pins its own items. Everything that existed when volume 1 was
+  made is listed in some volume, except a `counterfactual-results` root that was closed before
+  the series reached it; its content is included if it is readable when its volume is made, and
+  otherwise it is listed without bytes. Newer items may also appear.
 - **Admission.** A malformed body, an `external_copy_acknowledged` that is not `true`, an
   `include` outside `events`, `revisions` and `ensemble` and a missing or malformed `Idempotency-Key` are
   `400 invalid-request` before the decision; any `schema_version` number but the integer 1 is
   `400 unsupported-version`. After the decision and the consent check, the same key with another
-  request is `409 idempotency-conflict` and an exact retry answers the original `202` bytes, also
+  request (another `include` or `continue_from`, or a volume 1 request after a later volume, or
+  the reverse) is `409 idempotency-conflict` and an exact retry answers the original `202` bytes, also
   after a restart, a mode rotation or an erasure of the subject, without building anything. A
+  `continue_from` that names an unknown export or another caller's is
+  `404 not-found-or-unavailable`; one with no next volume, or with another `include`, is
+  `400 invalid-request`; and another key for a volume that already has a successor is
+  `409 idempotency-conflict` (read its `series.next_export_id`). A
   fresh request takes the store-wide single-flight build slot (`export_builds_in_flight`; a
   retryable `429` without `Retry-After` while another build runs, which the status read and the
-  member read share) and builds and evaluates every member in one store command with a
-  two-second budget and its own byte totals. While it runs, a command another route submitted
-  can wait past its executor deadline. A fresh request is also bounded by
+  member read share) and builds and evaluates every member in short store commands with an
+  eight-second deadline and its own byte totals. Other requests are served between them. If an
+  item of the export is erased, hidden or restored while it builds, the answer is a retryable
+  `503`. A new series is also bounded by
   `exports_per_minute` (a retryable `429` with `Retry-After`) and `exports_per_store` (a permanent
-  `429`). An export over `export_members`, `export_bytes`, `export_read_bytes` or
-  `export_mode_profiles` is a permanent `409 resource-limit-exceeded`, because a pinned cut only
-  grows; the invariant `export_bytes` is at most `export_member_bytes` holds. The `202` receipt names the export
+  `429`); a later volume counts against neither. An export holds one volume within
+  `export_members`, `export_bytes`, `export_read_bytes` and `export_mode_profiles`, and
+  `continue_from` makes the next, so no size is refused. The `202` receipt names the export
   (`request_id` = `operation_id`), and `bound_inputs` are the `cut` (the digest of the pinned
-  Timelines and revisions), the `consent` and the `mode_profile`.
-- **The Timeline.** The claim is the one `export.request.v1` Event of the export, on the host
-  Timeline `exports`. It records identities and heads, never member bytes or digests, so no new
+  Timelines and revisions and the volume's start and next positions), the `consent` and the
+  `mode_profile`.
+- **The Timeline.** The claim is one Event per volume, `export.request.v1` for volume 1 and
+  `export.volume.v1` for a later one, on the host Timeline `exports`. It records identities,
+  heads and the volume's place in its series, never member bytes or digests, so no new
   erasure obligation exists; members and states are recomputed from store facts on every read.
   The first export of a store publishes a new inventory generation, so every outstanding Event
   cursor then answers `409 append-conflict`. The host Timeline is never reachable by a client
   route and is not in any erasure closure, so an export stays readable after its subject's
   erasure, weakened.
+- **Series block.** `Export.series` is `{series_id, volume, next_export_id, more}`: the
+  `export_id` of volume 1, the number of this volume from 1, the next volume once it is made
+  (else null) and whether items remain.
 - **Read.** The `Export` carries the manifest (member 0, class `repro-manifest`) and a
   `members` page of at most `page_items`, each with `index`, `class`, `ref` (its stable
   identity), `media_type`, `digest` and `byte_size` (both null exactly when `state` is
   `evidence-missing`), `state`, `replay_claim` and `optionality`. A member without evidence is
   withheld as `/members/<i>/digest`, `<i>` being its position in the page, and a page stops
-  before a 65th withheld entry. The reason is `deleted`, or `unavailable` for the `events` or
+  before a 65th withheld entry. The reason is `deleted`, or `unavailable` for an `events` or
   `ensemble` member of a Timeline the store hides for geographic evidence and does not refuse as frozen,
   also when that evidence arrives after the export was created. The export's `replay_claim` is
   the weakest required member's; `state` is `exported`, or `degraded` once a member available at creation is
   `evidence-missing` or `structural-only`. `generation` is the store's redaction generation. An
   unknown export, another subject's and another Principal's answer the same
   `404 not-found-or-unavailable`; a refused decision is `403`, since the decision precedes any
-  lookup. A read whose rebuild passes its budget is a retryable `504`.
+  lookup. A read whose rebuild passes its deadline is a retryable `504`, and one during whose
+  rebuild a listed item changes is a retryable `503`.
 - **Signature.** Each read signs the manifest it has just built with the host export key and
   answers `manifest_signature`, with `repro_manifest.signature` `signed`; a serve that holds no
   export key answers `unsigned` and no `manifest_signature`.
-- **Replay records.** A new export whose `include` has `events` also gets a last member of class
-  `repro-manifest`: an `EXP1` record with one `ReproManifestV1` for each readable Timeline, so
+- **Replay records.** A new volume whose `include` has `events` also gets a last member of class
+  `repro-manifest`: an `EXP1` record with one `ReproManifestV1` for each readable Timeline that
+  is wholly in the volume (a Timeline cut across volumes has no record), so
   that the records can be checked against the member bytes offline. The results are computed
-  once, when the export is created, and are kept under the subject's person key. The member is
+  once, when the volume is created, and are kept under the subject's person key. The member is
   listed and fetched as any other; once that key is destroyed it holds no records. While the key
   cannot be used for a moment, the status read and the reads of members 0 and `EXP1` are a
   retryable `503`. A Timeline past the replay limits, or with an ancestor that cannot be read, is
-  named in the record without a result, and no replay limit refuses an export. An export has no
-  replay records when no `replay-v1` profile is installed, no Timeline is readable, its data
-  members leave no room in 1,024, the subject already holds 4,096 of them or has no person key,
+  named in the record without a result, and no replay limit refuses an export. A volume has no
+  replay records when no `replay-v1` profile is installed, no Timeline wholly in it is readable,
+  the subject already holds 4,096 of them or has no person key,
   or an erasure of the subject is in progress.
 - **Cursor.** `next_cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`. A cursor of
   another export is `400 invalid-request`, as is one whose `next_index` is at or beyond
@@ -1141,18 +1180,27 @@ to the TRX1 `export_id`.
 - **Members.** `GET .../members/{member_index}` answers `200` with `content-type:
   application/cbor` and the exact bytes; its body is bounded by `export_member_bytes`, not by
   `response_body_bytes`. The `digest` is BLAKE3 of the bytes under the domain
-  `PiglorOS.GatewayExportMember.v1` (the manifest under `PiglorOS.GatewayExportManifest.v2`),
+  `PiglorOS.GatewayExportMember.v1` (the manifest under `PiglorOS.GatewayExportManifest.v3`),
   each followed by a zero byte and the bytes. A member without evidence is `403 deleted`, or
   `404 not-found-or-unavailable` when its Timeline is hidden for geographic evidence, as the
   served reads answer that Timeline. A freeze takes precedence and answers `403 deleted`.
 - **Offline evaluation.** The manifest lists every data member with the five published inputs of
   the ADR-060 evaluator and its `ref` as the artifact digest. An offline consumer evaluates
   them and matches each evaluated artifact to its row by `ref`, because the evaluator answers
-  in its own order.
+  in its own order. The manifest also carries the volume's `series_id`, number, predecessor and
+  start and next positions, so each signature covers the volume's place. One volume is checked
+  alone, but a Timeline it cuts need not start at row 1 or end at its head, and in a volume that
+  is not a whole series an ancestor whose rows there do not reach the Fork point is *ancestors
+  not checked*. A series is checked together: each volume with a trusted key of its signature's
+  epoch; each link (the same `series_id`, Principal, actor and `include`, the predecessor's
+  `export_id`, numbers from 1 and a start equal to the previous next, with no next on the last
+  volume); and the parts of each Timeline joined across volumes without gap or overlap, ancestors
+  included. The verdict is complete, complete with members without bytes (which are listed), or
+  not complete.
 - **Mode profiles.** An exported commit written while the store was unbound, and a revision
   erased before the export, contribute no `produced_under_mode_profiles` entry.
 - **Erasure.** An erasure changes no stored record of an export. The next read sees each affected
-  member weaker (a frozen Timeline's `events` or `ensemble` member is `evidence-missing`, an erased revision
+  member weaker (every `events` or `ensemble` member of a frozen Timeline is `evidence-missing`, an erased revision
   `structural-only`), so the export becomes `degraded`, its claim weakens and its manifest and
   `provenance.digest` change. The export's claim and `getErasure`'s describe different artifacts:
   the erasure's is derived over its own closure, the export's over its members. Member bytes a
@@ -1196,7 +1244,7 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    Decision Preview withholds `/recommendation` with reason `deleted` and state `partial`, and
    a Decision Preview whose factual Timeline is erased withholds `/last_action` the same way;
    an export withholds each erased or frozen member as `/members/<i>/digest` the same way, and
-   the `events` or `ensemble` member of a Timeline that is hidden for geographic evidence and
+   the `events` or `ensemble` members of a Timeline that is hidden for geographic evidence and
    not frozen at the same place with reason `unavailable`;
    every other erased resource is wholly refused as in rule 3, so its `availability` withholds
    nothing.
@@ -1219,6 +1267,9 @@ write the export's members to files the person names: each member's exact bytes 
 members, and checks that member 0 hashes to `repro_manifest.digest` (see
 [Subject exports](#subject-exports)); if it does not, an erasure came between, and the client
 starts again. A saved export that misses a member listed with a `digest` is incomplete. A saved
+series is one such folder or archive per volume; the client may make the next volume with
+`continue_from` and go on later from the last one made, and it treats a `429`, `503` or `504` as
+"try again". A saved series that misses a volume is incomplete. A saved
 export is one of the external copies that `external_copy_disclosure` names, and an erasure can't
 recall it.
 

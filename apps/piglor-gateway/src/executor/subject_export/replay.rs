@@ -2,17 +2,18 @@
 //! manifest signature of a read.
 //!
 //! A new export that can be replayed folds each readable Timeline's full
-//! history once, keeps the results in a seal under the subject's person key
-//! and names the seal in its claim. A read never computes a result: it
-//! rebuilds the `EXP1` member from the seal and signs the manifest it has
-//! just built.
+//! history once, in steps, keeps the results in a seal under the subject's
+//! person key and names the seal in its claim. A read never computes a
+//! result: it rebuilds the `EXP1` member from the seal and signs the manifest
+//! it has just built.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Instant,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{atomic::AtomicBool, Arc},
+    time::{Duration, Instant},
 };
 
-use pos_conformance::{export_timeline_result_v1, ExportTimelineResultErrorV1};
+use pos_conformance::ExportTimelineResultErrorV1;
 use pos_core::{
     CoreError, EntityId, ErasureHostErrorV1, Event, EventId, ExportSealDraftV1, ExportSealErrorV1,
     ExportSealStateV1, KeyRegistryStateV1, TimelineId, TimelineMeta,
@@ -22,85 +23,438 @@ use pos_plugin_world::WorldPlugin;
 use pos_runtime::{
     decode_export_seal_v1, encode_export_replay_records_v1, encode_export_seal_v1,
     export_event_rows_v1, export_manifest_signature_payload_v1, export_replay_records_v1,
-    ErasureExecutionHostV1, ExportClaimV1, ExportDataSourceV1, ExportEventRowV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportReplayMemberV1, ExportReplayReducersV1,
-    ExportReplayReleaseV1, ExportSealResultV1, ExportSealV1, ExportSkipReasonV1,
-    ExportSkippedTimelineV1, ExportTimelineReadV1, HostFoldEntryV1,
-    MAX_EXPORT_SEALED_DATA_MEMBERS_V1,
+    export_timeline_digest_v1, ErasureExecutionHostV1, ExportClaimV3, ExportDataSourceV1,
+    ExportEventRowV1, ExportReadBudgetV1, ExportReadErrorV1, ExportReplayMemberV1,
+    ExportReplayReducersV1, ExportReplayReleaseV1, ExportSealResultV1, ExportSealV1,
+    ExportSeriesV1, ExportSkipReasonV1, ExportSkippedTimelineV1, HostFoldEntryV1,
 };
 use rand::RngExt as _;
 use ulid::Ulid;
 
 use super::{
-    BuiltExportMemberV1, ExportBuiltRecordsV1, ExportLimitsV1, ExportMemberReadBackV1,
-    ExportResult, StoredExportV1,
+    build::{export_changed, require_unstopped, OpenedEventsV1},
+    export_ran, export_whole_timelines,
+    fold::{before_deadline, TimelineFoldErrorV1, TimelineFoldV1},
+    pins::ExportPinsV1,
+    BuiltExportMemberV1, ExportBuiltRecordsV1, ExportLimitsV1, ExportResult, NewExportV1,
+    StoredExportV1,
 };
 use crate::{
+    executor::{StoreExecutor, StoreExecutorError},
     export_signer::ExportSignerV1,
     subject_export::{SubjectExportFailureV1, SubjectExportSignatureV1},
 };
 
 /// The results of one export's Timelines, for its seal.
-struct FoldedExportV1 {
+pub(super) struct FoldedExportV1 {
     plugin_versions: BTreeMap<String, String>,
     results: Vec<ExportSealResultV1>,
     skipped: Vec<ExportSkippedTimelineV1>,
 }
 
-/// What one Timeline of an export is folded among.
-struct FoldScopeV1<'a> {
-    actor: EntityId,
-    /// The `events` Timelines that have a member with bytes.
-    reads: BTreeMap<TimelineId, &'a ExportMemberReadBackV1>,
-    /// The Timelines the cut pins without bytes.
-    unavailable: BTreeSet<TimelineId>,
+/// What one fold step needs of its build.
+#[derive(Clone)]
+pub(super) struct ExportFoldContextV1 {
+    pins: Arc<ExportPinsV1>,
+    stop: Arc<AtomicBool>,
+    /// The inherited bytes the folds may still read.
+    read_bytes: u64,
+    /// The folding time the folds have left.
+    time_left: Duration,
+    /// The deadline of the build.
+    deadline: Instant,
 }
 
-/// The seal of the fresh export that `claim` and `built` make, committed, or
-/// `None` for an export that has no seal.
+impl ExportFoldContextV1 {
+    /// The instant a part of the fold that starts now must stop at.
+    fn part_deadline(&self, now: Instant) -> Instant {
+        self.deadline.min(now + self.time_left)
+    }
+}
+
+/// How far one fold step came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExportFoldProgressV1 {
+    More,
+    Folded,
+    Skipped(ExportSkipReasonV1),
+}
+
+/// One fold step's progress and what it used.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExportFoldStepV1 {
+    pub(super) progress: ExportFoldProgressV1,
+    read_bytes: u64,
+    elapsed: Duration,
+}
+
+/// The fold of a new export between its steps: the Timelines still to fold and
+/// the results so far.
+pub(super) struct ExportFoldV1 {
+    actor: EntityId,
+    /// The Timelines outside the subject's scope.
+    left_out: Arc<BTreeSet<TimelineId>>,
+    pending: VecDeque<(Vec<TimelineMeta>, OpenedEventsV1)>,
+    folded: FoldedExportV1,
+    context: ExportFoldContextV1,
+}
+
+/// Plan the fold of the whole Timelines of `new`'s volume, ascending by
+/// Timeline. It takes their own Events, which nothing else reads again.
 ///
-/// An export has one when the installed release answers, a Timeline is
-/// readable, its members leave room for `EXP1`, the subject has an active
-/// person key, is not frozen and holds fewer seals than the limit.
+/// # Errors
+/// The internal-failure arm when the World Reducers are not installed.
+pub(super) fn plan_export_fold(new: &mut NewExportV1) -> ExportResult<ExportFoldV1> {
+    let whole = export_whole_timelines(&new.export_series());
+    let left_out = Arc::clone(&new.left_out);
+    let build = &mut new.build;
+    let pins = build.pins();
+    let mut members = build.take_members();
+    let own = export_own_events(&mut members, &whole);
+    build.restore_members(members);
+    let limits = build.limits();
+    world_reducers().map(|reducers| {
+        let mut fold = ExportFoldV1 {
+            actor: build.actor(),
+            left_out,
+            pending: VecDeque::new(),
+            folded: FoldedExportV1 {
+                plugin_versions: reducers.plugin_versions,
+                results: Vec::new(),
+                skipped: Vec::new(),
+            },
+            context: ExportFoldContextV1 {
+                pins: build.pins(),
+                stop: build.stop(),
+                read_bytes: limits.replay_read_bytes,
+                time_left: limits.replay_time,
+                deadline: build.deadline(),
+            },
+        };
+        for (timeline_id, events) in own {
+            match pins.ancestry(timeline_id) {
+                Some(ancestry) => fold.pending.push_back((ancestry, events)),
+                None => fold.skip(timeline_id, ExportSkipReasonV1::AncestorUnreadable),
+            }
+        }
+        fold
+    })
+}
+
+/// The own Events of each whole `events` Timeline, its parts joined in order.
+fn export_own_events(
+    members: &mut [BuiltExportMemberV1],
+    whole: &dyn Fn(TimelineId) -> bool,
+) -> BTreeMap<TimelineId, OpenedEventsV1> {
+    let mut own: BTreeMap<TimelineId, OpenedEventsV1> = BTreeMap::new();
+    for member in members {
+        let source = member.row.source;
+        if let (ExportDataSourceV1::Timeline(id, _), Some(read)) = (source, member.read.as_mut()) {
+            if whole(id) {
+                let events = std::mem::take(&mut read.events);
+                own.entry(id).or_default().append(events);
+            }
+        }
+    }
+    own
+}
+
+impl ExportFoldV1 {
+    pub(super) fn context(&self) -> ExportFoldContextV1 {
+        self.context.clone()
+    }
+
+    /// The next Timeline to fold; none once every one is folded or a limit
+    /// passed.
+    ///
+    /// # Errors
+    /// The internal-failure arm when the World Reducers are not installed.
+    pub(super) fn next_timeline(&mut self) -> ExportResult<Option<TimelineFoldV1>> {
+        if self.context.time_left.is_zero() || Instant::now() >= self.context.deadline {
+            self.stop_folding();
+        }
+        self.pending
+            .pop_front()
+            .map(|(ancestry, own)| {
+                world_reducers().and_then(|reducers| TimelineFoldV1::new(ancestry, own, reducers))
+            })
+            .transpose()
+    }
+
+    /// Name every Timeline not yet folded as past the limit.
+    pub(super) fn stop_folding(&mut self) {
+        let rest: Vec<TimelineId> = self
+            .pending
+            .drain(..)
+            .filter_map(|(ancestry, _)| ancestry.first().map(|meta| meta.id))
+            .collect();
+        for timeline_id in rest {
+            self.skip(timeline_id, ExportSkipReasonV1::PastLimit);
+        }
+    }
+
+    pub(super) fn skip(&mut self, timeline_id: TimelineId, reason: ExportSkipReasonV1) {
+        self.folded.skipped.push(ExportSkippedTimelineV1 {
+            timeline_id,
+            reason,
+        });
+    }
+
+    /// Count what one step used against the limits.
+    pub(super) const fn count(&mut self, step: ExportFoldStepV1) {
+        self.context.read_bytes = step.read_bytes;
+        self.context.time_left = self.context.time_left.saturating_sub(step.elapsed);
+    }
+
+    /// The end of one folded Timeline, for a thread that does not hold the
+    /// store worker.
+    pub(super) fn ending(&self, fold: TimelineFoldV1) -> ExportFoldEndingV1 {
+        ExportFoldEndingV1 {
+            actor: self.actor,
+            left_out: Arc::clone(&self.left_out),
+            end: self.context.part_deadline(Instant::now()),
+            fold,
+        }
+    }
+
+    /// Add the result of one Timeline that was ended.
+    pub(super) fn add(&mut self, ended: ExportFoldEndedV1) {
+        match ended.result {
+            Ok(result) => self.folded.results.push(result),
+            Err(reason) => self.skip(ended.timeline_id, reason),
+        }
+        self.context.time_left = self.context.time_left.saturating_sub(ended.elapsed);
+    }
+
+    pub(super) fn into_folded(mut self) -> FoldedExportV1 {
+        self.folded
+            .skipped
+            .sort_by_key(|skipped| skipped.timeline_id);
+        self.folded
+    }
+}
+
+/// One folded Timeline whose result is still to take.
+pub(super) struct ExportFoldEndingV1 {
+    actor: EntityId,
+    left_out: Arc<BTreeSet<TimelineId>>,
+    end: Instant,
+    fold: TimelineFoldV1,
+}
+
+/// The result of one Timeline, or why it has none.
+#[derive(Clone, Copy)]
+pub(super) struct ExportFoldEndedV1 {
+    timeline_id: TimelineId,
+    result: Result<ExportSealResultV1, ExportSkipReasonV1>,
+    elapsed: Duration,
+}
+
+impl ExportFoldEndingV1 {
+    /// Take the result.
+    ///
+    /// # Errors
+    /// The internal-failure arm.
+    pub(super) fn end(self) -> ExportResult<ExportFoldEndedV1> {
+        let started = Instant::now();
+        let Self {
+            actor,
+            left_out,
+            end,
+            fold,
+        } = self;
+        let folded = fold.finish(|| before_deadline(end));
+        let timeline_id = folded.meta.id;
+        let result = match folded.result {
+            Ok(result) => export_history_is_hidden(
+                (actor, &left_out),
+                &folded.ancestry,
+                folded.history.as_slice(),
+            )
+            .map(|hidden| {
+                Ok(ExportSealResultV1 {
+                    timeline_id,
+                    event_count: result.event_count,
+                    hidden,
+                    result_digest: result.result_digest,
+                    history_digest: result.history_digest,
+                })
+            }),
+            Err(error) => export_fold_skip(&error).map(Err),
+        };
+        result.map(|result| ExportFoldEndedV1 {
+            timeline_id,
+            result,
+            elapsed: started.elapsed(),
+        })
+    }
+}
+
+/// Run one fold step of a new export.
+///
+/// # Errors
+/// The retryable store failure once a pinned row changed or a key step asked
+/// the build to stop, and the failures of the reads.
+pub(super) fn export_fold_step(
+    host: &mut ErasureExecutionHostV1,
+    fold: &mut TimelineFoldV1,
+    context: &ExportFoldContextV1,
+) -> ExportResult<ExportFoldStepV1> {
+    require_unstopped(&context.stop)?;
+    let started = Instant::now();
+    let deadline = context.part_deadline(started);
+    let mut budget = ExportReadBudgetV1 {
+        deadline,
+        remaining_read_bytes: context.read_bytes,
+    };
+    let mut may_continue = || before_deadline(deadline);
+    // A part with no time left runs no step, so a fold whose steps do not move
+    // on still ends at its limit.
+    let stepped = if may_continue() {
+        fold.step(host, &mut budget, &mut may_continue)
+    } else {
+        Err(TimelineFoldErrorV1::Fold(
+            ExportTimelineResultErrorV1::Stopped,
+        ))
+    };
+    let progress = match stepped {
+        Ok(false) => ExportFoldProgressV1::More,
+        Ok(true) => ExportFoldProgressV1::Folded,
+        Err(error) => {
+            ExportFoldProgressV1::Skipped(export_fold_refusal(host, &context.pins, error)?)
+        }
+    };
+    Ok(ExportFoldStepV1 {
+        progress,
+        read_bytes: budget.remaining_read_bytes,
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Why a Timeline whose step failed has no result. A refusal that is no limit
+/// is recorded only for rows that did not change.
+fn export_fold_refusal(
+    host: &mut ErasureExecutionHostV1,
+    pins: &ExportPinsV1,
+    error: TimelineFoldErrorV1,
+) -> ExportResult<ExportSkipReasonV1> {
+    let skipped = match error {
+        TimelineFoldErrorV1::Read(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
+            return Err(export_changed());
+        }
+        TimelineFoldErrorV1::Read(error) => export_history_skip(error),
+        TimelineFoldErrorV1::Fold(error) => export_fold_skip(&error),
+    };
+    if matches!(skipped, Ok(ExportSkipReasonV1::PastLimit)) || pins.unchanged(host)? {
+        skipped
+    } else {
+        Err(export_changed())
+    }
+}
+
+impl StoreExecutor {
+    /// Fold the Timelines of a new export that has a release, one command at
+    /// a time, while `wanted` says so before each; `None` once it says no.
+    ///
+    /// # Errors
+    /// The refusals of a fold step and the internal-failure arm.
+    pub(crate) async fn fold_new_export(
+        &self,
+        mut new: NewExportV1,
+        wanted: &(dyn Fn() -> bool + Sync),
+    ) -> ExportResult<Option<NewExportV1>> {
+        if new.release.is_none() {
+            return Ok(Some(new));
+        }
+        let mut fold = plan_export_fold(&mut new)?;
+        loop {
+            let next = fold.next_timeline()?;
+            let Some(timeline) = next else { break };
+            let folded = Box::pin(self.fold_export_timeline(&mut fold, timeline, wanted)).await?;
+            if !folded {
+                return Ok(None);
+            }
+        }
+        new.folded = Some(fold.into_folded());
+        Ok(Some(new))
+    }
+
+    /// Fold one Timeline to its end; `false` once the export is no longer
+    /// wanted. A step that cannot run ends the folding.
+    async fn fold_export_timeline(
+        &self,
+        fold: &mut ExportFoldV1,
+        mut timeline: TimelineFoldV1,
+        wanted: &(dyn Fn() -> bool + Sync),
+    ) -> ExportResult<bool> {
+        let id = timeline.timeline();
+        while wanted() {
+            let context = fold.context();
+            let command = self.subject_export_step(move |host| {
+                export_fold_step(host, &mut timeline, &context).map(|step| (timeline, step))
+            });
+            let Some((next, step)) = queued_export_step(command.await)? else {
+                fold.skip(id, ExportSkipReasonV1::PastLimit);
+                fold.stop_folding();
+                return Ok(true);
+            };
+            fold.count(step);
+            match step.progress {
+                ExportFoldProgressV1::More => timeline = next,
+                ExportFoldProgressV1::Folded => {
+                    return end_export_fold(fold, next).await.map(|()| true);
+                }
+                ExportFoldProgressV1::Skipped(reason) => {
+                    fold.skip(id, reason);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The answer of a step that ran, or `None` for one that could not be queued
+/// or passed its command deadline before it ran.
+fn queued_export_step<T>(
+    command: Result<ExportResult<T>, StoreExecutorError>,
+) -> ExportResult<Option<T>> {
+    match command {
+        Err(StoreExecutorError::Saturated | StoreExecutorError::DeadlineExceeded) => Ok(None),
+        ran => export_ran(ran).map(Some),
+    }
+}
+
+/// Take the result of one folded Timeline off the store worker.
+async fn end_export_fold(fold: &mut ExportFoldV1, timeline: TimelineFoldV1) -> ExportResult<()> {
+    let ending = fold.ending(timeline);
+    tokio::task::spawn_blocking(move || ending.end())
+        .await
+        .unwrap_or(Err(SubjectExportFailureV1::Internal))
+        .map(|ended| fold.add(ended))
+}
+
+/// Commit the seal of the folded results of the export that `claim` and
+/// `built` make, or answer `None` for an export that has no seal.
+///
+/// An export has one when the subject has an active person key, is not frozen
+/// and holds fewer seals than the limit.
 ///
 /// # Errors
 /// The retryable store failure when the seal store cannot answer, the
-/// internal-failure arm and the store failures of the history reads.
-pub(super) fn seal_new_export(
+/// internal-failure arm and the store failures.
+pub(super) fn commit_export_fold(
     host: &mut ErasureExecutionHostV1,
-    claim: &ExportClaimV1,
+    claim: &ExportClaimV3,
     built: &[BuiltExportMemberV1],
-    release: Option<&ExportReplayReleaseV1>,
+    (release, folded): (&ExportReplayReleaseV1, FoldedExportV1),
     limits: &ExportLimitsV1,
 ) -> ExportResult<Option<[u8; 16]>> {
-    release
-        .filter(|_| export_can_seal(claim, built))
-        .map(|release| {
-            fold_export(host, claim, built, limits).and_then(|folded| {
-                let seal = new_seal(release.clone(), folded);
-                let members: Vec<_> = built.iter().filter_map(export_replay_member).collect();
-                fit_export_seal(seal, &members, limits.replay_records_bytes)
-                    .map_or(Ok(None), |seal| {
-                        commit_new_seal(host, claim.actor_entity_id, &seal)
-                    })
-            })
-        })
-        .transpose()
-        .map(Option::flatten)
-}
-
-/// The reads of the `events` members of `built` that have bytes.
-fn sealable_reads(built: &[BuiltExportMemberV1]) -> impl Iterator<Item = &ExportMemberReadBackV1> {
-    built
-        .iter()
-        .filter(|member| matches!(member.row.source, ExportDataSourceV1::Timeline(_)))
-        .filter_map(|member| member.read.as_ref())
-}
-
-/// Whether the export has a Timeline to replay and room for `EXP1`.
-fn export_can_seal(claim: &ExportClaimV1, built: &[BuiltExportMemberV1]) -> bool {
-    claim.timelines.len() + claim.revisions.len() <= MAX_EXPORT_SEALED_DATA_MEMBERS_V1
-        && sealable_reads(built).next().is_some()
+    let seal = new_seal(release.clone(), folded);
+    let members = export_replay_members(&claim.series, built);
+    fit_export_seal(seal, &members, limits.replay_records_bytes).map_or(Ok(None), |seal| {
+        commit_new_seal(host, claim.actor_entity_id, &seal)
+    })
 }
 
 /// A fresh set of World Reducers with its Plugin versions.
@@ -109,84 +463,6 @@ pub(crate) fn world_reducers() -> ExportResult<ExportReplayReducersV1> {
         .replay_reducers_v1(&())
         .ok()
         .ok_or(SubjectExportFailureV1::Internal)
-}
-
-/// Fold every readable Timeline, ascending, under the Replay limits.
-fn fold_export(
-    host: &mut ErasureExecutionHostV1,
-    claim: &ExportClaimV1,
-    built: &[BuiltExportMemberV1],
-    limits: &ExportLimitsV1,
-) -> ExportResult<FoldedExportV1> {
-    let scope = FoldScopeV1 {
-        actor: claim.actor_entity_id,
-        reads: sealable_reads(built)
-            .map(|read| (read.meta.id, read))
-            .collect(),
-        unavailable: claim
-            .timelines
-            .iter()
-            .filter(|pinned| !pinned.available_at_creation)
-            .map(|pinned| pinned.timeline_id)
-            .collect(),
-    };
-    let mut budget = ExportReadBudgetV1 {
-        deadline: Instant::now() + limits.replay_time,
-        remaining_read_bytes: limits.replay_read_bytes,
-    };
-    world_reducers().and_then(|reducers| {
-        let folded = FoldedExportV1 {
-            plugin_versions: reducers.plugin_versions,
-            results: Vec::new(),
-            skipped: Vec::new(),
-        };
-        scope
-            .reads
-            .iter()
-            .try_fold(folded, |mut folded, (timeline_id, read)| {
-                fold_timeline(host, &scope, read, &mut budget).map(|result| {
-                    match result {
-                        Ok(result) => folded.results.push(result),
-                        Err(reason) => folded.skipped.push(ExportSkippedTimelineV1 {
-                            timeline_id: *timeline_id,
-                            reason,
-                        }),
-                    }
-                    folded
-                })
-            })
-    })
-}
-
-/// The result of one Timeline's full history, or why it has none.
-fn fold_timeline(
-    host: &mut ErasureExecutionHostV1,
-    scope: &FoldScopeV1<'_>,
-    read: &ExportMemberReadBackV1,
-    budget: &mut ExportReadBudgetV1,
-) -> ExportResult<Result<ExportSealResultV1, ExportSkipReasonV1>> {
-    host.read_fenced(|reads| reads.fork_ancestry(read.meta.id))
-        .map_err(SubjectExportFailureV1::from)
-        .and_then(|ancestry| {
-            if ancestry
-                .iter()
-                .any(|ancestor| scope.unavailable.contains(&ancestor.id))
-            {
-                return Ok(Err(ExportSkipReasonV1::AncestorUnreadable));
-            }
-            let own = ExportTimelineReadV1 {
-                events: read.events.clone(),
-            };
-            host.read_sender()
-                .map_err(ExportReadErrorV1::Host)
-                .and_then(|mut reads| reads.read_export_logical_history(&read.meta, own, budget))
-                .map_or_else(
-                    |error| export_history_skip(error).map(Err),
-                    |history| {
-                        fold_logical_history(host, scope, &ancestry, &history, budget.deadline)
-                    },
-                )
-        })
 }
 
 /// Why a Timeline whose inherited history was not read has no result.
@@ -204,75 +480,45 @@ fn export_history_skip(error: ExportReadErrorV1) -> ExportResult<ExportSkipReaso
     }
 }
 
-/// Fold `history`, the full history of the Timeline `ancestry` starts at.
-fn fold_logical_history(
-    host: &ErasureExecutionHostV1,
-    scope: &FoldScopeV1<'_>,
-    ancestry: &[TimelineMeta],
-    history: &[Event],
-    deadline: Instant,
-) -> ExportResult<Result<ExportSealResultV1, ExportSkipReasonV1>> {
-    ancestry
-        .first()
-        .map(|meta| meta.id)
-        .ok_or(SubjectExportFailureV1::Internal)
-        .and_then(|timeline_id| {
-            export_history_is_hidden(scope, ancestry, history).map(|hidden| (timeline_id, hidden))
-        })
-        .and_then(|(timeline_id, hidden)| {
-            world_reducers().map(|reducers| (timeline_id, hidden, reducers))
-        })
-        .and_then(|(timeline_id, hidden, mut reducers)| {
-            reducers
-                .projections
-                .bind_erasure_gate(host.containment_gate());
-            export_timeline_result_v1(
-                &mut reducers.projections,
-                timeline_id,
-                ancestry,
-                history,
-                || deadline.checked_duration_since(Instant::now()).is_some(),
-            )
-            .map_or_else(
-                |error| export_fold_skip(&error).map(Err),
-                |result| {
-                    Ok(Ok(ExportSealResultV1 {
-                        timeline_id,
-                        event_count: result.event_count,
-                        hidden,
-                        result_digest: result.result_digest,
-                        history_digest: result.history_digest,
-                    }))
-                },
-            )
-        })
-}
-
 /// Whether the history holds an Event the export withholds, or an ancestor
-/// that is no `events` member of the export.
+/// that is outside the subject's scope.
 fn export_history_is_hidden(
-    scope: &FoldScopeV1<'_>,
+    (actor, left_out): (EntityId, &BTreeSet<TimelineId>),
     ancestry: &[TimelineMeta],
     history: &[Event],
 ) -> ExportResult<bool> {
     let count = u64::try_from(history.len()).unwrap_or(u64::MAX);
-    export_event_rows_v1(history, count, scope.actor)
+    export_event_rows_v1(history, count, actor)
         .ok()
         .ok_or(SubjectExportFailureV1::Internal)
         .map(|rows| {
             rows.iter()
                 .any(|row| matches!(row, ExportEventRowV1::Withheld(_)))
-                || ancestry
-                    .iter()
-                    .any(|ancestor| !scope.reads.contains_key(&ancestor.id))
+                || export_has_outside_ancestor((actor, left_out), ancestry)
         })
 }
 
-/// Why a Timeline whose history gave no result has none.
+/// Whether an ancestor in `ancestry`, which starts at the Timeline itself, is
+/// outside the subject's scope: neither owned by the actor nor a Fork
+/// descendant of one that is, through Timelines that are not left out.
+fn export_has_outside_ancestor(
+    (actor, left_out): (EntityId, &BTreeSet<TimelineId>),
+    ancestry: &[TimelineMeta],
+) -> bool {
+    // From the root down: a Timeline is inside by its own owner or its parent.
+    let mut inside = false;
+    ancestry.iter().skip(1).rev().any(|meta| {
+        inside = !left_out.contains(&meta.id) && (inside || meta.owner == Some(actor));
+        !inside
+    })
+}
+
+/// Why a Timeline whose history gave no result has none. Every pinned row was
+/// readable, so a denied Snapshot is a change.
 const fn export_fold_skip(error: &ExportTimelineResultErrorV1) -> ExportResult<ExportSkipReasonV1> {
     match error {
         ExportTimelineResultErrorV1::Stopped => Ok(ExportSkipReasonV1::PastLimit),
-        ExportTimelineResultErrorV1::Unavailable => Ok(ExportSkipReasonV1::AncestorUnreadable),
+        ExportTimelineResultErrorV1::Unavailable => Err(export_changed()),
         ExportTimelineResultErrorV1::NonCanonicalOrder
         | ExportTimelineResultErrorV1::Encoding(_) => Err(SubjectExportFailureV1::Internal),
     }
@@ -439,6 +685,7 @@ pub(super) fn export_built_records(
 ) -> ExportResult<Option<ExportBuiltRecordsV1>> {
     let actor = stored.claim.actor_entity_id;
     stored
+        .claim
         .seal_id
         .map(|seal_id| {
             host.command_sender()
@@ -447,20 +694,21 @@ pub(super) fn export_built_records(
                 })
                 .map_err(SubjectExportFailureV1::from)
                 .and_then(export_loaded_seal)
-                .and_then(|seal| export_records_of(stored.export_id, seal.as_ref(), built))
+                .and_then(|seal| {
+                    let members = export_replay_members(&stored.claim.series, built);
+                    export_records_of(stored.export_id, seal.as_ref(), &members)
+                })
         })
         .transpose()
 }
 
-/// The `EXP1` member of `seal` beside the members of `built`.
+/// The `EXP1` member of `seal` beside the Timelines `members`.
 fn export_records_of(
     export_id: EventId,
     seal: Option<&ExportSealV1>,
-    built: &[BuiltExportMemberV1],
+    members: &[ExportReplayMemberV1],
 ) -> ExportResult<ExportBuiltRecordsV1> {
-    let members: Vec<ExportReplayMemberV1> =
-        built.iter().filter_map(export_replay_member).collect();
-    export_replay_records_v1(export_id, seal, &members)
+    export_replay_records_v1(export_id, seal, members)
         .and_then(|records| {
             encode_export_replay_records_v1(&records)
                 .map(|bytes| ExportBuiltRecordsV1 { records, bytes })
@@ -469,18 +717,40 @@ fn export_records_of(
         .ok_or(SubjectExportFailureV1::Internal)
 }
 
-/// The Timeline of an `events` member that has bytes.
-fn export_replay_member(member: &BuiltExportMemberV1) -> Option<ExportReplayMemberV1> {
-    match (member.row.source, member.row.content, &member.read) {
-        (ExportDataSourceV1::Timeline(timeline_id), Some(content), Some(read)) => {
-            Some(ExportReplayMemberV1 {
-                timeline_id,
-                member_digest: content.digest,
-                fork_seq: read.meta.fork_point.map(|(_, fork_seq)| fork_seq.as_u64()),
-            })
+/// The whole `events` Timelines of a volume of `series` whose parts all have
+/// bytes.
+fn export_replay_members(
+    series: &ExportSeriesV1,
+    built: &[BuiltExportMemberV1],
+) -> Vec<ExportReplayMemberV1> {
+    let whole = export_whole_timelines(series);
+    let mut parts: BTreeMap<TimelineId, Vec<&BuiltExportMemberV1>> = BTreeMap::new();
+    for member in built {
+        if let ExportDataSourceV1::Timeline(id, _) = member.row.source {
+            parts.entry(id).or_default().push(member);
         }
-        _ => None,
     }
+    parts
+        .into_iter()
+        .filter(|(id, _)| whole(*id))
+        .filter_map(|(id, parts)| export_replay_member(id, &parts))
+        .collect()
+}
+
+fn export_replay_member(
+    timeline_id: TimelineId,
+    parts: &[&BuiltExportMemberV1],
+) -> Option<ExportReplayMemberV1> {
+    let digests: Option<Vec<[u8; 32]>> = parts
+        .iter()
+        .map(|member| member.row.content.map(|content| content.digest))
+        .collect();
+    let read = parts.first().and_then(|member| member.read.as_ref())?;
+    digests.map(|digests| ExportReplayMemberV1 {
+        timeline_id,
+        member_digest: export_timeline_digest_v1(&digests),
+        fork_seq: read.meta.fork_point.map(|(_, fork_seq)| fork_seq.as_u64()),
+    })
 }
 
 /// The export key's signature of the manifest with `manifest_digest`.

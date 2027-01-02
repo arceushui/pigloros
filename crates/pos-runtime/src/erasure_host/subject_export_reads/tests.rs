@@ -8,16 +8,16 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use pos_core::{
-    CanonicalBytes, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
-    Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, PersonSealPortV1, Seq, Timeline,
-    TimelineId, TimelineMeta,
+    CanonicalBytes, CorrelationId, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1,
+    ErasureReferenceV1, Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, PersonSealPortV1,
+    Seq, Timeline, TimelineId, TimelineMeta,
 };
 use pos_store::person_seal_test_support::TestPersonKeyServiceV1;
 use pos_store::StoreConfig;
 
-use super::{check_export_deadline_at, CHUNK_BOUNDS, CHUNK_SPAN};
+use super::{check_export_deadline_at, export_logical_history_v1, CHUNK_BOUNDS, CHUNK_SPAN};
 use crate::erasure_host::{ErasureExecutionHostV1, ErasureReadSenderV1};
-use crate::subject_export::{ExportReadBudgetV1, ExportReadErrorV1, ExportTimelineReadV1};
+use crate::subject_export::{ExportReadBudgetV1, ExportReadErrorV1};
 
 /// The read bytes of one fixture Event: 1 payload byte, 12 type bytes and 64.
 const FIXTURE_COST: u64 = 77;
@@ -76,13 +76,25 @@ fn budget(remaining_read_bytes: u64) -> ExportReadBudgetV1 {
     }
 }
 
+/// Every call of one member read, from local sequence 1 to `local_head`, or
+/// to the first call that answers no Event.
 fn read(
     host: &mut ErasureExecutionHostV1,
     meta: &TimelineMeta,
     local_head: u64,
     budget: &mut ExportReadBudgetV1,
-) -> Result<ExportTimelineReadV1, ExportReadErrorV1> {
-    ok(host.read_sender()).read_export_timeline_member(meta, local_head, budget)
+) -> Result<Vec<Event>, ExportReadErrorV1> {
+    let mut events = Vec::new();
+    loop {
+        let first = 1 + ok(u64::try_from(events.len()));
+        let mut sender = ok(host.read_sender());
+        let page = sender.read_export_timeline_member(meta, first, local_head, budget)?;
+        let ended = page.is_empty();
+        events.extend(page);
+        if ended || ok(u64::try_from(events.len())) >= local_head {
+            return Ok(events);
+        }
+    }
 }
 
 fn sequences(events: &[Event]) -> Vec<u64> {
@@ -109,8 +121,8 @@ fn a_root_member_reads_its_own_events_and_charges_each_one() {
     let meta = root(&mut host, &drafts(1, 3));
     let mut budget = budget(1_000);
     let member = ok(read(&mut host, &meta, 3, &mut budget));
-    assert_eq!(sequences(&member.events), [1, 2, 3]);
-    assert_eq!(payloads(&member.events), [1, 2, 3]);
+    assert_eq!(sequences(&member), [1, 2, 3]);
+    assert_eq!(payloads(&member), [1, 2, 3]);
     assert_eq!(budget.remaining_read_bytes, 1_000 - 3 * FIXTURE_COST);
 }
 
@@ -121,8 +133,8 @@ fn a_fork_member_reads_only_its_own_segment_renumbered_from_one() {
     let child = fork(&mut host, parent.id, 2, &drafts(7, 2));
     let mut budget = budget(1_000);
     let member = ok(read(&mut host, &child, 2, &mut budget));
-    assert_eq!(sequences(&member.events), [1, 2]);
-    assert_eq!(payloads(&member.events), [7, 8]);
+    assert_eq!(sequences(&member), [1, 2]);
+    assert_eq!(payloads(&member), [7, 8]);
     assert_eq!(budget.remaining_read_bytes, 1_000 - 2 * FIXTURE_COST);
 }
 
@@ -135,10 +147,27 @@ fn a_member_of_257_events_reads_in_two_chunks() {
     let child = fork(&mut host, parent.id, 3, &events);
     let mut budget = budget(u64::MAX);
     let member = ok(read(&mut host, &child, 257, &mut budget));
-    assert_eq!(sequences(&member.events), (1..=257).collect::<Vec<u64>>());
+    assert_eq!(sequences(&member), (1..=257).collect::<Vec<u64>>());
     let expected: Vec<u8> = (0..=255).chain([0]).collect();
-    assert_eq!(payloads(&member.events), expected);
+    assert_eq!(payloads(&member), expected);
     assert_eq!(budget.remaining_read_bytes, u64::MAX - 257 * FIXTURE_COST);
+}
+
+/// Eight Events of 256 KiB counted bytes are exactly 2 MiB, so one call
+/// answers them and the next one the ninth.
+#[test]
+fn one_call_stops_after_the_event_that_brings_it_to_two_mebibytes() {
+    let mut host = host();
+    let events: Vec<EventDraft> = (0..9).map(|_| draft(vec![0; 262_068])).collect();
+    let meta = root(&mut host, &events);
+    let mut budget = budget(u64::MAX);
+    let mut sender = ok(host.read_sender());
+    let first = ok(sender.read_export_timeline_member(&meta, 1, 9, &mut budget));
+    assert_eq!(sequences(&first), (1..=8).collect::<Vec<u64>>());
+    assert_eq!(budget.remaining_read_bytes, u64::MAX - 2_097_152);
+    let rest = ok(sender.read_export_timeline_member(&meta, 9, 9, &mut budget));
+    assert_eq!(sequences(&rest), [9]);
+    assert_eq!(budget.remaining_read_bytes, u64::MAX - 9 * 262_144);
 }
 
 #[test]
@@ -148,7 +177,7 @@ fn a_fork_member_with_head_zero_reads_no_event() {
     let child = fork(&mut host, parent.id, 1, &[]);
     let mut budget = budget(5);
     let member = ok(read(&mut host, &child, 0, &mut budget));
-    assert!(member.events.is_empty());
+    assert!(member.is_empty());
     assert_eq!(budget.remaining_read_bytes, 5);
 }
 
@@ -289,6 +318,7 @@ fn the_chunk_bounds_are_the_list_events_bounds() {
     assert_eq!(CHUNK_BOUNDS.max_events(), 256);
     assert_eq!(CHUNK_BOUNDS.max_total_bytes(), 83_886_080);
     assert_eq!(CHUNK_BOUNDS.max_elapsed_micros(), 5_000_000);
+    assert!(CHUNK_BOUNDS.stops_at_bytes());
     assert_eq!(CHUNK_SPAN, 255);
 }
 
@@ -324,7 +354,7 @@ fn subject_scope_read(
     maximum: usize,
 ) -> Vec<HostTimelineScopeRowV1> {
     let mut sender = ok(host.read_sender());
-    ok(sender.export_subject_timeline_scope(owner, host_roots, maximum))
+    ok(sender.export_subject_timeline_scope(owner, host_roots, None, maximum))
 }
 
 fn subject_scope_ids(rows: &[HostTimelineScopeRowV1]) -> Vec<TimelineId> {
@@ -416,6 +446,72 @@ fn the_subject_scope_of_an_empty_store_or_a_stranger_is_empty() {
 }
 
 #[test]
+fn the_subject_scope_starts_from_the_named_timeline() {
+    let mut host = host();
+    let owner = EntityId::new();
+    let mut expected = [
+        subject_owned_root(&mut host, owner).id,
+        subject_owned_root(&mut host, owner).id,
+        subject_owned_root(&mut host, owner).id,
+    ];
+    expected.sort();
+    let mut sender = ok(host.read_sender());
+    let rows = ok(sender.export_subject_timeline_scope(owner, &[], Some(expected[1]), 10));
+    assert_eq!(subject_scope_ids(&rows), expected[1..]);
+}
+
+fn claim_draft(entity: EntityId, event_type: &str, correlation: CorrelationId) -> EventDraft {
+    let mut draft = EventDraft::new(
+        entity,
+        Kind::new(event_type),
+        CanonicalBytes::from_vec(vec![1]),
+    );
+    draft.correlation_id = Some(correlation);
+    draft
+}
+
+#[test]
+fn the_export_claim_reads_reach_the_store() {
+    let mut host = host();
+    let entities = [EntityId::new(), EntityId::new()];
+    let correlation = CorrelationId::new();
+    let (exports, committed) = {
+        let mut commands = ok(host.command_sender());
+        let exports = ok(commands.create_timeline("exports")).meta.id;
+        let drafts = [
+            claim_draft(entities[0], "export.request.v1", CorrelationId::new()),
+            claim_draft(entities[1], "export.volume.v1", correlation),
+        ];
+        (exports, ok(commands.append(exports, &drafts)))
+    };
+    let mut sender = ok(host.read_sender());
+    let by_entity = ok(sender.export_claim_by_entity(exports, entities[0]));
+    assert_eq!(by_entity.map(|event| event.id), Some(committed[0].id));
+    let by_correlation = ok(sender.export_claim_by_correlation(exports, correlation));
+    assert_eq!(by_correlation.map(|event| event.id), Some(committed[1].id));
+    assert_eq!(sender.export_request_count(exports, 10), Ok(1));
+}
+
+#[test]
+fn a_stale_sender_reads_no_export_claim() {
+    let mut host = host();
+    let mut stale = ErasureReadSenderV1 {
+        host: &mut host,
+        generation: ErasureReferenceV1::from_digest([129; 32]),
+    };
+    let claims = [
+        stale
+            .export_claim_by_entity(TimelineId::new(), EntityId::new())
+            .map(drop),
+        stale
+            .export_claim_by_correlation(TimelineId::new(), CorrelationId::new())
+            .map(drop),
+        stale.export_request_count(TimelineId::new(), 1).map(drop),
+    ];
+    assert_eq!(claims, [Err(ErasureHostErrorV1::StaleGeneration); 3]);
+}
+
+#[test]
 fn a_stale_sender_reads_no_subject_scope() {
     let mut host = host();
     let mut stale = ErasureReadSenderV1 {
@@ -423,7 +519,7 @@ fn a_stale_sender_reads_no_subject_scope() {
         generation: ErasureReferenceV1::from_digest([129; 32]),
     };
     assert_eq!(
-        stale.export_subject_timeline_scope(EntityId::new(), &[], 1),
+        stale.export_subject_timeline_scope(EntityId::new(), &[], None, 1),
         Err(ErasureHostErrorV1::StaleGeneration)
     );
 }
@@ -517,7 +613,9 @@ fn history(
     budget: &mut ExportReadBudgetV1,
 ) -> Result<Vec<Event>, ExportReadErrorV1> {
     let own = ok(read(host, meta, local_head, &mut self::budget(u64::MAX)));
-    ok(host.read_sender()).read_export_logical_history(meta, own, budget)
+    ok(host.read_sender())
+        .read_export_inherited_history(meta, 1, budget)
+        .map(|inherited| export_logical_history_v1(meta, inherited, own))
 }
 
 #[test]
@@ -565,10 +663,9 @@ fn the_history_of_a_fork_of_a_frozen_parent_is_access_frozen() {
     let mut host = host();
     let parent = root(&mut host, &drafts(1, 2));
     let child = fork(&mut host, parent.id, 1, &[]);
-    let own = ok(read(&mut host, &child, 0, &mut budget(1_000)));
     host.freeze_timeline_for_test(parent.id);
     let refused =
-        ok(host.read_sender()).read_export_logical_history(&child, own, &mut budget(1_000));
+        ok(host.read_sender()).read_export_inherited_history(&child, 1, &mut budget(1_000));
     assert_eq!(
         refused,
         Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen))

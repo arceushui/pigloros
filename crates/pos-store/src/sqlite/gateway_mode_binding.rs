@@ -12,7 +12,7 @@
 //! transaction that inserts the Event rows, with the epoch attached to the
 //! writing adapter instance.
 
-use std::num::NonZeroU64;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 use pos_core::{
     commit_epoch_for_append_v1, error::CoreError, GatewayModeBindPermitV1,
@@ -330,6 +330,29 @@ pub(super) fn commit_epoch_at(
     .map_err(|error| CoreError::Storage(error.to_string()))
 }
 
+/// The distinct epochs of the commit ranges that overlap segment-local
+/// `first` to `last`, found from the range that may cover `first` on.
+fn commit_epochs_between(
+    conn: &Connection,
+    timeline: TimelineId,
+    first: u64,
+    last: u64,
+) -> rusqlite::Result<BTreeSet<NonZeroU64>> {
+    const SQL: &str = "SELECT DISTINCT binding_epoch FROM gateway_mode_commit_epochs
+         WHERE timeline_id = ?1 AND first_local_seq <= ?3 AND last_local_seq >= ?2
+           AND first_local_seq >= IFNULL((
+               SELECT MAX(first_local_seq) FROM gateway_mode_commit_epochs
+               WHERE timeline_id = ?1 AND first_local_seq <= ?2), ?2)";
+    let range = [sql_integer(first), sql_integer(last)];
+    conn.prepare_cached(SQL).and_then(|mut statement| {
+        statement
+            .query_map(params![timeline.to_string(), range[0], range[1]], |row| {
+                row.get::<_, SqlEpochV1>(0).map(|epoch| epoch.0)
+            })
+            .and_then(Iterator::collect)
+    })
+}
+
 /// The store's persisted binding epoch, or `None` for an unbound store.
 fn persisted_epoch(conn: &Connection) -> rusqlite::Result<Option<NonZeroU64>> {
     conn.query_row(
@@ -509,6 +532,16 @@ impl GatewayModeBindingPortV1 for SqliteStore {
         local_seq: Seq,
     ) -> Result<Option<NonZeroU64>, GatewayModeBindingErrorV1> {
         commit_epoch_at(&self.conn, timeline, local_seq.as_u64())
+            .map_err(|_| GatewayModeBindingErrorV1::Unavailable)
+    }
+
+    fn load_commit_epochs(
+        &self,
+        timeline: TimelineId,
+        first: Seq,
+        last: Seq,
+    ) -> Result<BTreeSet<NonZeroU64>, GatewayModeBindingErrorV1> {
+        commit_epochs_between(&self.conn, timeline, first.as_u64(), last.as_u64())
             .map_err(|_| GatewayModeBindingErrorV1::Unavailable)
     }
 }

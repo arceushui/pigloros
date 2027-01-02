@@ -158,7 +158,7 @@ pub enum ContentValueV1 {
 }
 
 impl ContentValueV1 {
-    fn write(&self, output: &mut Vec<u8>) {
+    pub(super) fn write(&self, output: &mut Vec<u8>) {
         write_array(output, 2);
         match self {
             Self::Integer(value) => {
@@ -180,7 +180,7 @@ impl ContentValueV1 {
         }
     }
 
-    fn read(value: Value) -> Decoded<Self> {
+    pub(super) fn read(value: Value) -> Decoded<Self> {
         let mut fields = Fields::of(value)?;
         let tag: u8 = fields.int()?;
         match tag {
@@ -244,7 +244,7 @@ pub enum ObservedItemV1 {
 }
 
 impl ObservedItemV1 {
-    const fn tick(&self) -> u64 {
+    pub(crate) const fn tick(&self) -> u64 {
         match self {
             Self::Fact { tick, .. } | Self::Act { tick, .. } => *tick,
         }
@@ -255,6 +255,12 @@ impl ObservedItemV1 {
             Self::Fact { entity, .. } => *entity,
             Self::Act { actor, .. } => *actor,
         }
+    }
+
+    /// Items are ordered by Tick, actor key and content digest.
+    pub(crate) fn order(&self) -> (u64, EntityId, [u8; 32]) {
+        let digest = content_digest(&encoded(|output| self.write(output)));
+        (self.tick(), self.actor_key(), digest)
     }
 
     const fn is_utterance(&self) -> bool {
@@ -337,10 +343,7 @@ impl ContentObservationsV1 {
     /// Puts observed items in (Tick, actor key, content digest) order.
     fn sort(&mut self) {
         self.entities.sort_by_key(EntityEntryV1::order);
-        self.observed.sort_by_cached_key(|item| {
-            let digest = content_digest(&encoded(|output| item.write(output)));
-            (item.tick(), item.actor_key(), digest)
-        });
+        self.observed.sort_by_cached_key(ObservedItemV1::order);
     }
 
     fn is_valid(
@@ -408,13 +411,13 @@ pub struct GoalV1 {
 }
 
 impl GoalV1 {
-    fn write(&self, output: &mut Vec<u8>) {
+    pub(super) fn write(&self, output: &mut Vec<u8>) {
         write_array(output, 2);
         write_uint(output, u64::from(self.goal));
         write_int(output, i128::from(self.progress));
     }
 
-    fn read(value: Value) -> Decoded<Self> {
+    pub(super) fn read(value: Value) -> Decoded<Self> {
         let mut fields = Fields::of(value)?;
         Ok(Self {
             goal: fields.int()?,
@@ -494,7 +497,7 @@ pub struct CatalogueEntryV1 {
 }
 
 impl CatalogueEntryV1 {
-    fn write(&self, output: &mut Vec<u8>) {
+    pub(super) fn write(&self, output: &mut Vec<u8>) {
         write_array(output, 2);
         self.act.write(output);
         write_optional(output, self.topic, |topic, output| {
@@ -502,7 +505,7 @@ impl CatalogueEntryV1 {
         });
     }
 
-    fn read(value: Value) -> Decoded<Self> {
+    pub(super) fn read(value: Value) -> Decoded<Self> {
         let mut fields = Fields::of(value)?;
         Ok(Self {
             act: fields.value().and_then(ContentActV1::read)?,

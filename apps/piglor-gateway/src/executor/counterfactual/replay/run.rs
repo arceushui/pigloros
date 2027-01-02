@@ -1,25 +1,35 @@
-//! How a Replay runs: one guarded step in one store command.
+//! How a Replay runs, in short store commands.
+//!
+//! The claim is read under the authority fence, then the export is built, its
+//! checks made and its Timeline folded. Under the fence again, the checks run
+//! once more with the comparison and the result.
 
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use pos_conformance::{
-    execute_export_replay_v1, export_manifest_signature_invalid,
+    export_manifest_signature_invalid,
     recorded_replay::{ExportedTimelineMemberV1, RecordedReplayClosureV1},
+    seal_export_replay_v1,
     verification_execution::{
         preflight_bound_closure, recorded_replay_closure_digest_v1, trust_signature_evidence_v1,
         Refusal, ResultHeader, VerificationExecutionOutcomeV1,
     },
     ArtifactClosureStatusV1, ArtifactRevocationStatusV1, ExecutionProfileV1, ExportReplayErrorV1,
-    ExportReplayInputV1, ExportResultDisclosureV1, ProfileSupportStatusV1, ReproManifestV1,
-    ReproVerificationRequestV1, ReproducibilityClassV1, TrustPolicySnapshotV1, TrustRootStatusV1,
-    TrustSignatureStatusV1, TrustSnapshotContinuityV1, VerificationPreflightEvidenceV1,
-    VerificationPreflightInputV1,
+    ExportReplayInputV1, ExportResultDisclosureV1, ExportTimelineResultErrorV1,
+    ProfileSupportStatusV1, ReproManifestV1, ReproVerificationRequestV1, ReproducibilityClassV1,
+    TrustPolicySnapshotV1, TrustRootStatusV1, TrustSignatureStatusV1, TrustSnapshotContinuityV1,
+    VerificationPreflightEvidenceV1, VerificationPreflightInputV1,
 };
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, CanonicalBytes, CoreError, ErasureArtifactClassV1, ErasureErrorV1,
-    ErasureHostErrorV1, ErasureReferenceV1, ErasureReplayClaimV1, RegisteredArtifactV1,
+    ErasureHostErrorV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, RegisteredArtifactV1,
     ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, Timeline, TimelineExport, TimelineId,
+    TimelineMeta,
 };
 use pos_runtime::{
     export_owner_ref_v1, export_record_digest_v1, ErasureExecutionHostV1, ExportExpectedFormV1,
@@ -41,8 +51,10 @@ use crate::{
             worker::ConsentStopV1,
         },
         subject_export::{
-            export_manifest_signed, is_erased_history, rebuild_replay_export, world_reducers,
-            ExportLimitsV1, ReplayExportRecordV1, ReplayExportV1, ReplayHistoryV1,
+            before_deadline, export_manifest_signed, finish_replay_export, is_erased_history,
+            pin_replay_export, world_reducers, ExportBuildV1, ExportKeepV1, ExportLimitsV1,
+            FoldedTimelineV1, OpenedEventsV1, ReplayExportRecordV1, ReplayExportV1, StoredExportV1,
+            TimelineFoldErrorV1, TimelineFoldV1,
         },
     },
     export_signer::ExportSignerV1,
@@ -84,7 +96,7 @@ pub(crate) enum ReplayStepV1 {
 }
 
 /// A final answer of a step, or how the step ends without one.
-type Verdict = Result<ReplayOutcomeV1, ReplayStepV1>;
+pub(crate) type Verdict = Result<ReplayOutcomeV1, ReplayStepV1>;
 
 /// A closed failure as a Replay result records it.
 pub(crate) fn replay_failed(code: &str, retryable: bool) -> ReplayOutcomeV1 {
@@ -120,7 +132,7 @@ const fn input_step(error: ReplayInputErrorV1) -> ReplayStepV1 {
 }
 
 /// What a rebuild or seal read that failed means for the claim.
-fn export_failure(failure: &SubjectExportFailureV1) -> Verdict {
+pub(crate) fn export_failure(failure: &SubjectExportFailureV1) -> Verdict {
     match failure {
         SubjectExportFailureV1::Store(CoreError::ErasureAccessFrozen) => Err(ReplayStepV1::Erased),
         SubjectExportFailureV1::Store(_) | SubjectExportFailureV1::Gateway(_) => {
@@ -139,56 +151,325 @@ fn history_failure(error: ExportReadErrorV1) -> Verdict {
     }
 }
 
-/// End a claim whose steps kept failing: its result, if it has one, stays.
+/// End a claim whose steps kept failing: its result, if it has one, stays, and
+/// a claim its consent stops records that stop.
 pub(crate) fn give_up_replay(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> ReplayStepV1 {
-    record_unavailable(host, run).map_or_else(|step| step, ReplayStepV1::Recorded)
+    replay_gate(host, run).map_or_else(
+        |step| step,
+        |_| {
+            let outcome = replay_failed("temporarily-unavailable", true);
+            record_outcome(host, run, outcome)
+        },
+    )
 }
 
-fn record_unavailable(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> Verdict {
+/// A Replay whose export is rebuilt, between its check and its final command.
+pub(crate) struct ReplayOpenV1 {
+    content: ReplayContentV1,
+    export: ReplayExportV1,
+    /// The build, which holds what it opened until the result is written.
+    build: ExportBuildV1,
+}
+
+impl ReplayOpenV1 {
+    /// The build, for a refusal met while the Timeline is folded.
+    pub(crate) fn into_build(self) -> ExportBuildV1 {
+        self.build
+    }
+}
+
+/// How far the history of a Replay came.
+pub(crate) enum ReplayHistoryStateV1 {
+    /// A check refused, so nothing is folded.
+    Refused,
+    /// The history cannot be read.
+    Unreadable,
+    Folding(Box<ReplayFoldV1>),
+    /// The whole history is folded; its result is still to take.
+    Ready(Box<ReplayFoldV1>),
+    Folded(Box<FoldedTimelineV1>),
+}
+
+/// The fold of a Replay between its steps, with what is left of its limits.
+pub(crate) struct ReplayFoldV1 {
+    timeline: TimelineFoldV1,
+    read_bytes: u64,
+    time_left: Duration,
+    deadline: Instant,
+}
+
+/// What the final command of an attempt writes.
+pub(crate) enum ReplayPendingV1 {
+    /// A refusal met before the export was rebuilt, with the build whose rows
+    /// it came from.
+    Refused(ReplayOutcomeV1, Option<Box<ExportBuildV1>>),
+    /// The comparison of a rebuilt export.
+    Open(Box<ReplayOpenV1>, ReplayHistoryStateV1),
+}
+
+/// Read the claim: its result if it has one, the result of a consent stop, and
+/// else what it asks for.
+///
+/// # Errors
+/// The end of the step when nothing is left to verify.
+pub(crate) fn replay_gate(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+) -> Result<ReplayContentV1, ReplayStepV1> {
     let records = replay_records(host, &run.replay).map_err(input_step)?;
     if let Some((stored, _)) = records.result {
-        return Ok(stored.outcome);
+        return Err(ReplayStepV1::Recorded(stored.outcome));
     }
-    let outcome = replay_failed("temporarily-unavailable", true);
+    match run.stop {
+        Some(stop) => Err(record_outcome(
+            host,
+            run,
+            ReplayOutcomeV1::Failed(stop.failure()),
+        )),
+        None => Ok(records.content),
+    }
+}
+
+/// Append `outcome` as the claim's result.
+fn record_outcome(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    outcome: ReplayOutcomeV1,
+) -> ReplayStepV1 {
     append_replay_result(host, &run.replay, outcome.clone(), run.max_events)
-        .map_err(write_step)
-        .map(|()| outcome)
+        .map_or_else(write_step, |()| ReplayStepV1::Recorded(outcome))
 }
 
-/// Run the claim's step: check its inputs, then give it its result.
-pub(crate) fn run_replay(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> ReplayStepV1 {
-    run_open(host, run).map_or_else(|step| step, ReplayStepV1::Recorded)
+/// The pin step of the build of the claim's export.
+///
+/// # Errors
+/// The result to record, or how the step ends without one.
+pub(crate) fn pin_replay_run(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    now: Instant,
+) -> Result<(StoredExportV1, ExportBuildV1), Verdict> {
+    let timeline = TimelineId::from_ulid(run.replay.claim.timeline_id);
+    let keep = ExportKeepV1::TimelineEvents(timeline);
+    pin_replay_export(host, run.replay.export_query(), (keep, &run.limits), now)
+        .map_err(|failure| export_failure(&failure))
 }
 
-fn run_open(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> Verdict {
-    let records = replay_records(host, &run.replay).map_err(input_step)?;
-    if let Some((stored, _)) = records.result {
-        return Ok(stored.outcome);
-    }
-    let outcome = match run.stop {
-        Some(stop) => ReplayOutcomeV1::Failed(stop.failure()),
-        None => verify(host, run, &records.content)?,
+/// The end of a build that was refused, as the final command takes it.
+///
+/// # Errors
+/// How the step ends without a result.
+pub(crate) fn replay_refusal(
+    verdict: Verdict,
+    build: Option<ExportBuildV1>,
+) -> Result<ReplayPendingV1, ReplayStepV1> {
+    verdict.map(|outcome| ReplayPendingV1::Refused(outcome, build.map(Box::new)))
+}
+
+/// Rebuild the export from its finished build and check it against the claim,
+/// before any history is folded.
+///
+/// # Errors
+/// How the step ends without a result.
+pub(crate) fn check_replay(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    (stored, mut build): (StoredExportV1, ExportBuildV1),
+) -> Result<ReplayPendingV1, ReplayStepV1> {
+    let content = replay_gate(host, run)?;
+    let timeline = TimelineId::from_ulid(run.replay.claim.timeline_id);
+    let own = build.take_own_events(timeline);
+    let export = match finish_replay_export(host, stored, &mut build) {
+        Ok(export) => export,
+        Err(failure) => return replay_refusal(export_failure(&failure), Some(build)),
     };
-    append_replay_result(host, &run.replay, outcome.clone(), run.max_events)
-        .map_err(write_step)
-        .map(|()| outcome)
+    let history = match checked_replay(host, run, &content, &export, |_, _, reducers| reducers) {
+        Ok(reducers) => replay_history(&build, (timeline, own), reducers, &run.limits),
+        // The final command makes the check again and records its refusal.
+        Err(Ok(_)) => ReplayHistoryStateV1::Refused,
+        Err(Err(step)) => return Err(step),
+    };
+    let open = ReplayOpenV1 {
+        content,
+        export,
+        build,
+    };
+    Ok(ReplayPendingV1::Open(Box::new(open), history))
 }
 
-/// Rebuild the export and replay the claim's Timeline.
-pub(crate) fn verify(
+/// The history to fold: unreadable when a Timeline of the chain was not
+/// readable at the pin.
+fn replay_history(
+    build: &ExportBuildV1,
+    (timeline, own): (TimelineId, OpenedEventsV1),
+    reducers: ExportReplayReducersV1,
+    limits: &ExportLimitsV1,
+) -> ReplayHistoryStateV1 {
+    build
+        .ancestry(timeline)
+        .and_then(|ancestry| TimelineFoldV1::new(ancestry, own, reducers).ok())
+        .map_or(ReplayHistoryStateV1::Unreadable, |timeline| {
+            ReplayHistoryStateV1::Folding(Box::new(ReplayFoldV1 {
+                timeline,
+                read_bytes: limits.replay_read_bytes,
+                time_left: limits.replay_time,
+                deadline: build.deadline(),
+            }))
+        })
+}
+
+/// Refuse once a pinned row no longer answers as it did at the pin; the
+/// attempt is repeated.
+fn require_rows(
+    host: &mut ErasureExecutionHostV1,
+    build: &ExportBuildV1,
+) -> Result<(), ReplayStepV1> {
+    build.require_unchanged(host).or(Err(ReplayStepV1::Retry))
+}
+
+/// Run one fold step.
+///
+/// # Errors
+/// The result to record, or how the step ends without one.
+pub(crate) fn replay_fold_step(
+    host: &mut ErasureExecutionHostV1,
+    open: &ReplayOpenV1,
+    mut fold: Box<ReplayFoldV1>,
+) -> Result<ReplayHistoryStateV1, Verdict> {
+    open.build
+        .require_unstopped()
+        .or(Err(Err(ReplayStepV1::Retry)))?;
+    let started = Instant::now();
+    let deadline = fold.deadline.min(started + fold.time_left);
+    let mut budget = ExportReadBudgetV1 {
+        deadline,
+        remaining_read_bytes: fold.read_bytes,
+    };
+    let mut may_continue = || before_deadline(deadline);
+    // A fold with no time left runs no step, so one whose steps do not move on
+    // still ends at its limit.
+    let stepped = if may_continue() {
+        fold.timeline.step(host, &mut budget, &mut may_continue)
+    } else {
+        Err(TimelineFoldErrorV1::Fold(
+            ExportTimelineResultErrorV1::Stopped,
+        ))
+    };
+    fold.read_bytes = budget.remaining_read_bytes;
+    fold.time_left = fold.time_left.saturating_sub(started.elapsed());
+    let read = match stepped {
+        Ok(done) => Ok(done),
+        Err(TimelineFoldErrorV1::Read(error)) => Err(error),
+        Err(TimelineFoldErrorV1::Fold(error)) => return refused_fold(*fold, error),
+    };
+    match folded_history(read)? {
+        Some(true) => Ok(ReplayHistoryStateV1::Ready(fold)),
+        Some(false) => Ok(ReplayHistoryStateV1::Folding(fold)),
+        None => require_rows(host, &open.build)
+            .map(|()| ReplayHistoryStateV1::Unreadable)
+            .map_err(Err),
+    }
+}
+
+/// A fold that refused its history: the comparison answers the refusal.
+fn refused_fold(
+    fold: ReplayFoldV1,
+    error: ExportTimelineResultErrorV1,
+) -> Result<ReplayHistoryStateV1, Verdict> {
+    match error {
+        // A Snapshot denied to the last step is a change, never an answer.
+        ExportTimelineResultErrorV1::Stopped | ExportTimelineResultErrorV1::Unavailable => {
+            Err(Err(ReplayStepV1::Retry))
+        }
+        error => Ok(ReplayHistoryStateV1::Folded(Box::new(
+            fold.timeline.refuse(error),
+        ))),
+    }
+}
+
+/// Take the result of a folded history, off the store worker.
+///
+/// # Errors
+/// A retry once the fold has no time left.
+pub(crate) fn replay_result(fold: ReplayFoldV1) -> Result<ReplayHistoryStateV1, ReplayStepV1> {
+    let end = fold.deadline.min(Instant::now() + fold.time_left);
+    let folded = fold.timeline.finish(|| before_deadline(end));
+    if matches!(folded.result, Err(ExportTimelineResultErrorV1::Stopped)) {
+        return Err(ReplayStepV1::Retry);
+    }
+    Ok(ReplayHistoryStateV1::Folded(Box::new(folded)))
+}
+
+/// The final command of an attempt: the claim again, the row check, the checks
+/// again with the trust state read last, the comparison and the result.
+pub(crate) fn finish_replay_run(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    pending: ReplayPendingV1,
+) -> ReplayStepV1 {
+    pending_outcome(host, run, pending)
+        .map_or_else(|step| step, |outcome| record_outcome(host, run, outcome))
+}
+
+fn pending_outcome(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    pending: ReplayPendingV1,
+) -> Verdict {
+    replay_gate(host, run)?;
+    match pending {
+        ReplayPendingV1::Refused(outcome, build) => build
+            .map_or(Ok(()), |build| require_rows(host, &build))
+            .map(|()| outcome),
+        ReplayPendingV1::Open(open, history) => {
+            require_rows(host, &open.build)?;
+            compare(host, run, &open, history)
+        }
+    }
+}
+
+/// Check the rebuilt export again, then compare the folded result with the one
+/// it stored.
+fn compare(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    open: &ReplayOpenV1,
+    history: ReplayHistoryStateV1,
+) -> Verdict {
+    checked_replay(
+        host,
+        run,
+        &open.content,
+        &open.export,
+        |inputs, preflight, _| match history {
+            ReplayHistoryStateV1::Unreadable => seal_replay(run, inputs, preflight, None),
+            ReplayHistoryStateV1::Folded(folded) => {
+                seal_replay(run, inputs, preflight, Some(*folded))
+            }
+            // Nothing was folded, so the attempt is repeated.
+            _ => Err(ReplayStepV1::Retry),
+        },
+    )
+    .unwrap_or_else(std::convert::identity)
+}
+
+/// The checks of a Replay against the rebuilt export and, when none refuses,
+/// `then`.
+///
+/// # Errors
+/// The result a refusal records, or how the step ends without one.
+fn checked_replay<T>(
     host: &mut ErasureExecutionHostV1,
     run: &ReplayRunV1,
     content: &ReplayContentV1,
-) -> Verdict {
-    let query = run.replay.export_query();
-    let opened = rebuild_replay_export(host, query, &run.limits, Instant::now())
-        .and_then(|export| export.seal(host).map(|seal| (export, seal)));
-    let (export, seal) = match opened {
-        Ok(opened) => opened,
-        Err(failure) => return export_failure(&failure),
-    };
+    export: &ReplayExportV1,
+    then: impl FnOnce(&Inputs<'_>, VerificationPreflightInputV1<'_>, ExportReplayReducersV1) -> T,
+) -> Result<T, Verdict> {
+    let seal = export
+        .seal(host)
+        .map_err(|failure| export_failure(&failure))?;
     if export.manifest_digest() != content.request.expected_manifest_digest {
-        return Ok(replay_failed("input-changed", false));
+        return Err(Ok(replay_failed("input-changed", false)));
     }
     let timeline = TimelineId::from_ulid(run.replay.claim.timeline_id);
     let record = export.record(timeline);
@@ -202,21 +483,43 @@ pub(crate) fn verify(
             })
             .map(|inputs| (inputs, reducers))
     });
-    let Some((inputs, mut reducers)) = decoded else {
-        return Ok(internal());
+    let Some((inputs, reducers)) = decoded else {
+        return Err(Ok(internal()));
     };
     // Repeated, then ended as temporarily unavailable.
     let Some(trust) = &run.trust else {
-        return Err(ReplayStepV1::Retry);
+        return Err(Err(ReplayStepV1::Retry));
     };
-    execute(host, run, &export, &inputs, trust, &mut reducers)
+    let preflight = VerificationPreflightInputV1 {
+        request: &inputs.request,
+        canonical_request_bytes: &inputs.request_bytes,
+        canonical_request_digest: inputs.request_digest,
+        manifest: &inputs.manifest,
+        execution_profile: &inputs.profile,
+        trust_policy_snapshot: &inputs.trust,
+        evidence: inputs.evidence(run, trust),
+    };
+    let signed = export_manifest_signed(host, run.signer.as_deref(), export.manifest_digest())
+        .map_err(|error| Err(host_step(error)))?;
+    if !signed {
+        let refusal = export_manifest_signature_invalid(inputs.manifest.replay_claim);
+        return Err(Ok(refused(&preflight, &inputs, refusal)));
+    }
+    // Refuse before any history is read.
+    let closure = recorded_replay_closure_digest_v1(
+        inputs.record.member_digest,
+        &inputs.record.shared.licence,
+    );
+    if let Err(refusal) = preflight_bound_closure(&preflight, closure) {
+        return Err(Ok(refused(&preflight, &inputs, refusal)));
+    }
+    Ok(then(&inputs, preflight, reducers))
 }
 
 /// The decoded inputs of one Timeline's record.
 struct Inputs<'a> {
     record: &'a ReplayExportRecordV1,
     seal: &'a ExportSealV1,
-    timeline: TimelineId,
     manifest: ReproManifestV1,
     profile: ExecutionProfileV1,
     trust: TrustPolicySnapshotV1,
@@ -269,7 +572,6 @@ impl<'a> Inputs<'a> {
                 )| Self {
                     record,
                     seal,
-                    timeline,
                     manifest,
                     profile,
                     trust,
@@ -316,10 +618,9 @@ impl<'a> Inputs<'a> {
             self.record.member_digest,
         ];
         TrustPolicySnapshotV1::from_canonical_cbor(current).is_ok_and(|current| {
-            current
-                .revoked_artifact_digests
-                .iter()
-                .any(|revoked| named.contains(revoked))
+            current.revoked_artifact_digests.iter().any(|revoked| {
+                named.contains(revoked) || self.record.part_digests.contains(revoked)
+            })
         })
     }
 
@@ -436,75 +737,31 @@ fn refused(
         .map_or_else(internal, completed)
 }
 
-/// Check the manifest signature, then the preflight, the fold and the
-/// comparison.
-fn execute(
-    host: &mut ErasureExecutionHostV1,
-    run: &ReplayRunV1,
-    export: &ReplayExportV1,
-    inputs: &Inputs<'_>,
-    trust: &ReplayTrustV1,
-    reducers: &mut ExportReplayReducersV1,
-) -> Verdict {
-    let preflight = VerificationPreflightInputV1 {
-        request: &inputs.request,
-        canonical_request_bytes: &inputs.request_bytes,
-        canonical_request_digest: inputs.request_digest,
-        manifest: &inputs.manifest,
-        execution_profile: &inputs.profile,
-        trust_policy_snapshot: &inputs.trust,
-        evidence: inputs.evidence(run, trust),
-    };
-    export_manifest_signed(host, run.signer.as_deref(), export.manifest_digest())
-        .map_err(host_step)
-        .and_then(|signed| {
-            if !signed {
-                let refusal = export_manifest_signature_invalid(inputs.manifest.replay_claim);
-                return Ok(refused(&preflight, inputs, refusal));
-            }
-            // Refuse before any history is read.
-            let closure = recorded_replay_closure_digest_v1(
-                inputs.record.member_digest,
-                &inputs.record.shared.licence,
-            );
-            if let Err(refusal) = preflight_bound_closure(&preflight, closure) {
-                return Ok(refused(&preflight, inputs, refusal));
-            }
-            fold(host, run, export, inputs, preflight, reducers)
-        })
-}
-
-/// The history a Replay folds, `None` once an erasure reached what was read;
-/// any other failed read ends with its verdict.
-fn folded_history(
-    read: Result<ReplayHistoryV1, ExportReadErrorV1>,
-) -> Result<Option<ReplayHistoryV1>, Verdict> {
+/// Whether the step read its share of the history or folded it whole; `None`
+/// once an erasure reached what was read; any other failed read ends with its
+/// verdict.
+fn folded_history(read: Result<bool, ExportReadErrorV1>) -> Result<Option<bool>, Verdict> {
     match read {
-        Ok(history) => Ok(Some(history)),
+        Ok(done) => Ok(Some(done)),
         Err(error) if is_erased_history(error) => Ok(None),
         Err(error) => Err(history_failure(error)),
     }
 }
 
-/// Read the full history and replay it against the export's stored result.
-fn fold(
-    host: &mut ErasureExecutionHostV1,
+/// Compare the folded result of `history` with the export's stored result.
+fn seal_replay(
     run: &ReplayRunV1,
-    export: &ReplayExportV1,
     inputs: &Inputs<'_>,
     preflight: VerificationPreflightInputV1<'_>,
-    reducers: &mut ExportReplayReducersV1,
+    history: Option<FoldedTimelineV1>,
 ) -> Verdict {
-    let deadline = Instant::now() + run.limits.replay_time;
-    let mut budget = ExportReadBudgetV1 {
-        deadline,
-        remaining_read_bytes: run.limits.replay_read_bytes,
-    };
-    let history = match folded_history(export.history(host, inputs.timeline, &mut budget)) {
-        Ok(history) => history,
-        Err(verdict) => return verdict,
-    };
-    let exported = history.as_ref().map(exported_timeline);
+    let (exported, computed) = history.map_or_else(
+        || (None, Err(ExportTimelineResultErrorV1::Unavailable)),
+        |mut folded| {
+            let exported = exported_timeline(folded.meta, folded.history.take());
+            (Some(exported), folded.result)
+        },
+    );
     let closure = RecordedReplayClosureV1 {
         timeline_export: exported.as_ref().map(|export| ExportedTimelineMemberV1 {
             export,
@@ -523,33 +780,104 @@ fn fold(
         preflight,
         closure,
         replay_claim_evaluation: &inputs.evaluation,
-        ancestry: history
-            .as_ref()
-            .map_or(&[], |history| history.ancestry.as_slice()),
         disclosure,
         expected: inputs.record.expected,
         expected_history: inputs.expected_history,
     };
-    reducers
-        .projections
-        .bind_erasure_gate(host.containment_gate());
-    let may_continue = || deadline.checked_duration_since(Instant::now()).is_some();
-    match execute_export_replay_v1(input, &mut reducers.projections, may_continue) {
+    let sealed = seal_export_replay_v1(input, |_| computed);
+    // Wiped like every other opened Event.
+    drop(exported.map(|export| OpenedEventsV1::new(export.events)));
+    match sealed {
         Err(ExportReplayErrorV1::Stopped) => Err(ReplayStepV1::Retry),
         executed => Ok(executed.ok().as_ref().map_or_else(internal, completed)),
     }
 }
 
-fn exported_timeline(history: &ReplayHistoryV1) -> TimelineExport {
-    let head = history.events.last().map_or(Seq::ZERO, |event| event.seq);
+fn exported_timeline(meta: TimelineMeta, events: Vec<Event>) -> TimelineExport {
+    let head = events.last().map_or(Seq::ZERO, |event| event.seq);
     TimelineExport {
-        timeline: Timeline {
-            meta: history.meta.clone(),
-            head,
-        },
-        events: history.events.clone(),
+        timeline: Timeline { meta, head },
+        events,
         parent_fork_hash: None,
     }
+}
+
+/// A whole attempt on one host, step after step, with nothing between them.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn run_replay(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> ReplayStepV1 {
+    replay_gate(host, run)
+        .and_then(|_| attempted(host, run))
+        .map_or_else(|step| step, |pending| finish_replay_run(host, run, pending))
+}
+
+/// The answer a whole attempt would record, without recording it.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn verify(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> Verdict {
+    attempted(host, run).and_then(|pending| pending_outcome(host, run, pending))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn attempted(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+) -> Result<ReplayPendingV1, ReplayStepV1> {
+    let (stored, mut build) = match pin_replay_run(host, run, Instant::now()) {
+        Ok(pinned) => pinned,
+        Err(verdict) => return replay_refusal(verdict, None),
+    };
+    loop {
+        match build.step(host) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(failure) => return replay_refusal(export_failure(&failure), None),
+        }
+    }
+    let (open, mut history) = match check_replay(host, run, (stored, build))? {
+        ReplayPendingV1::Open(open, history) => (open, history),
+        refused @ ReplayPendingV1::Refused(..) => return Ok(refused),
+    };
+    loop {
+        history = match history {
+            ReplayHistoryStateV1::Folding(fold) => match replay_fold_step(host, &open, fold) {
+                Ok(state) => state,
+                Err(verdict) => return replay_refusal(verdict, Some(open.build)),
+            },
+            ReplayHistoryStateV1::Ready(fold) => replay_result(*fold)?,
+            done => return Ok(ReplayPendingV1::Open(open, done)),
+        };
+    }
+}
+
+/// The checks of a rebuilt export of `run` against `content`, which the
+/// final command reads again from the claim.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn rebuilt_verdict(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    content: &ReplayContentV1,
+) -> Verdict {
+    let (stored, mut build) = match pin_replay_run(host, run, Instant::now()) {
+        Ok(pinned) => pinned,
+        Err(verdict) => return verdict,
+    };
+    loop {
+        match build.step(host) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(failure) => return export_failure(&failure),
+        }
+    }
+    let export = match finish_replay_export(host, stored, &mut build) {
+        Ok(export) => export,
+        Err(failure) => return export_failure(&failure),
+    };
+    let unfolded =
+        |_: &Inputs<'_>, _: VerificationPreflightInputV1<'_>, _| Err(ReplayStepV1::Retry);
+    checked_replay(host, run, content, &export, unfolded).unwrap_or_else(|verdict| verdict)
 }
 
 #[cfg(test)]

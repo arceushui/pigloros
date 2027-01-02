@@ -106,6 +106,8 @@ class Host:
     key_file: Path = Path("/var/lib/pigloros/resident-keys.v1")
     binary: Path = Path("/usr/bin/piglor-gateway")
     user: str = "pigloros"
+    # Where a provenance key command keeps its lock.
+    provenance_run: Path = Path("/run/piglor-provenance-keys")
     euid: Callable[[], int] = os.geteuid
     become: Callable[[str], None] = become
     systemctl: Callable[..., str] = systemctl
@@ -120,9 +122,15 @@ def require_root(host: Host) -> None:
 
 
 def require_stopped(host: Host) -> None:
-    """Refuse while the Gateway or any of its one-shot units runs."""
+    """Refuse while the Gateway, a one-shot unit of it or a key command runs."""
     listing = host.systemctl(
-        "list-units", "--all", "--plain", "--no-legend", "--full", "piglor-gateway*.service"
+        "list-units",
+        "--all",
+        "--plain",
+        "--no-legend",
+        "--full",
+        "piglor-gateway*.service",
+        "piglor-inference-keys*.service",
     )
     running = []
     for line in listing.splitlines():
@@ -347,6 +355,25 @@ def store_lock(database: Path) -> Iterator[None]:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused("another process holds the database lock") from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextlib.contextmanager
+def provenance_lock(run: Path) -> Iterator[None]:
+    """Hold the lock that each provenance key command holds.
+
+    Such a command reads the database and then changes keys to match it, in
+    more than one unit.
+    """
+    run.mkdir(mode=0o711, exist_ok=True)
+    descriptor = os.open(run / "lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("a provenance key command is running") from None
         yield
     finally:
         os.close(descriptor)
@@ -698,6 +725,12 @@ def put_in_place(host: Host, backup: Path, manifest: dict, database: Path) -> Pa
 def restore(host: Host, backup: Path, without_resident_keys: bool) -> Path | None:
     """Put ``backup`` in place of the stopped Gateway's database."""
     require_root(host)
+    with provenance_lock(host.provenance_run):
+        return restore_stopped(host, backup, without_resident_keys)
+
+
+def restore_stopped(host: Host, backup: Path, without_resident_keys: bool) -> Path | None:
+    """:func:`restore` once no provenance key command can start."""
     require_stopped(host)
     profile = serve_profile(host)
     host.become(host.user)

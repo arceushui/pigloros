@@ -1,10 +1,13 @@
 //! What a key file says without any key, and what a holder is told to write.
 //! Every debug form leaves out the ids.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use pos_core::{ResidentHolderV1, ResidentRoleV1, WallTime};
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentLogEntryV1};
+
+use crate::named_keys;
 
 /// One key of a file, without the key.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -107,6 +110,18 @@ pub struct ResidentStartLeftV1 {
     pub entries: Vec<ResidentDeletionV1>,
     /// The keys they name, which stay.
     pub keys: Vec<[u8; 16]>,
+}
+
+impl ResidentStartLeftV1 {
+    /// These deletions, with the keys that they name.
+    #[must_use]
+    pub fn of(entries: Vec<ResidentDeletionV1>) -> Self {
+        let keys: BTreeSet<[u8; 16]> = entries.iter().flat_map(named_keys).copied().collect();
+        Self {
+            entries,
+            keys: keys.into_iter().collect(),
+        }
+    }
 }
 
 impl fmt::Debug for ResidentStartLeftV1 {

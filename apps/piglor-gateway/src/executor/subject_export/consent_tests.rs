@@ -11,20 +11,31 @@ fn seed_exports(host: &mut ErasureExecutionHostV1) -> TestResult {
     seed_root(host, subject_exports_timeline())
 }
 
-fn scan_text(host: &mut ErasureExecutionHostV1) -> String {
-    error_text(export_scan_events(host, true))
+fn successor_text(host: &mut ErasureExecutionHostV1) -> String {
+    error_text(export_successor(host, EventId::new()))
 }
 
 #[test]
-fn the_export_scan_reads_inside_the_snapshot() -> TestResult {
-    assert_eq!(sqlite_outcomes(&seed_exports, &scan_text)?, SQLITE_OUTCOMES);
-    assert_eq!(memory_outcomes(&seed_exports, &scan_text)?, MEMORY_OUTCOMES);
+fn the_successor_of_a_volume_is_looked_up_inside_the_snapshot() -> TestResult {
+    assert_eq!(
+        sqlite_outcomes(&seed_exports, &successor_text)?,
+        SQLITE_OUTCOMES
+    );
+    assert_eq!(
+        memory_outcomes(&seed_exports, &successor_text)?,
+        MEMORY_OUTCOMES
+    );
     Ok(())
 }
 
 fn cut_text(host: &mut ErasureExecutionHostV1) -> String {
     let commit = fresh_export_commit(EntityId::new(), "cut", EVENTS);
-    error_text(export_cut(host, &commit, &[], &ExportLimitsV1::SERVED))
+    error_text(export_cut(
+        host,
+        &commit,
+        &[],
+        (None, &ExportLimitsV1::SERVED),
+    ))
 }
 
 #[test]
@@ -102,24 +113,7 @@ fn the_redaction_generation_is_the_stored_one() -> TestResult {
 }
 
 fn pinned_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> String {
-    let pinned = ExportClaimTimelineV1 {
-        timeline_id: timeline,
-        local_head: 1,
-        available_at_creation: true,
-    };
-    let limits = ExportLimitsV1::SERVED;
-    let mut budget = export_budget(&limits, Instant::now());
-    let roots = ResultsRootsV1::default();
-    refusal_text(pinned_timeline_member(
-        host,
-        ExportSubjectV1 {
-            actor: EntityId::new(),
-            roots: &roots,
-        },
-        &pinned,
-        &mut budget,
-        &limits,
-    ))
+    refusal_text(ExportPinsV1::new(EntityId::new()).pin_timeline(host, timeline))
 }
 
 #[test]
@@ -143,18 +137,13 @@ fn member_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> Strin
     recorded_meta(host, timeline).map_or_else(
         || "unrecorded".to_owned(),
         |meta| {
-            let roots = ResultsRootsV1::default();
-            error_text(build_timeline_member(
-                host,
-                ExportSubjectV1 {
-                    actor: EntityId::new(),
-                    roots: &roots,
-                },
-                &meta,
-                0,
-                &mut budget,
-                &limits,
-            ))
+            error_text(
+                host.read_sender()
+                    .map_err(ExportReadErrorV1::Host)
+                    .and_then(|mut reads| {
+                        reads.read_export_timeline_member(&meta, 1, 0, &mut budget)
+                    }),
+            )
         },
     )
 }

@@ -9,18 +9,20 @@ use super::{
 use pos_conformance::recorded_replay::{ExportedTimelineMemberV1, RecordedReplayClosureV1};
 use pos_conformance::verification_execution::{ResultHeader, VerificationExecutionOutcomeV1};
 use pos_conformance::{
-    execute_export_replay_v1, export_manifest_signature_invalid, export_timeline_result_v1,
-    ArtifactRevocationStatusV1, DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1,
-    ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1,
+    export_manifest_signature_invalid, seal_export_replay_v1, ArtifactRevocationStatusV1,
+    DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1, ExportReplayErrorV1,
+    ExportReplayInputV1, ExportResultDisclosureV1, ExportTimelineFoldV1,
     ExportTimelineResultErrorV1, ExportTimelineResultV1, ProfileSupportStatusV1, ReplayClaimV1,
     SafeErrorCodeV1, VerificationOutcomeV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
 };
 use pos_core::{
     clock::{Seq, WallTime},
     store::{EventStore, SeqRange},
-    CanonicalBytes, CorrelationId, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId,
-    EventOriginV1, Hash, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Reducer, SchemaVersion,
-    Signature, State, TimelineExport, TimelineId, TimelineMeta,
+    CanonicalBytes, CorrelationId, EntityId, ErasureContainmentGateV1,
+    ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1,
+    ErasureVerifiedEmptyInventoryQueryV1, ErasureVerifiedInventoryQueryV1, Event, EventDraft,
+    EventId, EventOriginV1, Hash, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Reducer,
+    SchemaVersion, Signature, State, TimelineExport, TimelineId, TimelineMeta,
 };
 use pos_state::ProjectionRegistry;
 use pos_store::memory::MemoryStore;
@@ -32,6 +34,16 @@ const COMMITTED: ExportResultDisclosureV1<'static> = ExportResultDisclosureV1::C
     secret: &SECRET,
     export_id: EXPORT_ID,
 };
+
+// BLAKE3 values of the digests and of the two `VRR1` encodings.
+const PINNED_RESULT_DIGEST: &str =
+    "8be650c1187c789507d3b4381e331d85d5d165bfb76574ef69adef782c0a6429";
+const PINNED_HISTORY_DIGEST: &str =
+    "76ab138310b6165b3417e3c7f79e0e1f23dc55920dcebe6c9a7521ea34a4e465";
+const PINNED_VERIFIED_BYTES: &str =
+    "c70c68f557aa2e4de2ee7439f11d5a2cb6a601acdb7988abaa21befca4778b06";
+const PINNED_DIVERGED_BYTES: &str =
+    "8184ce5108782a03cf412f26ac599624628685dc846c7df8d2f16c1603f2b70d";
 
 /// Keeps the last payload per entity.
 struct LastPayload;
@@ -118,13 +130,28 @@ fn lineage() -> TestResult<[History; 3]> {
     ])
 }
 
+/// The whole fold, then its Snapshot, then its result.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn folded_result(
+    projections: &mut ProjectionRegistry,
+    timeline: TimelineId,
+    ancestry: &[TimelineMeta],
+    events: &[Event],
+    mut may_continue: impl FnMut() -> bool,
+) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
+    let mut fold = ExportTimelineFoldV1::new(timeline, events)?;
+    fold.fold(projections, ancestry, events, usize::MAX, &mut may_continue)?;
+    fold.snapshot(projections, ancestry, &mut may_continue)?
+        .result(events, &mut may_continue)
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn compute(
     history: &History,
     projections: &mut ProjectionRegistry,
     may_continue: impl FnMut() -> bool,
 ) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
-    export_timeline_result_v1(
+    folded_result(
         projections,
         history.id(),
         &history.ancestry,
@@ -182,19 +209,24 @@ fn replay(
     (expected, expected_history): ([u8; 32], [u8; 32]),
     projections: &mut ProjectionRegistry,
 ) -> TestResult<VerificationExecutionOutcomeV1> {
-    Ok(execute_export_replay_v1(
-        ExportReplayInputV1 {
-            preflight: fixture.preflight(),
-            closure,
-            replay_claim_evaluation: &evaluation_exact()?,
+    let evaluation = evaluation_exact()?;
+    let input = ExportReplayInputV1 {
+        preflight: fixture.preflight(),
+        closure,
+        replay_claim_evaluation: &evaluation,
+        disclosure,
+        expected,
+        expected_history,
+    };
+    Ok(seal_export_replay_v1(input, |export| {
+        folded_result(
+            projections,
+            export.timeline.id(),
             ancestry,
-            disclosure,
-            expected,
-            expected_history,
-        },
-        projections,
-        || true,
-    )?)
+            &export.events,
+            || true,
+        )
+    })?)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -267,7 +299,7 @@ fn a_commitment_is_the_keyed_vector_and_binds_every_input() {
 #[test]
 fn the_result_at_creation_is_the_recorded_replay_digest() -> TestResult {
     let recording = Recording::new()?;
-    let result = export_timeline_result_v1(
+    let result = folded_result(
         &mut projections(),
         recording.timeline,
         &pos_core::fork_ancestry(&recording.store, recording.timeline)?,
@@ -451,19 +483,17 @@ fn a_changed_stored_result_event_or_reducer_is_diverged() -> TestResult {
 fn a_divergence_coordinate_outside_the_report_shape_is_an_error() -> TestResult {
     let [mut root, _, _] = lineage()?;
     root.export.events[1].seq = Seq::from_u64(u64::MAX);
-    let outcome = execute_export_replay_v1(
-        ExportReplayInputV1 {
-            preflight: record(&root, ReplayClaimV1::Exact)?.preflight(),
-            closure: closure(&root),
-            replay_claim_evaluation: &evaluation_exact()?,
-            ancestry: &root.ancestry,
-            disclosure: ExportResultDisclosureV1::Plain,
-            expected: [0xee; 32],
-            expected_history: [0xdd; 32],
-        },
-        &mut projections(),
-        || true,
-    );
+    let fixture = record(&root, ReplayClaimV1::Exact)?;
+    let evaluation = evaluation_exact()?;
+    let input = ExportReplayInputV1 {
+        preflight: fixture.preflight(),
+        closure: closure(&root),
+        replay_claim_evaluation: &evaluation,
+        disclosure: ExportResultDisclosureV1::Plain,
+        expected: [0xee; 32],
+        expected_history: [0xdd; 32],
+    };
+    let outcome = seal_export_replay_v1(input, |_| compute(&root, &mut projections(), || true));
     assert!(matches!(outcome, Err(ExportReplayErrorV1::Codec(_))));
     Ok(())
 }
@@ -992,19 +1022,23 @@ fn the_host_can_stop_a_replay_before_each_step() -> TestResult {
     let run = |closure: RecordedReplayClosureV1<'_>,
                registry: &mut ProjectionRegistry,
                may_continue: &mut dyn FnMut() -> bool| {
-        execute_export_replay_v1(
-            ExportReplayInputV1 {
-                preflight: fixture.preflight(),
-                closure,
-                replay_claim_evaluation: &evaluation,
-                ancestry: &root.ancestry,
-                disclosure: ExportResultDisclosureV1::Plain,
-                expected: stored.result_digest,
-                expected_history: stored.history_digest,
-            },
-            registry,
-            may_continue,
-        )
+        let input = ExportReplayInputV1 {
+            preflight: fixture.preflight(),
+            closure,
+            replay_claim_evaluation: &evaluation,
+            disclosure: ExportResultDisclosureV1::Plain,
+            expected: stored.result_digest,
+            expected_history: stored.history_digest,
+        };
+        seal_export_replay_v1(input, |export| {
+            folded_result(
+                registry,
+                export.timeline.id(),
+                &root.ancestry,
+                &export.events,
+                may_continue,
+            )
+        })
     };
     for (stop_at, folded) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(2))] {
         let mut registry = projections();
@@ -1033,5 +1067,186 @@ fn the_host_can_stop_a_replay_before_each_step() -> TestResult {
         false
     })?;
     assert_eq!(asked, 0);
+    Ok(())
+}
+
+#[test]
+fn a_fold_taken_in_parts_has_the_result_of_one_fold() -> TestResult {
+    for history in lineage()? {
+        let events = &history.export.events;
+        let mut registry = projections();
+        let mut fold = ExportTimelineFoldV1::new(history.id(), events)?;
+        let mut parts = 1;
+        while !fold.fold(&mut registry, &history.ancestry, events, 1, &mut || true)? {
+            parts += 1;
+        }
+        assert_eq!(parts, events.len());
+        let result = fold
+            .snapshot(&mut registry, &history.ancestry, &mut || true)?
+            .result(events, &mut || true)?;
+        assert_eq!(result, created(&history, &mut projections())?);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fold_goes_on_in_a_replaced_inventory_generation() -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let timeline = store.create_timeline("export-generation")?.id();
+    let entity = EntityId::new();
+    append(&mut store, timeline, entity, 1)?;
+    append(&mut store, timeline, entity, 2)?;
+    append(&mut store, timeline, entity, 3)?;
+    let root = history(&store, timeline)?;
+    let events = &root.export.events;
+    let mut registry = ProjectionRegistry::new().with_erasure_gate(Arc::clone(&gate) as _);
+    registry.register(REDUCER, Box::new(super::CountReducer));
+    let mut fold = ExportTimelineFoldV1::new(timeline, events)?;
+    let mut asked = 0;
+    let mut ask = || {
+        asked += 1;
+        true
+    };
+    assert!(!fold.fold(&mut registry, &root.ancestry, events, 1, &mut ask)?);
+
+    let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+    let snapshot = store.complete_erasure_inventory_snapshot_with_limits(limits)?;
+    let mut query = ErasureVerifiedEmptyInventoryQueryV1::new(snapshot);
+    gate.install_verified_inventory(
+        Arc::new(query.verified_inventory_with_limits(limits)?),
+        limits,
+    )?;
+
+    assert!(!fold.fold(&mut registry, &root.ancestry, events, 1, &mut ask)?);
+    assert!(fold.fold(&mut registry, &root.ancestry, events, 1, &mut ask)?);
+    assert_eq!(asked, 3);
+    let result = fold
+        .snapshot(&mut registry, &root.ancestry, &mut || true)?
+        .result(events, &mut || true)?;
+    assert_eq!(result, created(&root, &mut projections())?);
+    Ok(())
+}
+
+#[test]
+fn a_later_part_of_a_fold_behind_a_blocked_ancestor_is_unavailable() -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let parent = store.create_timeline("export-parent")?.id();
+    let entity = EntityId::new();
+    append(&mut store, parent, entity, 1)?;
+    append(&mut store, parent, entity, 2)?;
+    let fork = store.fork(parent, Seq::from_u64(2), "export-child")?.id();
+    let child = history(&store, fork)?;
+    let events = &child.export.events;
+    let mut registry = ProjectionRegistry::new().with_erasure_gate(Arc::clone(&gate) as _);
+    registry.register(REDUCER, Box::new(super::CountReducer));
+    let mut fold = ExportTimelineFoldV1::new(fork, events)?;
+    assert!(!fold.fold(&mut registry, &child.ancestry, events, 1, &mut || true)?);
+
+    gate.block_timeline(parent);
+    let refused = fold.fold(&mut registry, &child.ancestry, events, 1, &mut || true);
+    assert!(matches!(
+        refused,
+        Err(ExportTimelineResultErrorV1::Unavailable)
+    ));
+    Ok(())
+}
+
+/// A Fork at Event 2 of a root, with one Event of its own; every identity and
+/// time is fixed, so the sealed results of its Replay are too.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn pinned_history() -> TestResult<History> {
+    let fixed = |last: &str| serde_json::json!(format!("{last:0>26}"));
+    let parent: TimelineId = serde_json::from_value(fixed("1"))?;
+    let child: TimelineId = serde_json::from_value(fixed("2"))?;
+    let entity: EntityId = serde_json::from_value(fixed("3"))?;
+    let mut events = Vec::new();
+    for seq in 1..=3_u8 {
+        let payload = CanonicalBytes::from_vec(vec![seq]);
+        events.push(Event {
+            id: serde_json::from_value(fixed(&format!("1{seq}")))?,
+            entity,
+            event_type: Kind::new("replay.tick"),
+            wall_time: WallTime::from_micros(u64::from(seq)),
+            seq: Seq::from_u64(u64::from(seq)),
+            causation_id: None,
+            correlation_id: None,
+            schema_version: SchemaVersion::V1,
+            signature: None,
+            signature_identity: None,
+            origin: None,
+            payload_hash: Hash::from_bytes(*blake3::hash(payload.as_slice()).as_bytes()),
+            payload,
+        });
+    }
+    let meta = TimelineMeta {
+        id: child,
+        ..TimelineMeta::forked_from(parent, Seq::from_u64(2), "pinned-fork")
+    };
+    let root = TimelineMeta {
+        id: parent,
+        ..TimelineMeta::root("pinned-root")
+    };
+    Ok(History {
+        export: TimelineExport {
+            timeline: pos_core::Timeline {
+                meta: meta.clone(),
+                head: Seq::from_u64(3),
+            },
+            events,
+            parent_fork_hash: None,
+        },
+        ancestry: vec![meta, root],
+    })
+}
+
+/// The fold of `history`, one Event a part.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn stepped_result(
+    history: &History,
+    timeline: TimelineId,
+    events: &[Event],
+) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
+    let ancestry = &history.ancestry;
+    let mut projections = projections();
+    let mut fold = ExportTimelineFoldV1::new(timeline, events)?;
+    while !fold.fold(&mut projections, ancestry, events, 1, &mut || true)? {}
+    fold.snapshot(&mut projections, ancestry, &mut || true)?
+        .result(events, &mut || true)
+}
+
+/// The digests and result bytes of a Replay folded in parts are those that the
+/// one-call Replay wrote for this history before it was built in steps.
+#[test]
+fn a_stepped_replay_writes_the_pinned_result_bytes() -> TestResult {
+    let history = pinned_history()?;
+    let result = stepped_result(&history, history.id(), &history.export.events)?;
+    let hex = |digest: [u8; 32]| blake3::Hash::from_bytes(digest).to_hex().to_string();
+    assert_eq!(hex(result.result_digest), PINNED_RESULT_DIGEST);
+    assert_eq!(hex(result.history_digest), PINNED_HISTORY_DIGEST);
+    let verdicts = [
+        (result.result_digest, PINNED_VERIFIED_BYTES),
+        ([0x0d; 32], PINNED_DIVERGED_BYTES),
+    ];
+    for (expected, pinned) in verdicts {
+        let fixture = record(&history, ReplayClaimV1::Exact)?;
+        let evaluation = evaluation_exact()?;
+        let input = ExportReplayInputV1 {
+            preflight: fixture.preflight(),
+            closure: closure(&history),
+            replay_claim_evaluation: &evaluation,
+            disclosure: ExportResultDisclosureV1::Plain,
+            expected,
+            expected_history: result.history_digest,
+        };
+        let outcome = seal_export_replay_v1(input, |export| {
+            stepped_result(&history, export.timeline.id(), &export.events)
+        })?;
+        let bytes = outcome.result.to_canonical_cbor()?;
+        assert_eq!(blake3::hash(&bytes).to_hex().as_str(), pinned);
+    }
     Ok(())
 }

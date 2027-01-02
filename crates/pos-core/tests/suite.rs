@@ -79,6 +79,7 @@ mod erasure_redaction_generation_bound;
 mod erasure_rejoin_public;
 mod executable_budget_public;
 mod factual_dependency_public;
+mod factual_segment_public;
 mod fork_admission_authority_public;
 mod fork_admission_command_public;
 #[cfg(feature = "test-support")]

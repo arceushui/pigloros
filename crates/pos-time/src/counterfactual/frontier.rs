@@ -64,6 +64,11 @@ pub fn affected_presentation_outputs_v1(
 
 #[must_use]
 pub fn dependency_graph_digest_v1(graph: &ValidatedDependencyGraphV1) -> [u8; 32] {
+    graph.closure_digest().unwrap_or_else(|| row_digest(graph))
+}
+
+/// The digest of a graph that holds every row of its history.
+fn row_digest(graph: &ValidatedDependencyGraphV1) -> [u8; 32] {
     let edges = graph.edge_digests();
     let mut hasher = dependency_graph_header(graph.plan_digest(), graph.nodes().len());
     for node in graph.nodes() {
@@ -142,6 +147,7 @@ fn unsealed_frontier(
         classification_bundle_digest: graph.classification_bundle_digest(),
         provenance_digest,
         frontier_digest: [0; 32],
+        sealed_prefix: graph.closure_digest().is_some(),
     }
 }
 

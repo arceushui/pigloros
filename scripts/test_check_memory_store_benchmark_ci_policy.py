@@ -13,6 +13,8 @@ from typing import Any
 
 import yaml
 
+from ci_stage_policy import SafeDumper
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -50,10 +52,10 @@ class MemoryStoreBenchmarkCiPolicyTests(unittest.TestCase):
             ci_path = fixture_root / "ci.yml"
             benchmark_path = fixture_root / "memory-store-benchmark.yml"
             ci_path.write_text(
-                yaml.safe_dump(ci_workflow, sort_keys=False), encoding="utf-8"
+                yaml.dump(ci_workflow, Dumper=SafeDumper, sort_keys=False), encoding="utf-8"
             )
             benchmark_path.write_text(
-                yaml.safe_dump(benchmark_workflow, sort_keys=False), encoding="utf-8"
+                yaml.dump(benchmark_workflow, Dumper=SafeDumper, sort_keys=False), encoding="utf-8"
             )
             with self.assertRaises(CHECKER.PolicyError):
                 CHECKER.check_workflows(ci_path, benchmark_path)

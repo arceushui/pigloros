@@ -5,9 +5,9 @@
 //! declaration against the Timeline's visible committed prefix before any
 //! Event is appended, and install the checked rows with the Events. The
 //! checks are written once here, over the `TickPrefixV1` each adapter
-//! implements for its own storage. The order is the ADR's: the grant, the
-//! Tick, the Event bindings, then the record. A refusal is the commit's
-//! outcome; a store fault is an error.
+//! implements for its own storage. The order is the ADR's: the segment, the
+//! grant, the Tick, the Event bindings, then the record. A refusal is the
+//! commit's outcome; a store fault is an error.
 //!
 //! The adapters' fold reads (ADR-064 R4.3) share their assembly here too: the
 //! cursor from the latest visible fold-head row and the window from the newest
@@ -24,6 +24,9 @@ use pos_core::{
 };
 
 use crate::factual_declaration as declaration;
+use crate::factual_segment_plan::{
+    plan_segment, FoldHeadRowV1, OpenSegmentV1, SegmentInstallV1, SegmentPlanV1,
+};
 
 /// Why a Tick declaration is refused (R3.7.2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +60,8 @@ pub(crate) struct FactualInstallV1 {
     /// The fold-head row of a scheduled Tick (ADR-064 R4.3): its scanned-through
     /// `seq` and head artifact digest. A human Tick writes none.
     pub(crate) fold_head: Option<(Seq, Hash)>,
+    /// The Tick's record-chain row and the boundary it opens a segment with.
+    pub(crate) segment: SegmentInstallV1,
 }
 
 /// What checking a Tick declaration decided.
@@ -79,12 +84,25 @@ pub(crate) trait TickPrefixV1 {
     /// Whether a visible Tick binds any of the committed `seqs` to a node.
     fn any_bound(&self, seqs: &[Seq]) -> Result<bool, CoreError>;
 
-    /// Whether the Timeline's own set already holds the position key or the
-    /// artifact digest of a node of the record.
+    /// Whether the Timeline already holds, in any segment of its own set, the
+    /// position key or the artifact digest of a node of the record, or in its
+    /// stitched prefix the artifact digest.
     fn records_any(&self, record: &TickDependencyRecordV1) -> Result<bool, CoreError>;
 
-    /// The stored row counts of the Timeline's own set.
+    /// The counts the next record is taken against: the open segment's, or,
+    /// on a Timeline a community profile binds, those of every segment and of
+    /// the inherited prefix.
     fn counts(&self) -> Result<RecordedSetCountsV1, CoreError>;
+
+    /// The open segment of the Timeline's own set.
+    fn open_segment(&self) -> Result<OpenSegmentV1, CoreError>;
+
+    /// Whether no segment may open: a community profile binds the Timeline,
+    /// or the store was opened without rollover.
+    fn rollover_unavailable(&self) -> Result<bool, CoreError>;
+
+    /// The latest fold-head row of the visible prefix.
+    fn fold_head_row(&self) -> Result<Option<FoldHeadRowV1>, CoreError>;
 
     /// Whether every digest names a node of the visible prefix at a Tick
     /// below `tick`.
@@ -279,18 +297,61 @@ fn edge_sources_resolve<P: TickPrefixV1>(
     })
 }
 
-/// R3.7.2 (v) to (viii): the position keys are new, the set takes the record,
-/// every edge source resolves, and the shape holds. Each check runs only if
-/// the earlier ones passed.
+/// The counts the record is added to: none for a Tick that opens a segment.
+fn counts_before<P: TickPrefixV1>(
+    prefix: &P,
+    opens_segment: bool,
+) -> Result<RecordedSetCountsV1, CoreError> {
+    if opens_segment {
+        Ok(RecordedSetCountsV1::default())
+    } else {
+        prefix.counts()
+    }
+}
+
+/// Check (xii): the record declares the segment its commit belongs to, the
+/// open one or, where the rollover rule holds, the next, with the digest of
+/// the frontier that opens it.
+fn check_segment<P: TickPrefixV1>(
+    prefix: &P,
+    timeline: TimelineId,
+    basis: &PipelineAdmissionBasisV1,
+) -> Result<SegmentPlanV1, PlanHaltV1> {
+    let invalid = TickRefusalV1::InvalidDeclaration;
+    let declared = basis.dependencies().segment();
+    let planned = plan_segment(prefix, timeline).map_err(PlanHaltV1::from);
+    planned.and_then(|plan| refuse_unless(declared == plan.binding(), invalid).map(|()| plan))
+}
+
+/// Check (xii), then the grant and the Tick, from the basis and the prefix
+/// alone.
+fn check_header<P: TickPrefixV1>(
+    prefix: &P,
+    timeline: TimelineId,
+    basis: &PipelineAdmissionBasisV1,
+    grant: Hash,
+) -> Result<SegmentPlanV1, PlanHaltV1> {
+    check_segment(prefix, timeline, basis).and_then(|segment| {
+        check_grant(basis, grant)
+            .map_err(PlanHaltV1::from)
+            .and_then(|()| check_tick(prefix, basis))
+            .map(|()| segment)
+    })
+}
+
+/// Checks (v) to (viii): the position keys and digests are new, the segment
+/// takes the record, every edge source resolves, and the shape holds. Each
+/// check runs only if the earlier ones passed.
 fn check_rows<P: TickPrefixV1>(
     prefix: &P,
     basis: &PipelineAdmissionBasisV1,
+    opens_segment: bool,
 ) -> Result<(), PlanHaltV1> {
     let record = basis.dependencies().record();
     let index = declaration::digest_index(record);
     let invalid = TickRefusalV1::InvalidDeclaration;
     demand(!prefix.records_any(record)?, invalid)?;
-    let capacity = record.ensure_set_capacity(prefix.counts()?);
+    let capacity = record.ensure_set_capacity(counts_before(prefix, opens_segment)?);
     capacity.or(Err(TickRefusalV1::SetExhausted))?;
     demand(edge_sources_resolve(prefix, record, &index)?, invalid)?;
     demand(declaration::shape_holds(basis, &index), invalid).map_err(PlanHaltV1::from)
@@ -340,20 +401,23 @@ fn check_rows_and_fold<P: TickPrefixV1>(
     prefix: &P,
     timeline: TimelineId,
     basis: &PipelineAdmissionBasisV1,
+    opens_segment: bool,
 ) -> Result<(), PlanHaltV1> {
     let invalid = TickRefusalV1::InvalidDeclaration;
-    check_rows(prefix, basis).and_then(|()| {
+    check_rows(prefix, basis, opens_segment).and_then(|()| {
         let judged = fold_judged(prefix, timeline, basis);
         let halted = judged.map_err(PlanHaltV1::from);
         halted.and_then(|holds| refuse_unless(holds, invalid))
     })
 }
 
-/// The rows the checked Tick installs, with its Event-backed nodes.
+/// The rows the checked Tick installs, with its Event-backed nodes and its
+/// segment rows.
 fn install_of(
     basis: &PipelineAdmissionBasisV1,
     first_seq: Seq,
     event_nodes: Vec<(Seq, Hash)>,
+    segment: SegmentInstallV1,
 ) -> FactualInstallV1 {
     let drafts = basis.batch().drafts().len() as u64;
     let spread = drafts.saturating_sub(1);
@@ -362,11 +426,12 @@ fn install_of(
         last_seq: Seq::from_u64(first_seq.as_u64().saturating_add(spread)),
         event_nodes,
         fold_head: declaration::fold_head_row(basis),
+        segment,
     }
 }
 
-/// R3.7.2 (i) to (viii), then ADR-064 R4.3 (ix) and (x), in that order. The
-/// grant and the Tick are checked first, from the basis and the prefix alone.
+/// Check (xii), then checks (i) to (x), in that order. The grant and the Tick
+/// are checked before the record, from the basis and the prefix alone.
 /// Only then are the Events the ingress bindings name read, so a store
 /// failure there follows those two refusals and precedes the others.
 fn judge<P: TickPrefixV1>(
@@ -376,12 +441,13 @@ fn judge<P: TickPrefixV1>(
     grant: Hash,
     first_seq: Seq,
 ) -> Result<FactualInstallV1, PlanHaltV1> {
-    check_grant(basis, grant)?;
-    check_tick(prefix, basis)?;
+    let segment = check_header(prefix, timeline, basis, grant)?;
     let payloads = bound_payloads(prefix, basis)?;
     let nodes = bound_nodes(prefix, timeline, basis, first_seq, &payloads)?;
-    check_rows_and_fold(prefix, timeline, basis)?;
-    Ok(install_of(basis, first_seq, nodes))
+    check_rows_and_fold(prefix, timeline, basis, segment.opens_segment())?;
+    let declared = basis.dependencies();
+    let rows = segment.into_install(timeline, declared.tick(), declared.digest());
+    Ok(install_of(basis, first_seq, nodes, rows))
 }
 
 /// Check the factual Tick declaration of `basis` against the Timeline's

@@ -8,6 +8,7 @@
 //! crate-private CBOR helpers the schemas share live in `codec`.
 
 pub mod checkpoint;
+pub mod claim;
 mod codec;
 pub mod dependency;
 pub mod frontier_artifacts;

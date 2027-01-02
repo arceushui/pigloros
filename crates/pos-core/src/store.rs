@@ -199,6 +199,8 @@ pub struct EventReadBounds {
     events: usize,
     total_bytes: usize,
     max_elapsed_micros: u64,
+    stop_bytes: usize,
+    stop_event_bytes: usize,
 }
 
 impl EventReadBounds {
@@ -233,6 +235,8 @@ impl EventReadBounds {
             events: max_events,
             total_bytes: max_total_bytes,
             max_elapsed_micros: u64::MAX,
+            stop_bytes: usize::MAX,
+            stop_event_bytes: 0,
         }
     }
 
@@ -252,6 +256,8 @@ impl EventReadBounds {
             events: max_events,
             total_bytes: max_total_bytes,
             max_elapsed_micros,
+            stop_bytes: usize::MAX,
+            stop_event_bytes: 0,
         }
     }
 
@@ -291,6 +297,61 @@ impl EventReadBounds {
     #[must_use]
     pub const fn max_elapsed_micros(self) -> u64 {
         self.max_elapsed_micros
+    }
+
+    /// Make the read stop after the Event that brings it to `stop_bytes`.
+    ///
+    /// Each Event counts its payload bytes, its type name bytes and
+    /// `per_event_bytes`. A read that stops answers fewer Events than the
+    /// range holds and is no error; it answers at least one Event.
+    #[must_use]
+    pub const fn with_stop_after_bytes(self, stop_bytes: usize, per_event_bytes: usize) -> Self {
+        Self {
+            stop_bytes,
+            stop_event_bytes: per_event_bytes,
+            ..self
+        }
+    }
+
+    /// Whether the read stops at a byte count.
+    #[must_use]
+    pub const fn stops_at_bytes(self) -> bool {
+        self.stop_bytes != usize::MAX
+    }
+
+    /// How many Events of these payload-and-type sizes the read still takes.
+    ///
+    /// `counted` carries the count from one part of the read to the next, and
+    /// the Event that brings it to the stop is taken.
+    pub fn take_before_stop(
+        self,
+        counted: &mut usize,
+        sizes: impl IntoIterator<Item = usize>,
+    ) -> usize {
+        sizes
+            .into_iter()
+            .take_while(|size| {
+                let takes = *counted < self.stop_bytes.max(1);
+                if takes {
+                    *counted = counted
+                        .saturating_add(*size)
+                        .saturating_add(self.stop_event_bytes);
+                }
+                takes
+            })
+            .count()
+    }
+
+    /// How many of the opened `events` the read answers.
+    #[must_use]
+    pub fn events_before_stop(self, events: &[Event]) -> usize {
+        let sizes = events.iter().map(|event| {
+            event
+                .payload
+                .len()
+                .saturating_add(event.event_type.as_str().len())
+        });
+        self.take_before_stop(&mut 0, sizes)
     }
 }
 
@@ -377,6 +438,10 @@ pub fn zeroize_event_plaintext_staging(events: &mut [Event]) -> bool {
         event.event_type.zeroize();
         event.payload.zeroize_if_uniquely_owned()
     })
+}
+
+fn export_claim_reads_unsupported() -> CoreError {
+    CoreError::Storage("export claim reads are unsupported by this EventStore".to_owned())
 }
 
 /// The kernel's event-store abstraction. Implementations live in `pos-store`.
@@ -939,8 +1004,9 @@ pub trait EventStore: Send {
     /// from the Timeline metadata: the Timelines `owner` owns and their Fork
     /// descendants, whatever the owner, without the `excluded` host
     /// Timelines, in ascending Timeline order and at most `maximum + 1` of
-    /// them. Only the output is bounded: the cost of the metadata scan is
-    /// that of every Timeline of the store, so `maximum` is no bound on work;
+    /// them, those before `from` left out. Only the output is bounded: the cost
+    /// of the metadata scan is that of every Timeline of the store, so
+    /// `maximum` is no bound on work;
     /// the fence and the geographic rule run only on the selected rows.
     ///
     /// Each row says whether the erasure fence refuses a read of that
@@ -964,11 +1030,53 @@ pub trait EventStore: Send {
         _permit: &crate::HostTimelineReadPermitV1,
         _owner: crate::EntityId,
         _excluded: &[TimelineId],
+        _from: Option<TimelineId>,
         _maximum: usize,
     ) -> Result<Vec<crate::HostTimelineScopeRowV1>, CoreError> {
         Err(CoreError::Storage(
             "host subject Timeline scope reads are unsupported by this EventStore".to_owned(),
         ))
+    }
+
+    /// The claim Event of a Subject Export whose entity is `entity` on the
+    /// `exports` Timeline `timeline`, by an index of the claim Event types.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the adapter cannot read it or does
+    /// not implement this read, and the refusals of
+    /// [`Self::read_event_by_id`].
+    fn read_export_claim_by_entity(
+        &self,
+        _timeline: TimelineId,
+        _entity: crate::EntityId,
+    ) -> Result<Option<Event>, CoreError> {
+        Err(export_claim_reads_unsupported())
+    }
+
+    /// The `export.volume.v1` claim Event whose correlation is `correlation`
+    /// on `timeline`, by an index of that Event type.
+    ///
+    /// # Errors
+    /// The same as [`Self::read_export_claim_by_entity`].
+    fn read_export_claim_by_correlation(
+        &self,
+        _timeline: TimelineId,
+        _correlation: crate::CorrelationId,
+    ) -> Result<Option<Event>, CoreError> {
+        Err(export_claim_reads_unsupported())
+    }
+
+    /// The number of `export.request.v1` Events on `timeline`, or
+    /// `maximum + 1` when there are more, by an index of that Event type.
+    ///
+    /// # Errors
+    /// The same as [`Self::read_export_claim_by_entity`].
+    fn count_export_requests(
+        &self,
+        _timeline: TimelineId,
+        _maximum: usize,
+    ) -> Result<usize, CoreError> {
+        Err(export_claim_reads_unsupported())
     }
 
     /// Find one Timeline by name for a trusted host topology transition.
@@ -3231,6 +3339,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stopping_bound_takes_through_the_event_that_reaches_it() {
+        let plain = EventReadBounds::new(1, 2, 3, 4);
+        assert!(!plain.stops_at_bytes());
+        let bounds = plain.with_stop_after_bytes(10, 1);
+        assert!(bounds.stops_at_bytes());
+        let mut counted = 0;
+        assert_eq!(bounds.take_before_stop(&mut counted, [4, 4, 4]), 2);
+        assert_eq!(counted, 10);
+        assert_eq!(bounds.take_before_stop(&mut counted, [4]), 0);
+        let none = plain.with_stop_after_bytes(0, 0);
+        assert_eq!(none.take_before_stop(&mut 0, [4, 4]), 1);
+        // Each fixture Event has a 1-byte payload and a 15-byte type name.
+        let events = [
+            validation_test_event(1, EventId::new()),
+            validation_test_event(2, EventId::new()),
+            validation_test_event(3, EventId::new()),
+        ];
+        let reached = plain.with_stop_after_bytes(34, 1);
+        assert_eq!(reached.events_before_stop(&events), 2);
+        let passed = plain.with_stop_after_bytes(35, 1);
+        assert_eq!(passed.events_before_stop(&events), 3);
+        assert_eq!(plain.events_before_stop(&events), 3);
+    }
+
+    #[test]
     fn event_plaintext_staging_scrub_preserves_shared_buffers() {
         let shared_event = validation_test_event(1, EventId::new());
         let retained = shared_event.payload.clone();
@@ -4469,11 +4602,25 @@ mod tests {
         assert!(count_error.to_string().contains("bounded root Timeline"));
         let permit = crate::ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
         let scope_error = store
-            .list_subject_timeline_scope_for_host(&permit, crate::EntityId::new(), &[], 1)
+            .list_subject_timeline_scope_for_host(&permit, crate::EntityId::new(), &[], None, 1)
             .test_err()?;
         assert!(scope_error
             .to_string()
             .contains("host subject Timeline scope reads"));
+        let claim_errors = [
+            store
+                .read_export_claim_by_entity(TimelineId::new(), crate::EntityId::new())
+                .test_err()?,
+            store
+                .read_export_claim_by_correlation(TimelineId::new(), crate::CorrelationId::new())
+                .test_err()?,
+            store
+                .count_export_requests(TimelineId::new(), 1)
+                .test_err()?,
+        ];
+        for error in claim_errors {
+            assert!(error.to_string().contains("export claim reads"));
+        }
 
         Ok(())
     }

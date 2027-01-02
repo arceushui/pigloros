@@ -1,11 +1,15 @@
 //! `createReplay` and `getReplay` over an export of the served Gateway, and
 //! the worker's handler of the claim.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use pos_conformance::{DeploymentScopeV1, ReproManifestV1};
 use pos_core::{
     counterfactual_requests_timeline,
     store::{EventReadBounds, SeqRange},
-    CanonicalBytes, EventDraft, Kind, Seq,
+    subject_exports_timeline, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
+    AuthorizationOutcomeV1, CanonicalBytes, EventDraft, Kind, Seq,
+    MAX_AUTHORIZATION_DENIALS_PER_READ,
 };
 use pos_runtime::{decode_export_replay_records_v1, ExportEnsembleRowV1};
 use ulid::Ulid;
@@ -33,9 +37,11 @@ use crate::{
     installed_profiles::tests::{
         revoke_digest, Deployment, Row, AIR_GAPPED, LOCAL, VERIFIED_CLOSURE,
     },
+    local_principal::owner_seed::revoked_view,
     replay::worker::GatewayReplayHandlerV1,
 };
 
+mod erasure;
 mod profile;
 
 const REPLAYS: &str = "/v1/replays";
@@ -64,7 +70,13 @@ async fn scene_in(
     let grants: Vec<_> = EXPORT_GRANTS.into_iter().chain(REPLAY_GRANTS).collect();
     let store: (GatewayHostStoreV1, fn(&str)) = (GatewayHostStoreV1::Standard, |_| ());
     let principal = provision(&["export"], true, &grants);
-    let mut served = served_bound(directory, &principal, store, mode).await;
+    let served = served_bound(directory, &principal, store, mode).await;
+    scene_over(served, with_key).await
+}
+
+/// `served` with a person key of the actor, the export key when `with_key`,
+/// and one owned, empty Timeline.
+async fn scene_over(mut served: ServedRoutes, with_key: bool) -> Scene {
     let actor = actor().must();
     let (signer, timeline) = served
         .gateway
@@ -649,8 +661,9 @@ async fn an_admission_tells_an_unreadable_trust_state_from_a_revoked_profile() {
     }
 }
 
-/// A step that can't take the authority fence is repeated, then the Replay
-/// fails as temporarily unavailable.
+/// A step that can't take the authority fence is repeated and writes nothing,
+/// as a missing pin is never an unrevoked consent. One that keeps running out
+/// of time is repeated, then the Replay fails as temporarily unavailable.
 #[tokio::test]
 async fn a_replay_whose_steps_keep_failing_ends_as_unavailable() {
     let directory = tempfile::tempdir().must();
@@ -662,8 +675,16 @@ async fn a_replay_whose_steps_keep_failing_ends_as_unavailable() {
     let id = export_id_of(&replay(app, "r-1", &body).await);
     let mut unguarded = gateway.clone();
     unguarded.authorization = None;
-    assert_eq!(handle(&unguarded, &id).await, ClaimOutcomeV1::Marked);
+    assert_eq!(handle(&unguarded, &id).await, ClaimOutcomeV1::Unwritten);
     drop(unguarded);
+    let limited = gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            replay_time: Duration::ZERO,
+            ..ExportLimitsV1::SERVED
+        });
+    assert_eq!(handle(&limited, &id).await, ClaimOutcomeV1::Marked);
+    drop(limited);
     let failed = read(app, &id).await.json();
     assert_eq!(
         (&failed["state"], &failed["failure"]),
@@ -791,6 +812,459 @@ async fn a_marked_replay_without_a_result_reads_as_damage() {
             json!("internal-safe-failure")
         )
     );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// The scene with `count` more notes of the actor on its Timeline, under
+/// limits that a slow runner does not meet.
+async fn grown(mut scene: Scene, count: usize) -> Scene {
+    let timeline = TimelineId::from_ulid(Ulid::from_string(&scene.timeline).must());
+    let actor = actor().must();
+    scene
+        .served
+        .gateway
+        .store
+        .run_on_host(move |host| {
+            let draft =
+                EventDraft::new(actor, Kind::new("note"), CanonicalBytes::from_vec(vec![9]));
+            for chunk in vec![draft; count].chunks(512) {
+                host.command_sender().must().append(timeline, chunk).must();
+            }
+        })
+        .await
+        .must()
+        .ok_or("the host appended the notes")
+        .must();
+    scene.served.gateway =
+        scene
+            .served
+            .gateway
+            .with_subject_export_limits_for_test(ExportLimitsV1 {
+                build_budget: Duration::from_mins(1),
+                replay_time: Duration::from_mins(1),
+                ..ExportLimitsV1::SERVED
+            });
+    scene.served.app = router_of(&scene.served.gateway);
+    scene
+}
+
+/// A scene whose export takes more than one step.
+async fn large_scene(directory: &tempfile::TempDir, deployment: &Deployment) -> Scene {
+    grown(installed(scene(directory).await, deployment), 2_050).await
+}
+
+/// Run `pause` between two commands of each build and fold of `scene`.
+fn pause_between(scene: &mut Scene, pause: Arc<dyn Fn() + Send + Sync>) {
+    scene.served.gateway = scene
+        .served
+        .gateway
+        .clone()
+        .with_between_steps_for_test(pause);
+    scene.served.app = router_of(&scene.served.gateway);
+}
+
+/// An export of more Events than one step is built, folded and verified one
+/// command at a time: two pauses in `createReplay`, and two in the build and
+/// two in the fold of the worker.
+#[tokio::test]
+async fn a_replay_of_an_export_larger_than_one_step_is_verified_exact() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = large_scene(&directory, &deployment).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let pauses = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&pauses);
+    pause_between(
+        &mut scene,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let (app, gateway) = (&scene.served.app, &scene.served.gateway);
+    let admitted = replay(app, "r-1", &replay_of(&export, &scene.timeline)).await;
+    assert_eq!(admitted.status, StatusCode::ACCEPTED, "{}", admitted.json());
+    assert_eq!(pauses.load(Ordering::SeqCst), 2);
+    assert!(replay_claimed(gateway).await);
+    assert!(settles(gateway).await);
+    assert_eq!(pauses.load(Ordering::SeqCst), 6);
+    let done = read(app, &export_id_of(&admitted)).await.json();
+    assert_eq!(done["verification_outcome"], json!("verified-exact"));
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// A source export that changes between two commands of the build of
+/// `createReplay` is the retryable `503`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_changes_between_the_steps_of_create_replay_is_retryable() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = large_scene(&directory, &deployment).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let timeline = TimelineId::from_ulid(Ulid::from_string(&scene.timeline).must());
+    let (gateway, runtime) = (
+        scene.served.gateway.clone(),
+        tokio::runtime::Handle::current(),
+    );
+    pause_between(
+        &mut scene,
+        Arc::new(move || {
+            let freeze = gateway
+                .store
+                .run_on_host(move |host| host.freeze_timeline_for_test(timeline));
+            tokio::task::block_in_place(|| runtime.block_on(freeze)).must();
+        }),
+    );
+    let refused = replay(&scene.served.app, "r-1", &body).await;
+    assert_eq!(
+        answer(&refused),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("temporarily-unavailable")
+        )
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// A createReplay request that goes away ends its build and leaves no claim;
+/// the same key then builds again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_create_replay_request_leaves_no_claim() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = large_scene(&directory, &deployment).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let (entered, waiting) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hold = std::sync::Mutex::new(Some((entered, released)));
+    let pauses = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&pauses);
+    pause_between(
+        &mut scene,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let taken = hold.lock().must().take();
+            if let Some((entered, released)) = taken {
+                entered.send(()).must();
+                tokio::task::block_in_place(|| released.recv()).must();
+            }
+        }),
+    );
+    let (app, sent) = (scene.served.app.clone(), body.clone());
+    let request = tokio::spawn(async move { replay(&app, "r-1", &sent).await.status });
+    waiting.await.must();
+    request.abort();
+    assert!(request.await.is_err_and(|error| error.is_cancelled()));
+    release.send(()).must();
+    // The detached build gives the slot back when it has ended.
+    while scene.served.gateway.export_build_slot().is_err() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(pauses.load(Ordering::SeqCst), 1);
+    let admitted = replay(&scene.served.app, "r-1", &body).await;
+    assert_eq!(admitted.status, StatusCode::ACCEPTED);
+    // It was built again, so the dropped request had left no claim.
+    assert_eq!(pauses.load(Ordering::SeqCst), 3);
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// Withdraw the consent `consent` through `app`.
+async fn withdraw(app: &Router, consent: &str) {
+    let revoked = call(
+        app,
+        "POST",
+        "/v1/me/consent-revocations",
+        Some("revoke"),
+        Some(json!({"consent_ref": consent}).to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(revoked.status, StatusCode::CREATED);
+}
+
+/// Export `scene`, then withdraw its consent at pause `at`. Answers the
+/// Replay request of the export.
+async fn withdraw_at(scene: &mut Scene, at: usize) -> Value {
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let (app, consent) = (scene.served.app.clone(), scene.served.consent.clone());
+    let pauses = AtomicUsize::new(0);
+    let runtime = tokio::runtime::Handle::current();
+    let pause = move || {
+        if pauses.fetch_add(1, Ordering::SeqCst) + 1 == at {
+            tokio::task::block_in_place(|| runtime.block_on(withdraw(&app, &consent)));
+        }
+    };
+    pause_between(scene, Arc::new(pause));
+    body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_withdrawn_between_the_steps_of_create_replay_refuses_it() {
+    for at in [1, 2] {
+        let directory = tempfile::tempdir().must();
+        let deployment = Deployment::provisioned(LOCAL).must();
+        let mut scene = large_scene(&directory, &deployment).await;
+        let body = withdraw_at(&mut scene, at).await;
+        let refused = replay(&scene.served.app, "r-1", &body).await;
+        let denied = (StatusCode::FORBIDDEN, json!("revoked"));
+        assert_eq!(answer(&refused), denied, "{at}");
+        finish(&scene.served).await;
+        drop(scene);
+    }
+}
+
+/// Whether the store records the Timeline `createReplay` appends its claims
+/// to.
+async fn replay_claimed(gateway: &Gateway) -> bool {
+    gateway
+        .store
+        .run_on_host(|host| {
+            host.command_sender().and_then(|mut commands| {
+                commands.records_timeline(counterfactual_requests_timeline())
+            })
+        })
+        .await
+        .must()
+        .ok_or("the host answered")
+        .must()
+        .must()
+}
+
+/// The ADN1 denial outcomes the store at `directory` recorded.
+fn denial_outcomes(directory: &tempfile::TempDir) -> Vec<AuthorizationOutcomeV1> {
+    SqliteStore::open(&store_path(directory).must())
+        .must()
+        .load_authorization_denials(0, MAX_AUTHORIZATION_DENIALS_PER_READ)
+        .must()
+        .into_iter()
+        .filter_map(|(_, evidence)| match evidence {
+            AuthorizationDenialEvidenceV1::Denial(record) => Some(record.outcome()),
+            AuthorizationDenialEvidenceV1::Suppressed(_) => None,
+        })
+        .collect()
+}
+
+/// The grant `createReplay` is decided on, revoked between two of its steps,
+/// is a recorded denial that appends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_revoked_between_the_steps_of_create_replay_refuses_it() {
+    for at in [1, 2] {
+        let directory = tempfile::tempdir().must();
+        let deployment = Deployment::provisioned(LOCAL).must();
+        let mut scene = large_scene(&directory, &deployment).await;
+        let export = exported(&scene.served.app, "e-1").await;
+        let body = replay_of(&export, &scene.timeline);
+        let grants: Vec<_> = EXPORT_GRANTS.into_iter().chain(REPLAY_GRANTS).collect();
+        let view = revoked_view(&provision(&["export"], true, &grants)).must();
+        let authorization = scene
+            .served
+            .gateway
+            .authorization
+            .clone()
+            .ok_or("a provisioned host has an authorizer")
+            .must();
+        let runtime = tokio::runtime::Handle::current();
+        let pauses = AtomicUsize::new(0);
+        let pause = move || {
+            if pauses.fetch_add(1, Ordering::SeqCst) + 1 == at {
+                let replaced = authorization.replace_authority(view.clone());
+                tokio::task::block_in_place(|| runtime.block_on(replaced)).must();
+            }
+        };
+        pause_between(&mut scene, Arc::new(pause));
+        let refused = replay(&scene.served.app, "r-1", &body).await;
+        let denied = (StatusCode::FORBIDDEN, json!("revoked"));
+        assert_eq!(answer(&refused), denied, "{at}");
+        assert!(!replay_claimed(&scene.served.gateway).await, "{at}");
+        finish(&scene.served).await;
+        drop(scene);
+        assert_eq!(
+            denial_outcomes(&directory),
+            [AuthorizationOutcomeV1::RevokedAtFence],
+            "{at}"
+        );
+    }
+}
+
+/// Pauses 3 and 4 are in the worker's build and pauses 5 and 6 in its fold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_withdrawn_between_the_steps_of_the_worker_stops_the_replay() {
+    for at in [3, 4, 5, 6] {
+        let directory = tempfile::tempdir().must();
+        let deployment = Deployment::provisioned(LOCAL).must();
+        let mut scene = large_scene(&directory, &deployment).await;
+        let body = withdraw_at(&mut scene, at).await;
+        let admitted = replay(&scene.served.app, "r-1", &body).await;
+        assert_eq!(admitted.status, StatusCode::ACCEPTED, "{at}");
+        let id = export_id_of(&admitted);
+        let marked = handle(&scene.served.gateway, &id).await;
+        assert_eq!(marked, ClaimOutcomeV1::Marked, "{at}");
+        assert_eq!(stored_failure(&scene).await, "revoked", "{at}");
+        finish(&scene.served).await;
+        drop(scene);
+    }
+}
+
+/// A consent withdrawn during the last repeat of the steps is the recorded
+/// failure, not the unavailability the repeats would end as.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_withdrawn_in_the_last_attempt_is_recorded_as_revoked() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    note(&scene, actor().must()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(&scene.served.app, "r-1", &body).await);
+    // Each of the four attempts pauses before its build step and before its
+    // fold step, which has no time left.
+    let (app, consent) = (scene.served.app.clone(), scene.served.consent.clone());
+    let pauses = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&pauses);
+    let runtime = tokio::runtime::Handle::current();
+    let pause = move || {
+        if counted.fetch_add(1, Ordering::SeqCst) + 1 == 8 {
+            tokio::task::block_in_place(|| runtime.block_on(withdraw(&app, &consent)));
+        }
+    };
+    pause_between(&mut scene, Arc::new(pause));
+    let limited = scene
+        .served
+        .gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            replay_time: Duration::ZERO,
+            ..ExportLimitsV1::SERVED
+        });
+    assert_eq!(handle(&limited, &id).await, ClaimOutcomeV1::Marked);
+    drop(limited);
+    assert_eq!(pauses.load(Ordering::SeqCst), 8);
+    assert_eq!(stored_failure(&scene).await, "revoked");
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// The final command reads the trust state again: a successor that revokes the
+/// profile between two steps of the worker is what the result records.
+#[tokio::test]
+async fn a_trust_change_between_the_steps_of_the_worker_is_recorded() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    note(&scene, actor().must()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(&scene.served.app, "r-1", &body).await);
+    let pauses = AtomicUsize::new(0);
+    let advance = move || {
+        if pauses.fetch_add(1, Ordering::SeqCst) == 0 {
+            let digest = deployment.digest(Row::ReplayLocal);
+            deployment
+                .advance(|successor| revoke_digest(successor, digest))
+                .must();
+        }
+    };
+    pause_between(&mut scene, Arc::new(advance));
+    let marked = handle(&scene.served.gateway, &id).await;
+    assert_eq!(marked, ClaimOutcomeV1::Marked);
+    let done = read(&scene.served.app, &id).await.json();
+    assert_eq!(
+        (&done["state"], &done["verification_outcome"]),
+        (&json!("complete"), &json!("invalid-manifest"))
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// A frozen `exports` Timeline, met by the worker's pin of the export, ends
+/// the Replay as deleted.
+#[tokio::test]
+async fn a_replay_of_an_erased_export_is_marked_and_read_as_deleted() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let scene = installed(scene(&directory).await, &deployment);
+    let (app, gateway) = (&scene.served.app, &scene.served.gateway);
+    let export = exported(app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(app, "r-1", &body).await);
+    gateway
+        .store
+        .run_on_host(|host| host.freeze_timeline_for_test(subject_exports_timeline()))
+        .await
+        .must()
+        .ok_or("the host froze the exports")
+        .must();
+    assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked);
+    assert_eq!(
+        answer(&read(app, &id).await),
+        (StatusCode::GONE, json!("deleted"))
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// A pause that ends the task it is met on.
+fn end_the_task() {
+    std::panic::resume_unwind(Box::new("the pause ends the task"))
+}
+
+/// A `createReplay` whose task ends without an answer is the internal failure.
+#[tokio::test]
+async fn a_create_replay_task_that_ends_without_an_answer_is_internal() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    pause_between(&mut scene, Arc::new(end_the_task));
+    let ended = replay(&scene.served.app, "r-1", &body).await;
+    assert_eq!(
+        answer(&ended),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!("internal-safe-failure")
+        )
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// A trust state that stops being readable during an attempt repeats it, and
+/// the repeats end as temporarily unavailable.
+#[tokio::test]
+async fn a_trust_state_lost_during_an_attempt_ends_the_replay_as_unavailable() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    note(&scene, actor().must()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(&scene.served.app, "r-1", &body).await);
+    // The pauses of the first attempt are before its build step and its fold
+    // step.
+    let trust = deployment.path();
+    let pauses = AtomicUsize::new(0);
+    pause_between(
+        &mut scene,
+        Arc::new(move || {
+            if pauses.fetch_add(1, Ordering::SeqCst) == 1 {
+                rusqlite::Connection::open(&trust)
+                    .and_then(|connection| {
+                        connection.execute("DELETE FROM deployment_trust_audit", [])
+                    })
+                    .must();
+            }
+        }),
+    );
+    let marked = handle(&scene.served.gateway, &id).await;
+    assert_eq!(marked, ClaimOutcomeV1::Marked);
+    assert_eq!(stored_failure(&scene).await, "temporarily-unavailable");
     finish(&scene.served).await;
     drop(scene);
 }

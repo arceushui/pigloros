@@ -54,8 +54,13 @@
   "files": [
     {
       "path": "app.js",
-      "size": 19609,
-      "blake3": "e1adfae6d4d44bbba4e23ea226ca5d7067af756bf794abb917ae4ee886ef8ec3"
+      "size": 19684,
+      "blake3": "d0aae7c49b92f7b839e3e3d87d18109d359ef5d464f43be4dae566f799ff1800"
+    },
+    {
+      "path": "authoring.js",
+      "size": 19596,
+      "blake3": "99261e8a3c58d2b1b9854084ca2d1b22f9924f81006f5381632314c79bd6609d"
     },
     {
       "path": "dom.js",
@@ -69,8 +74,8 @@
     },
     {
       "path": "gateway.js",
-      "size": 5720,
-      "blake3": "da67bf2658d5c3e09154db820bd044f0f2904fc505a3d424ba8380f52e702cc9"
+      "size": 7398,
+      "blake3": "39c03bfe4cff5a3baeef16ac2c403a2dcf8c606a8c22ad940dd0ce7e0a8b993d"
     },
     {
       "path": "index.html",
@@ -109,8 +114,8 @@
     },
     {
       "path": "style.css",
-      "size": 4970,
-      "blake3": "59202d2be751201902fedbcd661ca48cd2ae9616b8f060ce4f3b01c911589134"
+      "size": 5454,
+      "blake3": "0fb4835902c7eb6c8b53982cf03012e0d7a8a05ce9e8e21987367c74ea7aaee3"
     },
     {
       "path": "things.js",
@@ -129,8 +134,8 @@
     },
     {
       "path": "views/author.js",
-      "size": 14865,
-      "blake3": "41c18dea47c5225ff040f1a85df719241741e6f8fd9090bad354e56ed4be188c"
+      "size": 28298,
+      "blake3": "8d4575e6d6518d451d3555e74f8adb9c3894b8e4b504fd6a0061790f7e8e98f9"
     },
     {
       "path": "views/compare.js",
@@ -139,8 +144,8 @@
     },
     {
       "path": "views/finish.js",
-      "size": 10090,
-      "blake3": "42143ec6fa7f99b91403e5f4d9c7b89d9c0c204e69e2f2b4c260e361d3582542"
+      "size": 10261,
+      "blake3": "181a71356a404de560e149f8d514fd1c0903629eb81c98427889c37d7f8712d0"
     },
     {
       "path": "views/inspect.js",
@@ -159,8 +164,8 @@
     },
     {
       "path": "views/save-export.js",
-      "size": 5479,
-      "blake3": "1c08338dc6a812edb3da9c327938fe29df3e18788d751f8cebac7c5a3e179b52"
+      "size": 7456,
+      "blake3": "2cb87a018bcbe6bcdb684f0132b1d6f797557a80d2b59b0dcda6229d895b5455"
     },
     {
       "path": "views/shared.js",

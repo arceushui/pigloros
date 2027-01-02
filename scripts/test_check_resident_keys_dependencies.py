@@ -34,6 +34,10 @@ ALLOWED = {
         CRATE: DECLARED,
         OTHER: package("piglor-gateway", f"[dependencies]\n{USES_CRATE}"),
     },
+    "the inference service depends on it": {
+        CRATE: DECLARED,
+        OTHER: package("piglor-inference", f"{LINUX}{USES_CRATE}"),
+    },
     "an unrelated package": {
         CRATE: DECLARED,
         OTHER: package("pos-cli", '[dependencies]\npos-core = { path = "x" }\n'),

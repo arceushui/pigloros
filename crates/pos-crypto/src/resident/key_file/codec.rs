@@ -20,6 +20,10 @@ const SHARED_MAGIC: [u8; 4] = *b"RKS1";
 const PERMISSION_ENDED: u64 = 1;
 const RETENTION_ENDED: u64 = 2;
 const ERASURE: u64 = 3;
+/// The members of an entry of each kind, from the kind on.
+const PERMISSION_MEMBERS: usize = 7;
+const RETENTION_MEMBERS: usize = 3;
+const ERASURE_MEMBERS: usize = 6;
 
 pub(super) fn write_shared(out: &mut Out, shared: &ResidentSharedPartV1) {
     out.magic(9, SHARED_MAGIC);
@@ -34,7 +38,8 @@ pub(super) fn write_shared(out: &mut Out, shared: &ResidentSharedPartV1) {
     });
 }
 
-fn write_log(out: &mut Out, log: &[ResidentLogEntryV1]) {
+/// Writes a log in its order, whatever order it is given in.
+pub(in crate::resident) fn write_log(out: &mut Out, log: &[ResidentLogEntryV1]) {
     out.array(log.len());
     if out.bytes.is_none() {
         // The order doesn't change the length.
@@ -129,14 +134,18 @@ fn read_backup(reader: &mut Cbor<'_>) -> Result<ResidentBackupV1, ResidentErrorV
     })
 }
 
-fn write_optional<T>(out: &mut Out, value: Option<&T>, write: impl FnOnce(&mut Out, &T)) {
+pub(in crate::resident) fn write_optional<T>(
+    out: &mut Out,
+    value: Option<&T>,
+    write: impl FnOnce(&mut Out, &T),
+) {
     match value {
         Some(value) => write(out, value),
         None => out.null(),
     }
 }
 
-fn read_optional<'a, T>(
+pub(in crate::resident) fn read_optional<'a, T>(
     reader: &mut Cbor<'a>,
     read: impl FnOnce(&mut Cbor<'a>) -> Result<T, ResidentErrorV1>,
 ) -> Result<Option<T>, ResidentErrorV1> {
@@ -168,7 +177,8 @@ fn read_keys(reader: &mut Cbor<'_>) -> Result<Vec<ResidentKeyEntryV1>, ResidentE
     })
 }
 
-fn write_ids(out: &mut Out, ids: &[[u8; 16]]) {
+/// Writes key ids in ascending order, whatever order they are given in.
+pub(in crate::resident) fn write_ids(out: &mut Out, ids: &[[u8; 16]]) {
     out.array(ids.len());
     if out.bytes.is_none() {
         // Each id takes a head of one byte and its own 16.
@@ -186,7 +196,10 @@ fn write_sorted_ids(out: &mut Out, ids: &[[u8; 16]]) {
     }
 }
 
-fn read_ids(reader: &mut Cbor<'_>) -> Result<Vec<[u8; 16]>, ResidentErrorV1> {
+/// Reads key ids in the order that they have; the caller checks it.
+pub(in crate::resident) fn read_ids(
+    reader: &mut Cbor<'_>,
+) -> Result<Vec<[u8; 16]>, ResidentErrorV1> {
     read_list(reader, usize::MAX, read_id)
 }
 
@@ -204,13 +217,15 @@ fn read_copy_note(reader: &mut Cbor<'_>) -> Result<ResidentCopyNoteV1, ResidentE
     })
 }
 
-fn write_pair(out: &mut Out, number: u64, time: WallTime) {
+pub(in crate::resident) fn write_pair(out: &mut Out, number: u64, time: WallTime) {
     out.array(2);
     out.unsigned(number);
     out.unsigned(time.as_micros());
 }
 
-fn read_pair(reader: &mut Cbor<'_>) -> Result<(u64, WallTime), ResidentErrorV1> {
+pub(in crate::resident) fn read_pair(
+    reader: &mut Cbor<'_>,
+) -> Result<(u64, WallTime), ResidentErrorV1> {
     reader.fixed_array(2)?;
     let number = reader.unsigned()?;
     reader
@@ -219,24 +234,37 @@ fn read_pair(reader: &mut Cbor<'_>) -> Result<(u64, WallTime), ResidentErrorV1> 
 }
 
 fn write_entry(out: &mut Out, entry: &ResidentLogEntryV1) {
-    write_entry_members(out, Some(entry.number), entry);
+    write_members(
+        out,
+        &[entry.number, entry.time.as_micros()],
+        &entry.deletion,
+    );
 }
 
 /// An entry without its number.
-pub(super) fn write_unnumbered_entry(out: &mut Out, entry: &ResidentLogEntryV1) {
-    write_entry_members(out, None, entry);
+pub(in crate::resident) fn write_unnumbered_entry(
+    out: &mut Out,
+    time: WallTime,
+    deletion: &ResidentDeletionV1,
+) {
+    write_members(out, &[time.as_micros()], deletion);
 }
 
-fn write_entry_members(out: &mut Out, number: Option<u64>, entry: &ResidentLogEntryV1) {
+/// An entry without its number and time.
+pub(in crate::resident) fn write_deletion(out: &mut Out, deletion: &ResidentDeletionV1) {
+    write_members(out, &[], deletion);
+}
+
+/// An entry of which only `prefix` stands before its kind.
+fn write_members(out: &mut Out, prefix: &[u64], deletion: &ResidentDeletionV1) {
     let head = |out: &mut Out, members: usize, kind| {
-        out.array(members - usize::from(number.is_none()));
-        if let Some(number) = number {
-            out.unsigned(number);
+        out.array(prefix.len() + members);
+        for value in prefix {
+            out.unsigned(*value);
         }
-        out.unsigned(entry.time.as_micros());
         out.unsigned(kind);
     };
-    match &entry.deletion {
+    match deletion {
         ResidentDeletionV1::PermissionEnded {
             room,
             person,
@@ -246,7 +274,7 @@ fn write_entry_members(out: &mut Out, number: Option<u64>, entry: &ResidentLogEn
             grant_digest,
             cause,
         } => {
-            head(out, 9, PERMISSION_ENDED);
+            head(out, PERMISSION_MEMBERS, PERMISSION_ENDED);
             out.byte_string(&room.inner().to_bytes());
             out.byte_string(&person.inner().to_bytes());
             write_optional(out, key_id.as_ref(), |out, id| out.byte_string(id));
@@ -257,7 +285,7 @@ fn write_entry_members(out: &mut Out, number: Option<u64>, entry: &ResidentLogEn
             out.unsigned(u64::from(cause.code()));
         }
         ResidentDeletionV1::RetentionEnded { room, key_ids } => {
-            head(out, 5, RETENTION_ENDED);
+            head(out, RETENTION_MEMBERS, RETENTION_ENDED);
             out.byte_string(&room.inner().to_bytes());
             write_ids(out, key_ids);
         }
@@ -268,7 +296,7 @@ fn write_entry_members(out: &mut Out, number: Option<u64>, entry: &ResidentLogEn
             request_digest,
             class,
         } => {
-            head(out, 8, ERASURE);
+            head(out, ERASURE_MEMBERS, ERASURE);
             out.byte_string(&person.inner().to_bytes());
             write_ids(out, key_ids);
             out.byte_string(&erasure_id.to_bytes());
@@ -278,24 +306,49 @@ fn write_entry_members(out: &mut Out, number: Option<u64>, entry: &ResidentLogEn
     }
 }
 
-fn read_entry(reader: &mut Cbor<'_>) -> Result<ResidentLogEntryV1, ResidentErrorV1> {
-    let members = reader.array(9)?;
-    let number = reader.unsigned()?;
-    let time = WallTime::from_micros(reader.unsigned()?);
-    let deletion = match (reader.unsigned()?, members) {
-        (PERMISSION_ENDED, 9) => read_permission_ended(reader),
-        (RETENTION_ENDED, 5) => read_retention_ended(reader),
-        (ERASURE, 8) => read_erasure(reader),
-        _ => Err(ResidentErrorV1::InvalidEncoding),
-    }?;
-    Ok(ResidentLogEntryV1 {
+pub(in crate::resident) fn read_entry(
+    reader: &mut Cbor<'_>,
+) -> Result<ResidentLogEntryV1, ResidentErrorV1> {
+    read_members::<2>(reader).map(|([number, time], deletion)| ResidentLogEntryV1 {
         number,
-        time,
+        time: WallTime::from_micros(time),
         deletion,
     })
 }
 
-fn read_ulid(reader: &mut Cbor<'_>) -> Result<Ulid, ResidentErrorV1> {
+/// An entry without its number.
+pub(in crate::resident) fn read_unnumbered_entry(
+    reader: &mut Cbor<'_>,
+) -> Result<(ResidentDeletionV1, WallTime), ResidentErrorV1> {
+    read_members::<1>(reader).map(|([time], deletion)| (deletion, WallTime::from_micros(time)))
+}
+
+/// An entry without its number and time.
+pub(in crate::resident) fn read_deletion(
+    reader: &mut Cbor<'_>,
+) -> Result<ResidentDeletionV1, ResidentErrorV1> {
+    read_members::<0>(reader).map(|(_, deletion)| deletion)
+}
+
+/// An entry with `N` numbers before its kind.
+fn read_members<const N: usize>(
+    reader: &mut Cbor<'_>,
+) -> Result<([u64; N], ResidentDeletionV1), ResidentErrorV1> {
+    let members = reader.array(N + PERMISSION_MEMBERS)?;
+    let mut prefix = [0; N];
+    for value in &mut prefix {
+        *value = reader.unsigned()?;
+    }
+    let deletion = match (reader.unsigned()?, members.checked_sub(N)) {
+        (PERMISSION_ENDED, Some(PERMISSION_MEMBERS)) => read_permission_ended(reader),
+        (RETENTION_ENDED, Some(RETENTION_MEMBERS)) => read_retention_ended(reader),
+        (ERASURE, Some(ERASURE_MEMBERS)) => read_erasure(reader),
+        _ => Err(ResidentErrorV1::InvalidEncoding),
+    }?;
+    Ok((prefix, deletion))
+}
+
+pub(in crate::resident) fn read_ulid(reader: &mut Cbor<'_>) -> Result<Ulid, ResidentErrorV1> {
     read_id(reader).map(Ulid::from_bytes)
 }
 

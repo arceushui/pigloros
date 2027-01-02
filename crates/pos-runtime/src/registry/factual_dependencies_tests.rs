@@ -11,11 +11,13 @@ use pos_core::{
     factual_artifact_digest, factual_event_schema_id, factual_verified_prefix_content_digest,
     AppendDedupKey, AppendDedupScope, AppendIdentity, CoreError, DependencyNodeCoordinateV1,
     DependencyNodeRecordV1, FactualCutV1, FactualDependencyErrorV1, FactualEventRefV1,
-    FactualHeadV1, FactualNodeKeyV1, FactualPrefixReadPortV1, FactualTickDependenciesV1,
-    PipelineAdmissionBasisV1, PipelineAdmissionPortV1, PipelineAttemptIdV1,
-    PipelineCommitReceiptV1, PipelineEvidenceRefV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
-    PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
+    FactualHeadV1, FactualNextSegmentV1, FactualNodeKeyV1, FactualPrefixReadPortV1,
+    FactualSegmentBindingV1, FactualTickDependenciesV1, PipelineAdmissionBasisV1,
+    PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineEvidenceRefV1,
+    PipelineOutcomeV1, PipelineReceiptLookupV1, PipelineSecurityRevisionsDraftV1,
+    PipelineSecurityRevisionsV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
+    RecordedSetCountsV1, FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1,
+    FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
     MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
 };
 
@@ -192,8 +194,12 @@ impl FactualPrefixReadPortV1 for FakePrefix {
         Ok(self.chains.get(owner.as_str()).cloned())
     }
 
-    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(RecordedSetCountsV1::default())
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
+        Ok(FactualNextSegmentV1 {
+            open_counts: RecordedSetCountsV1::default(),
+            binding: FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     fn fold_cursor(
@@ -398,7 +404,8 @@ fn build(
     through: u64,
 ) -> Result<FactualTickDependenciesV1, RuntimeError> {
     let anchor = (Seq::from_u64(through), hash(62));
-    let built = registry.scheduled_dependencies(port, pending, &admission(), anchor);
+    let attempt = (&admission(), FactualSegmentBindingV1::FIRST);
+    let built = registry.scheduled_dependencies(port, pending, attempt, anchor);
     // The record's nodes are paired positionally with the stepped Drivers and
     // the interned history contents, so a length mismatch would truncate.
     if let Ok(dependencies) = &built {
@@ -664,6 +671,71 @@ fn an_event_nobody_knows_is_unresolved_and_a_known_node_is_judged_by_its_schema(
         .map(|binding| binding.seq.as_u64())
         .collect();
     assert_eq!(seqs, [1]);
+}
+
+#[test]
+fn an_unseen_provider_request_is_declarable_by_its_fixed_schema() {
+    let events = plain_events(1);
+    let mut port = FakePrefix::at(4);
+    let schema = FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1;
+    port.events
+        .insert(2, node("plugin:old", 1, schema, hash(43)));
+
+    // A Driver that did not subscribe to requests may not declare one.
+    let refused = declared(vec![committed_event(2)], &port, &events, 2);
+    assert_eq!(
+        refused.test_err(),
+        FactualDependencyErrorV1::UndeclarableInput
+    );
+
+    let (mut driver, script) = scripted("declaring", 1, "probe.out.declaring");
+    driver.subscriptions = vec![Kind::new("agent.request_issued.v1")];
+    driver.step_inputs = vec![committed_event(2)];
+    set_script(&script, &[b"a"]);
+    let mut registry = registry_with(vec![driver]);
+    let mut pending = staged(&mut registry, TimelineId::new(), 2, &events);
+    let deps = build(&registry, &port, &mut pending, 2).test_ok();
+    let owner = owner_of(&registry, 0);
+    assert!(find(&deps, &owner, 0).input_digests().contains(&hash(43)));
+}
+
+/// Whether a Driver subscribed to `subscribed` may declare `input`, which
+/// names the recorded node of a deferred response the pass never saw.
+fn declares_an_unseen_response(
+    subscribed: &[&str],
+    input: DirectInputRefV1,
+) -> Result<bool, FactualDependencyErrorV1> {
+    let events = plain_events(1);
+    let schema = FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1;
+    let response = node("plugin:old", 1, schema, hash(44));
+    let mut port = FakePrefix::at(4);
+    port.events.insert(2, response.clone());
+    port.digests
+        .insert(hash(44), (response, Some(Seq::from_u64(2))));
+
+    let (mut driver, script) = scripted("declaring", 1, "probe.out.declaring");
+    driver.subscriptions = subscribed.iter().map(|kind| Kind::new(*kind)).collect();
+    driver.step_inputs = vec![input];
+    set_script(&script, &[b"a"]);
+    let mut registry = registry_with(vec![driver]);
+    let mut pending = staged(&mut registry, TimelineId::new(), 2, &events);
+    let deps = build(&registry, &port, &mut pending, 2).map_err(declaration_error)?;
+    let owner = owner_of(&registry, 0);
+    Ok(find(&deps, &owner, 0).input_digests().contains(&hash(44)))
+}
+
+#[test]
+fn an_unseen_deferred_response_needs_a_subscription_to_both_its_types() {
+    for input in [committed_event(2), named(hash(44))] {
+        for one in ["runtime.recorded_output", "agent.action"] {
+            assert_eq!(
+                declares_an_unseen_response(&[one], input),
+                Err(FactualDependencyErrorV1::UndeclarableInput)
+            );
+        }
+        let both = ["agent.action", "runtime.recorded_output"];
+        assert_eq!(declares_an_unseen_response(&both, input), Ok(true));
+    }
 }
 
 /// The owner of the only Driver step node of a pass.
@@ -1249,8 +1321,11 @@ impl FactualPrefixReadPortV1 for RecordingPort {
         self.prefix.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.prefix.factual_set_counts(timeline)
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.prefix.next_factual_segment(timeline)
     }
 
     fn fold_cursor(

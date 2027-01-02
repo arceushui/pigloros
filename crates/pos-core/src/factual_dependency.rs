@@ -44,11 +44,12 @@ use crate::pipeline::ingress_tag;
 use crate::{
     encode_bytes, encode_hash, encode_head, is_consent_event_type, is_geographic_event_type,
     pipeline_draft_vector_digest_v1, CoreError, CounterfactualDependencyErrorV1,
-    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EventDraft, Hash,
-    Kind, PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineIngressV1,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
-    TickDependencyRecordV1, TimelineId, EVENT_TYPE_CONSENT_REVOKED_V1,
-    HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_TICK_DEPENDENCY_EDGES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
+    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EventDraft,
+    FactualNextSegmentV1, FactualSegmentBindingV1, Hash, Kind, PipelineAdmissionPortV1,
+    PipelineAttemptIdV1, PipelineIngressV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
+    RecordedSetCountsV1, SegmentErrorV1, Seq, TickDependencyRecordV1, TimelineId,
+    EVENT_TYPE_CONSENT_REVOKED_V1, HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_TICK_DEPENDENCY_EDGES_V1,
+    MAX_TICK_DEPENDENCY_NODES_V1,
 };
 
 /// Maximum Event inputs of one step node: forwarded this pass plus carried.
@@ -78,6 +79,10 @@ pub const FACTUAL_HISTORY_SCHEMA_ID_V1: u32 = 4;
 pub const FACTUAL_FOLD_SCHEMA_ID_V1: u32 = 5;
 /// Schema ID of a fold-history node.
 pub const FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1: u32 = 6;
+/// Schema ID of a provider-request node, in place of the Event-type ID.
+pub const FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1: u32 = 7;
+/// Schema ID of a deferred provider-response node, in place of the Event-type ID.
+pub const FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1: u32 = 8;
 /// Maximum Events one scheduled Tick scans for fold inputs.
 pub const MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1: usize = 65_536;
 /// Maximum fold-input Events one scheduled Tick inputs individually.
@@ -91,6 +96,13 @@ pub const MAX_FACTUAL_FOLD_CHECKPOINTS_PER_TICK_V1: usize = 5;
 pub const FACTUAL_FOLD_RESERVED_NODES_V1: usize = 2;
 /// Edges the rest of a scheduled record leaves free for the minimal fold part.
 pub const FACTUAL_FOLD_RESERVED_EDGES_V1: usize = 3;
+
+/// The Event type whose output node is a provider request.
+const PROVIDER_REQUEST_EVENT_TYPE: &str = "agent.request_issued.v1";
+/// The Event types of a deferred response, its record and its action, which
+/// share one node schema ID.
+pub const FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1: [&str; 2] =
+    ["runtime.recorded_output", "agent.action"];
 
 const OWNER_DOMAIN: &[u8] = b"PiglorOS.FactualOwner.v1";
 const ARTIFACT_DOMAIN: &[u8] = b"PiglorOS.FactualDependencyNode.v1";
@@ -136,6 +148,19 @@ pub enum FactualDependencyErrorV1 {
     /// The record contract refused the assembled rows.
     #[error(transparent)]
     Record(#[from] CounterfactualDependencyErrorV1),
+    /// The Tick cannot be given a segment.
+    #[error(transparent)]
+    Segment(SegmentErrorV1),
+}
+
+/// A Timeline that cannot open another segment is exhausted.
+impl From<SegmentErrorV1> for FactualDependencyErrorV1 {
+    fn from(error: SegmentErrorV1) -> Self {
+        match error {
+            SegmentErrorV1::RolloverUnavailable => Self::SetExhausted,
+            SegmentErrorV1::SegmentBindingMismatch => Self::Segment(error),
+        }
+    }
 }
 
 /// One host-owned owner of the nodes at scheduler position zero.
@@ -272,6 +297,10 @@ pub enum FactualRuleV1 {
     FoldCheckpoint,
     /// A fold-history node.
     FoldHistory,
+    /// A provider-request output node, re-issues included.
+    ProviderRequest,
+    /// A deferred provider-response record or action node.
+    ProviderResponseDeferred,
 }
 
 impl FactualRuleV1 {
@@ -279,7 +308,7 @@ impl FactualRuleV1 {
     pub const VERSION: u32 = 1;
 
     /// Every rule the host knows.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::DriverOutput,
         Self::DriverOutputEphemeral,
         Self::DriverStep,
@@ -289,10 +318,12 @@ impl FactualRuleV1 {
         Self::ExternalIngress,
         Self::FoldCheckpoint,
         Self::FoldHistory,
+        Self::ProviderRequest,
+        Self::ProviderResponseDeferred,
     ];
 
     /// The lowercase rule identifiers, in declaration order.
-    const RULE_IDS: [&'static str; 9] = [
+    const RULE_IDS: [&'static str; 11] = [
         "pos.factual.driver-output",
         "pos.factual.driver-output.ephemeral",
         "pos.factual.driver-step",
@@ -302,6 +333,8 @@ impl FactualRuleV1 {
         "pos.factual.external-ingress",
         "pos.factual.fold-checkpoint",
         "pos.factual.fold-history",
+        "pos.factual.provider-request",
+        "pos.factual.provider-response-deferred",
     ];
 
     /// Return the lowercase rule identifier.
@@ -320,7 +353,9 @@ impl FactualRuleV1 {
             | Self::VerifiedPrefix
             | Self::ConsumedHistory
             | Self::FoldCheckpoint
-            | Self::FoldHistory => RecordedDependencyClassV1::EndogenousRecomputed,
+            | Self::FoldHistory
+            | Self::ProviderRequest
+            | Self::ProviderResponseDeferred => RecordedDependencyClassV1::EndogenousRecomputed,
             Self::DriverOutputEphemeral => RecordedDependencyClassV1::PresentationOnly,
             Self::ExternalIngress => RecordedDependencyClassV1::ExogenousFrozen,
         }
@@ -407,6 +442,8 @@ pub struct FactualTickContextV1 {
     pub evidence_digest: Hash,
     /// The authority grant of the persisted admission fence.
     pub authority_grant: Hash,
+    /// The segment the Tick belongs to.
+    pub segment: FactualSegmentBindingV1,
 }
 
 /// The position part of a node coordinate, without the digest.
@@ -460,6 +497,21 @@ pub fn factual_event_schema_id(event_type: &str) -> u32 {
     let digest = hasher.finalize();
     let bytes = digest.as_bytes();
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(1)
+}
+
+/// The schema IDs a node of an Event of `event_type` can carry.
+///
+/// They are its Event-type ID and, for a type a provider rule can class, the
+/// fixed ID of that rule.
+pub fn factual_node_schema_ids(event_type: &str) -> impl Iterator<Item = u32> + use<> {
+    let request = (event_type == PROVIDER_REQUEST_EVENT_TYPE)
+        .then_some(FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1);
+    let response = FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1
+        .contains(&event_type)
+        .then_some(FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1);
+    std::iter::once(factual_event_schema_id(event_type))
+        .chain(request)
+        .chain(response)
 }
 
 /// Derive the artifact digest of a node.
@@ -674,10 +726,12 @@ pub struct FactualTickDependenciesV1 {
     output_bindings: Vec<OutputNodeBindingV1>,
     event_nodes: Vec<EventNodeBindingV1>,
     fold: FactualFoldBindingV1,
+    segment: FactualSegmentBindingV1,
 }
 
 impl FactualTickDependenciesV1 {
-    /// Gather an asserted Tick, its record, and the three binding lists.
+    /// Gather an asserted Tick, its record, the three binding lists, and the
+    /// segment the Tick belongs to.
     ///
     /// Nothing is checked here: the store checks the declaration inside the
     /// commit transaction, and [`assemble_factual_tick`] builds a consistent
@@ -689,6 +743,7 @@ impl FactualTickDependenciesV1 {
         output_bindings: Vec<OutputNodeBindingV1>,
         event_nodes: Vec<EventNodeBindingV1>,
         fold: FactualFoldBindingV1,
+        segment: FactualSegmentBindingV1,
     ) -> Self {
         Self {
             tick,
@@ -696,6 +751,7 @@ impl FactualTickDependenciesV1 {
             output_bindings,
             event_nodes,
             fold,
+            segment,
         }
     }
 
@@ -729,6 +785,12 @@ impl FactualTickDependenciesV1 {
         &self.fold
     }
 
+    /// The segment the Tick declares it belongs to.
+    #[must_use]
+    pub const fn segment(&self) -> FactualSegmentBindingV1 {
+        self.segment
+    }
+
     /// Return the digest the admission basis binds.
     #[must_use]
     pub fn digest(&self) -> Hash {
@@ -747,6 +809,8 @@ impl FactualTickDependenciesV1 {
         }
         update_indexes(&mut hasher, &self.fold.checkpoints);
         update_indexes(&mut hasher, &self.fold.history);
+        hasher.update(&self.segment.index.to_be_bytes());
+        hasher.update(self.segment.opening_frontier_digest.as_bytes());
         finish(&hasher)
     }
 }
@@ -1068,6 +1132,45 @@ impl HostNodes {
                     .collect()
             })
     }
+}
+
+/// The rule and schema ID of a Driver output node.
+///
+/// A provider request, and a deferred response that inputs one, take the
+/// provider rules and their fixed IDs. Any other output takes the rule of its
+/// authority and the ID of its Event type. A request is always at an earlier
+/// Tick than its response, so only a prior source can be one.
+fn output_classification(
+    event_type: &str,
+    authority: OutputAuthorityV1,
+    sources: &[FactualSource],
+) -> (FactualRuleV1, u32) {
+    if event_type == PROVIDER_REQUEST_EVENT_TYPE {
+        (
+            FactualRuleV1::ProviderRequest,
+            FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1,
+        )
+    } else if FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1.contains(&event_type)
+        && inputs_request(sources)
+    {
+        (
+            FactualRuleV1::ProviderResponseDeferred,
+            FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1,
+        )
+    } else {
+        (
+            FactualRuleV1::for_authority(authority),
+            factual_event_schema_id(event_type),
+        )
+    }
+}
+
+/// Whether one of `sources` is a provider-request node.
+fn inputs_request(sources: &[FactualSource]) -> bool {
+    sources.iter().any(|source| {
+        matches!(source, FactualSource::Prior(prior)
+            if prior.coordinate.schema_id() == FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1)
+    })
 }
 
 /// Resolve a node index of this Tick; `u32` to `usize` is lossless on every
@@ -1667,13 +1770,15 @@ impl<'a> FactualAssembly<'a> {
         });
         for (ordinal, output) in (1_u32..).zip(&driver.outputs) {
             let sources = host.resolve_all(tick, step, &output.direct_inputs)?;
+            let (rule, schema_id) =
+                output_classification(output.draft.event_type.as_str(), output.authority, &sources);
             let index = self.push(FactualNodeSpec {
                 scheduler_position: position,
                 owner: driver.owner.as_str().to_owned(),
                 output_ordinal: ordinal,
-                schema_id: factual_event_schema_id(output.draft.event_type.as_str()),
+                schema_id,
                 content: factual_output_content_digest(&output.draft),
-                rule: FactualRuleV1::for_authority(output.authority),
+                rule,
                 policy_identity: driver.policy_identity,
                 sources,
             });
@@ -1710,7 +1815,14 @@ impl<'a> FactualAssembly<'a> {
         )
         .map_err(FactualDependencyErrorV1::from)
         .map(|record| {
-            FactualTickDependenciesV1::new(tick, record, output_bindings, event_nodes, fold)
+            FactualTickDependenciesV1::new(
+                tick,
+                record,
+                output_bindings,
+                event_nodes,
+                fold,
+                self.context.segment,
+            )
         })
     }
 
@@ -2258,13 +2370,15 @@ impl<'a> ProvisionalAssembly<'a> {
     ) -> Result<(), FactualDependencyErrorV1> {
         let mut sources = vec![FactualSource::Node(step)];
         sources.extend(self.resolve_all(&output.direct_inputs)?);
+        let (rule, schema_id) =
+            output_classification(output.draft.event_type.as_str(), output.authority, &sources);
         self.push(FactualNodeSpec {
             scheduler_position: driver.scheduler_position,
             owner: driver.owner.as_str().to_owned(),
             output_ordinal: ordinal,
-            schema_id: factual_event_schema_id(output.draft.event_type.as_str()),
+            schema_id,
             content: factual_output_content_digest(&output.draft),
-            rule: FactualRuleV1::for_authority(output.authority),
+            rule,
             policy_identity: driver.policy_identity,
             sources,
         });
@@ -2392,7 +2506,9 @@ pub trait FactualPrefixReadPortV1 {
     /// Locate the cut a Fork at `seq` makes in the Timeline's factual Ticks.
     ///
     /// # Errors
-    /// Returns the store's error.
+    /// Returns `ArtifactUnavailable` for a Timeline a community profile binds,
+    /// from whose cuts no counterfactual work is served, and the store's
+    /// error.
     fn cut_tick_at(&self, timeline: TimelineId, seq: Seq) -> Result<FactualCutV1, CoreError>;
 
     /// Resolve committed Events to their recorded nodes, one entry per `seq`.
@@ -2426,11 +2542,13 @@ pub trait FactualPrefixReadPortV1 {
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError>;
 
-    /// Return the row counts of the Timeline's own recorded set.
+    /// Return the segment the Timeline's next committing Tick declares, with
+    /// the counts it is taken against, at one read point.
     ///
     /// # Errors
     /// Returns the store's error.
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError>;
+    fn next_factual_segment(&self, timeline: TimelineId)
+        -> Result<FactualNextSegmentV1, CoreError>;
 
     /// Return the Timeline's fold cursor, or `None` before its first fold-head row.
     ///

@@ -31,12 +31,14 @@ use pos_crypto::resident::keys::ResidentKeyV1;
 use super::{
     QualifiedHostStoreV1, Refusal, RefusedV1, StoreRefusalV1, StoreRetainedV1, BACKOFF_MILLIS,
 };
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::fork_replay::ForkReplayAuthorityReadPortV1;
 use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
 use crate::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
+use crate::person_seal::PersonKeyAtV1;
 #[cfg(target_os = "linux")]
 use crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1;
 use crate::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
@@ -215,6 +217,22 @@ fn an_owner_signing_store_takes_no_consent_grant_through_the_view() -> TestResul
     ));
     assert!(view.list_timelines()?.is_empty());
     view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_view_names_the_key_of_an_owned_timeline() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let gate = Arc::new(pos_core::ErasureContainmentGateV1::new_test_open());
+    view.bind_erasure_gate(Arc::clone(&gate))?;
+    let person = EntityId::new();
+    let meta = TimelineMeta::root_owned("owned", person);
+    let owned = view.create_timeline_with_meta(meta)?.id();
+    let permit = gate.host_timeline_read_permit();
+    let key = view.timeline_person_key(&permit, owned)?;
+    assert_eq!(key, Some(PersonKeyAtV1 { person, epoch: 1 }));
+    view.close().map_err(|_| "close")?;
     Ok(())
 }
 
@@ -466,6 +484,19 @@ fn a_shared_call_with_arguments_and_a_quarantined_authority_are_delegated() -> T
         view.get_timeline(TimelineId::new()),
         Err(CoreError::ErasureContainmentUnavailable)
     ));
+    let claims = [
+        view.read_export_claim_by_entity(TimelineId::new(), EntityId::new())
+            .map(drop),
+        view.read_export_claim_by_correlation(TimelineId::new(), pos_core::CorrelationId::new())
+            .map(drop),
+        view.count_export_requests(TimelineId::new(), 1).map(drop),
+    ];
+    for claim in claims {
+        assert!(matches!(
+            claim,
+            Err(CoreError::ErasureContainmentUnavailable)
+        ));
+    }
     let quarantined = authority();
     quarantined.quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
     assert_eq!(
@@ -1242,6 +1273,17 @@ fn the_baseline_question_refuses_a_counter_it_cannot_read() -> TestResult {
     );
     refuse_counter_reads(&view, false)?;
     assert_eq!(view.inventory_baseline_moved(), Ok(true));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_view_opens_admissions_with_the_chosen_rollover() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    assert_eq!(view.segment_rollover_for_test(), SegmentRolloverV1::Active);
+    let view = view.with_segment_rollover(SegmentRolloverV1::Off);
+    assert_eq!(view.segment_rollover_for_test(), SegmentRolloverV1::Off);
     view.close()?;
     Ok(())
 }

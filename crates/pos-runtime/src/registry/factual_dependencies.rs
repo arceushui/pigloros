@@ -23,14 +23,16 @@ use std::{
 use indexmap::IndexMap;
 use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
-    assemble_factual_tick, factual_dependency::BoundFactualNodeV1, factual_event_schema_id,
+    assemble_factual_tick, factual_dependency::BoundFactualNodeV1, factual_node_schema_ids,
     factual_verified_prefix_content_digest, CoreError, CounterfactualDependencyErrorV1,
     DependencyNodeRecordV1, Event, EventDraft, FactualDependencyErrorV1, FactualDriverStepV1,
     FactualEventRefV1, FactualFoldSourceV1, FactualFoldWindowV1, FactualHostOwnerV1,
     FactualIngressEventV1, FactualInputV1, FactualOutputV1, FactualPrefixReadPortV1,
-    FactualPriorNodeV1, FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1,
-    FactualTickShapeV1, Hash, Kind, PluginId, Seq, TickDependencyRecordV1, TimelineId,
-    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
+    FactualPriorNodeV1, FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
+    FactualTickDependenciesV1, FactualTickShapeV1, Hash, Kind, PluginId, Seq,
+    TickDependencyRecordV1, TimelineId, FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1,
+    FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1, MAX_OUTPUT_DIRECT_INPUTS_V1,
+    MAX_STEP_INPUTS_PER_DRIVER_V1,
 };
 
 use super::{
@@ -420,15 +422,9 @@ struct DriverScope<'a> {
 
 impl<'a> DriverScope<'a> {
     fn new(entry: &'a PluginEntry) -> Self {
-        let subscriptions = &entry.event_observation.event_subscriptions;
-        let schema_ids = subscriptions
-            .iter()
-            .filter(|kind| !pos_core::is_subject_controlled_event_type(kind))
-            .map(|kind| factual_event_schema_id(kind.as_str()))
-            .collect();
         Self {
             entry,
-            schema_ids,
+            schema_ids: declarable_schema_ids(&entry.event_observation.event_subscriptions),
             authorities: output_authorities(entry),
         }
     }
@@ -452,9 +448,10 @@ impl<'a> DriverScope<'a> {
     /// Whether the recorded node of an Event the pass did not see is of a type
     /// the Driver subscribed to, judged by its schema ID.
     ///
-    /// A schema ID cannot show whether the pass's consent hides the Event, so
-    /// `schema_ids` leaves out the subject-controlled types: an unseen Event of
-    /// such a type is undeclarable (R3.6.2), however it is named.
+    /// A schema ID cannot show whether the pass's consent hides the Event, or
+    /// which of the types that share it the Event has, so an unseen Event that
+    /// the Driver may not have read is undeclarable (R3.6.2), however it is
+    /// named.
     fn subscribed_by_schema(&self, node: Option<&DependencyNodeRecordV1>) -> bool {
         node.is_some_and(|node| self.schema_ids.contains(&node.coordinate().schema_id()))
     }
@@ -464,6 +461,27 @@ impl<'a> DriverScope<'a> {
         let shown = fact.map(|fact| self.subscribed_and_shown(fact));
         shown.unwrap_or_else(|| self.subscribed_by_schema(node))
     }
+}
+
+/// The node schema IDs that show an unseen Event is of a type in
+/// `subscriptions`.
+///
+/// Subject-controlled types give none. The record and the action of a deferred
+/// response share one, so it shows a readable type only for both.
+fn declarable_schema_ids(subscriptions: &[Kind]) -> Vec<u32> {
+    let readable: Vec<&str> = subscriptions
+        .iter()
+        .filter(|kind| !pos_core::is_subject_controlled_event_type(kind))
+        .map(Kind::as_str)
+        .collect();
+    let both = FACTUAL_PROVIDER_RESPONSE_EVENT_TYPES_V1
+        .iter()
+        .all(|kind| readable.contains(kind));
+    readable
+        .iter()
+        .flat_map(|kind| factual_node_schema_ids(kind))
+        .filter(|id| both || *id != FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1)
+        .collect()
 }
 
 /// The Events the pass can record as ingress nodes: what it saw, and what the
@@ -746,7 +764,7 @@ impl PluginRegistry {
         &self,
         port: &dyn FactualPrefixReadPortV1,
         pending: &mut PendingStep,
-        admission: &ScheduledPassAdmissionV1,
+        (admission, segment): (&ScheduledPassAdmissionV1, FactualSegmentBindingV1),
         anchor: (Seq, Hash),
     ) -> Result<FactualTickDependenciesV1, RuntimeError> {
         let (through, snapshot_digest) = anchor;
@@ -762,6 +780,7 @@ impl PluginRegistry {
             attempt_id: admission.attempt_id,
             evidence_digest: admission.provider_validation.digest(),
             authority_grant: admission.authority_grant,
+            segment,
         };
         let scheduled = self
             .scheduled_shape(pending, lookups, (through, snapshot_digest), fold)

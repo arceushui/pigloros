@@ -111,6 +111,7 @@ macro_rules! eventually {
 }
 
 mod consents;
+mod inference;
 
 fn private(parent: Option<&str>) -> TestResult<TempDir> {
     let directory = match parent {

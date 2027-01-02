@@ -1475,7 +1475,7 @@
         "x-pigloros-listeners": [
           "loopback"
         ],
-        "description": "Derive the next immutable revision of a Scenario Room from its head revision `parent_revision`. A complete new descriptor; there is no automatic merge. Requires `scenario-room.derive`, with the same persona and governance rules as `createScenarioRoom`.",
+        "description": "Derive the next immutable revision of a Scenario Room from its head revision `parent_revision`. A complete new descriptor; there is no automatic merge, except that the room's own `resident_key_backup` is kept when it is left out. Requires `scenario-room.derive`, with the same persona and governance rules as `createScenarioRoom`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RoomId"
@@ -4387,7 +4387,7 @@
         "tags": [
           "replay"
         ],
-        "description": "Admit a Replay of one Timeline of one export under the `replay.create` grant. Admission follows the order of `createFork` except that the erasure-composition check does not apply and there is no Intervention check. The export must be the acting entity's, `timeline_id` must be one of its `events` members and its current manifest digest must be `expected_manifest_digest`. A Replay of an unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and executes nothing.",
+        "description": "Admit a Replay of one Timeline of one export under the `replay.create` grant. Admission follows the order of `createFork` except that the erasure-composition check does not apply and there is no Intervention check. The export must be the acting entity's, `timeline_id` must be the Timeline of one of its `events` members and its current manifest digest must be `expected_manifest_digest`. A Replay of an unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and executes nothing.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -4474,7 +4474,7 @@
             }
           },
           "404": {
-            "description": "`not-found-or-unavailable`: an unknown or foreign export, a `timeline_id` that is not an `events` member of it, or an export whose current manifest digest differs from `expected_manifest_digest`.",
+            "description": "`not-found-or-unavailable`: an unknown or foreign export, a `timeline_id` with no `events` member in it, or an export whose current manifest digest differs from `expected_manifest_digest`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4489,7 +4489,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict`; `incompatible-profile` (the reproducibility class is not served, no EPF1 of `profile_id` is installed, the export was made by another release, or the host holds no key file); `artifact-missing` (the export holds no Replay record for the Timeline); or `replay-claim-insufficient`.",
+            "description": "`idempotency-conflict`; `incompatible-profile` (the reproducibility class is not served, no EPF1 of `profile_id` is installed, the export was made by another release, or the host holds no key file); `artifact-missing` (the export holds no Replay record for the Timeline, as for a Timeline that is not wholly in this volume); or `replay-claim-insufficient`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4585,7 +4585,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, its mode binding is stale, the actor's key cannot be used now, or the trust state that says whether the Replay profile is installed cannot be read or is not currently valid.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, its mode binding is stale, the actor's key cannot be used now, or the trust state that says whether the Replay profile is installed cannot be read or is not currently valid. Also when a pinned item of the export changed during the build; send the request again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5554,7 +5554,7 @@
         "tags": [
           "export"
         ],
-        "description": "Admit one Subject Export of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns and the Fork descendants of those Timelines whatever their owner, both without the counterfactual Timelines, its revisions and its counterfactual requests and results. `include` names the classes to export: `events` for the Timelines, `revisions` for the revisions and `ensemble` for the counterfactual requests and results. The export is pinned at creation: the claim records the Timelines with their heads, the actor's `counterfactual-results` root among them for `ensemble`, and the revisions, and every later read rebuilds the members of exactly that cut. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events`, `revisions` and `ensemble`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member in one store command, under the per-minute quota and the store ceiling (`429`), and commits one `export.request.v1` claim on the host-owned `exports` Timeline. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
+        "description": "Admit one Subject Export, one volume of a series, of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns and the Fork descendants of those Timelines whatever their owner, both without the counterfactual Timelines, its revisions and its counterfactual requests and results. `include` names the classes to export: `events` for the Timelines, `revisions` for the revisions and `ensemble` for the counterfactual requests and results. A large history is exported as a series of volumes. A volume takes items in one fixed order (the Timelines by ID, then the revisions by key, then the counterfactual root) while it stays within `export_members`, `export_bytes`, `export_read_bytes` and `export_mode_profiles`; reaching one of them ends the volume and is never a refusal. Without `continue_from` the request starts a new series with volume 1; with `continue_from`, the `export_id` of a volume whose `series.more` is true, it makes the next volume of that series. Each volume is pinned at its creation: the claim records its Timelines with their heads, the actor's `counterfactual-results` root among them for `ensemble`, its revisions and its place in the series, and every later read rebuilds the members of exactly that cut. A series holds no single moment: everything that existed when volume 1 was made is listed in some volume, except a `counterfactual-results` root closed before the series reached it, and newer items may also appear. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events`, `revisions` and `ensemble`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request (another `include`, another `continue_from`, or a volume 1 request for a key used by a later volume, or the reverse) is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. With `continue_from`, a predecessor that is unknown or another caller's is `404 not-found-or-unavailable`, one with `series.more` false or a different `include` is `400 invalid-request`, and another key for a predecessor that already has a successor is `409 idempotency-conflict` (its `series.next_export_id` names the successor). A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member of the volume in short store commands and commits one claim on the host-owned `exports` Timeline: `export.request.v1` for volume 1, which the per-minute quota and the store ceiling (`429`) count, and `export.volume.v1` for a later volume, which they do not. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -5596,7 +5596,7 @@
             }
           },
           "400": {
-            "description": "`invalid-request` (body, `include`, `external_copy_acknowledged` not `true`, key) or `unsupported-version` (`schema_version`).",
+            "description": "`invalid-request` (body, `include`, `external_copy_acknowledged` not `true`, key; or a `continue_from` volume that has no next volume or another `include`) or `unsupported-version` (`schema_version`).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5640,8 +5640,23 @@
               }
             }
           },
+          "404": {
+            "description": "`not-found-or-unavailable`: `continue_from` names an unknown export, another subject's or another Principal's; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "409": {
-            "description": "`idempotency-conflict`; or `resource-limit-exceeded` (`export_members`, `export_bytes`, `export_read_bytes` or `export_mode_profiles`; not retryable).",
+            "description": "`idempotency-conflict`: the key was used for another request, or the `continue_from` volume already has a successor made under another key.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5722,7 +5737,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its erasure store, or its mode binding is stale.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its erasure store, or its mode binding is stale. Also when a pinned item of the export changed during the build; send the request again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5737,7 +5752,7 @@
             }
           },
           "504": {
-            "description": "`temporarily-unavailable` (retryable): the build passed its two-second budget; nothing was appended.",
+            "description": "`temporarily-unavailable` (retryable): the build passed its eight-second deadline; nothing was appended.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5767,7 +5782,7 @@
         "tags": [
           "export"
         ],
-        "description": "Observe one page of one of the acting subject's own exports under the `export.read` grant. The operation is consent-exempt. A malformed `export_id` or `cursor` is `400` before the authority decision, a cursor of another export is `400` after it. An unknown `export_id` and an export of another Principal or actor answer the same `404`; it never enumerates. The members are rebuilt from the pinned cut on every read: each has a `state` (`none`, `redacted-views`, `structural-only` or `evidence-missing`) and a `replay_claim`, and `replay_claim` of the export is the weakest required member's, so an erasure shows as a weaker state on a later read and a `degraded` export never claims `exact`. A member without evidence has no `digest` and is withheld as `deleted`, or as `unavailable` when its Timeline is hidden for geographic evidence. Member 0 is the manifest. `cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`; a cursor of an older redaction generation is `409 append-conflict` and a `next_index` at or beyond `member_count` is `400`. The page holds at most `page_items` members and stops before a 65th withheld entry. The body is a managed representation: copies outside PiglorOS cannot be recalled.",
+        "description": "Observe one page of one of the acting subject's own exports under the `export.read` grant. The operation is consent-exempt. A malformed `export_id` or `cursor` is `400` before the authority decision, a cursor of another export is `400` after it. An unknown `export_id` and an export of another Principal or actor answer the same `404`; it never enumerates. The members are rebuilt from the pinned cut on every read: each has a `state` (`none`, `redacted-views`, `structural-only` or `evidence-missing`) and a `replay_claim`, and `replay_claim` of the export is the weakest required member's, so an erasure shows as a weaker state on a later read and a `degraded` export never claims `exact`. A member without evidence has no `digest` and is withheld as `deleted`, or as `unavailable` when its Timeline is hidden for geographic evidence. Member 0 is the manifest. An export is one volume of a series: `series` names the series, the volume number, the next volume once it is made and whether items remain. `cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`; a cursor of an older redaction generation is `409 append-conflict` and a `next_index` at or beyond `member_count` is `400`. The page holds at most `page_items` members and stops before a 65th withheld entry. The body is a managed representation: copies outside PiglorOS cannot be recalled.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ExportId"
@@ -5913,7 +5928,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale. Also when a pinned item of the export changed during the build; send the request again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5928,7 +5943,7 @@
             }
           },
           "504": {
-            "description": "`temporarily-unavailable` (retryable): the rebuild passed its two-second budget.",
+            "description": "`temporarily-unavailable` (retryable): the rebuild passed its eight-second deadline.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -6090,7 +6105,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale. Also when a pinned item of the export changed during the build; send the request again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -6105,7 +6120,7 @@
             }
           },
           "504": {
-            "description": "`temporarily-unavailable` (retryable): the build passed its two-second budget.",
+            "description": "`temporarily-unavailable` (retryable): the build passed its eight-second deadline.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -7589,6 +7604,10 @@
           },
           "privacy_export_ref": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "resident_key_backup": {
+            "const": "none",
+            "description": "`none` asks for no backup of the room's resident keys, and the room's record shows it. The Gateway assigns no room keys yet. Left out when the room is created, the room asks for nothing. The choice is fixed then: a derived revision may repeat it, or leave it out and keep the room's own value, and one that names `none` for a room that did not set it is `400 invalid-request`."
           }
         }
       },
@@ -7609,7 +7628,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:derive-scenario-room-revision-request",
         "type": "object",
         "additionalProperties": false,
-        "description": "A complete new descriptor derived from `parent_revision`; there is no automatic merge.",
+        "description": "A complete new descriptor derived from `parent_revision`; there is no automatic merge, except that the room's own `resident_key_backup` is kept when it is left out.",
         "required": [
           "parent_revision",
           "descriptor"
@@ -7791,6 +7810,10 @@
           },
           "privacy_export_ref": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "resident_key_backup": {
+            "const": "none",
+            "description": "Present only for a room that asked for no backup of its resident keys, and then in every revision."
           },
           "correlation_id": {
             "type": "string",
@@ -10470,13 +10493,17 @@
           "external_copy_acknowledged": {
             "const": true,
             "description": "The subject acknowledges that an authorized copy outside PiglorOS cannot be recalled."
+          },
+          "continue_from": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "The `export_id` of a volume whose `series.more` is true, to make the next volume of its series with the same `include`; omitted to start a new series."
           }
         }
       },
       "Export": {
         "$id": "urn:pigloros:gateway:v1:schema:export",
         "type": "object",
-        "description": "A pinned, content-addressed export of the acting subject's own data, paged by `next_cursor`. The members are the manifest (index 0, class `repro-manifest`), the `events` member of each Timeline the subject owns (Fork descendants included, counterfactual Timelines left out; another entity's Events and subject-controlled Event types are withheld rows that keep only their sequence), the `revisions` members of its revisions and at most one `ensemble` member with its counterfactual requests and results. That member's disclosed rows are forms of the stored records, not their exact bytes, and are kept whatever their entity; an Event of another type is a withheld row. The computed suffixes of counterfactual Forks are never exported. Each member has a `state` and a `replay_claim`; the export's `replay_claim` is the weakest required member's, so an erased Timeline or revision weakens it on a later read and a `degraded` export never claims `exact`. The host export key signs the manifest on each read, in `manifest_signature`; a host without that key serves it unsigned. An export that can be replayed also has a last member of class `repro-manifest`, the replay records of its readable Timelines. The manifest lists every data member with the published inputs an offline evaluator needs; the evaluator matches its artifacts to rows by `ref`. The `digest` of a member is the BLAKE3 digest of its bytes under the domain the README states, and a member without evidence has none. An export never discloses a payload byte the served reads would not disclose to the same actor, and never another subject's data. The exception is the `ensemble` member: its disclosed rows are kept whatever their entity and carry any Intervention target text the subject wrote, and they hold the request digest and the provenance items of a result, which the Fork and ensemble reads do not show. `produced_under_mode_profiles` lists the GMP1 binding epochs of the exported commits; a commit written while the store was unbound, and a revision erased before the export, contribute none. It does not claim that external copies vanished.",
+        "description": "A pinned, content-addressed export of the acting subject's own data, one volume of a series (`series`), paged by `next_cursor`. The members are the manifest (index 0, class `repro-manifest`), the `events` members of the Timelines the subject owns, one for each part of a Timeline, in order (Fork descendants included, counterfactual Timelines left out; another entity's Events and subject-controlled Event types are withheld rows that keep only their sequence), the `revisions` members of its revisions and the `ensemble` members, one for each part, with its counterfactual requests and results. Those members' disclosed rows are forms of the stored records, not their exact bytes, and are kept whatever their entity; an Event of another type is a withheld row. The computed suffixes of counterfactual Forks are never exported. Each member has a `state` and a `replay_claim`; the export's `replay_claim` is the weakest required member's, so an erased Timeline or revision weakens it on a later read and a `degraded` export never claims `exact`. The host export key signs the manifest on each read, in `manifest_signature`; a host without that key serves it unsigned. An export that can be replayed also has a last member of class `repro-manifest`, the replay records of the readable Timelines that are wholly in this volume. The manifest lists every data member with the published inputs an offline evaluator needs; the evaluator matches its artifacts to rows by `ref`. The `digest` of a member is the BLAKE3 digest of its bytes under the domain the README states, and a member without evidence has none. An export never discloses a payload byte the served reads would not disclose to the same actor, and never another subject's data. The exception is the `ensemble` members: their disclosed rows are kept whatever their entity and carry any Intervention target text the subject wrote, and they hold the request digest and the provenance items of a result, which the Fork and ensemble reads do not show. `produced_under_mode_profiles` lists the GMP1 binding epochs of the exported commits; a commit written while the store was unbound, and a revision erased before the export, contribute none. It does not claim that external copies vanished.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -10789,6 +10816,43 @@
               "$ref": "urn:pigloros:gateway:v1:schema:produced-under-mode-profile"
             },
             "description": "Every GMP1 binding epoch that covers an exported commit, sorted by `binding_epoch`. The source deployment's produced-under modes travel here; an importing store records them under its own importing epoch and does not re-assert them."
+          },
+          "series": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "series_id",
+              "volume",
+              "next_export_id",
+              "more"
+            ],
+            "description": "The place of this volume in its series. A served `Export` always carries it.",
+            "properties": {
+              "series_id": {
+                "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+                "description": "The `export_id` of volume 1."
+              },
+              "volume": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The number of this volume, from 1."
+              },
+              "next_export_id": {
+                "oneOf": [
+                  {
+                    "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The `export_id` of the next volume, null until it is made."
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether items remain for a later volume; `createExport` with `continue_from` makes it."
+              }
+            }
           }
         },
         "unevaluatedProperties": false
@@ -13003,7 +13067,7 @@
       "unit": "items",
       "scope": "operation-wide",
       "origin": "new",
-      "source": "#1402 (ADR-142 P15): the manifest and the data members of one export",
+      "source": "#1402 (ADR-142 P15): the manifest and the data members of one volume of a series; a volume ends before it is passed",
       "surface": "served",
       "direction": "response",
       "enforced_by": {
@@ -13017,7 +13081,7 @@
       "unit": "bytes",
       "scope": "per-input",
       "origin": "new",
-      "source": "#1402 (ADR-142 P15): one export member, at most `export_bytes`",
+      "source": "#1402 (ADR-142 P15): one export member (a part of a Timeline or of the counterfactual root, or a revision), at most `export_bytes`",
       "surface": "served",
       "direction": "response",
       "enforced_by": {
@@ -13301,7 +13365,7 @@
       "unit": "items",
       "scope": "operation-wide",
       "origin": "new",
-      "source": "Gateway export mode-profile schema",
+      "source": "Gateway export mode-profile schema: the produced-under bindings of one volume of a series; a volume ends before it is passed",
       "surface": "served",
       "direction": "response",
       "enforced_by": {
@@ -13344,7 +13408,7 @@
       "unit": "admissions",
       "scope": "per-principal",
       "origin": "new",
-      "source": "#1402 (ADR-142 P33): new export claims in a fixed one-minute window, counted after the append; exact retries and refused requests are not counted",
+      "source": "#1402 (ADR-142 P33): new series (volume 1 claims) in a fixed one-minute window, counted after the append; later volumes, exact retries and refused requests are not counted",
       "surface": "served",
       "direction": "request",
       "enforced_by": {
@@ -13359,7 +13423,7 @@
       "unit": "exports",
       "scope": "operation-wide",
       "origin": "new",
-      "source": "#1402 (ADR-142 P23): one claim Event per export on the host exports Timeline, bounded for its scan",
+      "source": "#1402 (ADR-142 P23): series, one volume 1 claim each on the host exports Timeline; later volumes are not counted",
       "surface": "served",
       "direction": "request",
       "enforced_by": {
@@ -13370,11 +13434,11 @@
       }
     },
     "export_read_bytes": {
-      "value": 8388608,
+      "value": 16777216,
       "unit": "bytes",
       "scope": "per-input",
       "origin": "new",
-      "source": "#1402 (ADR-142 P15): bytes one export build reads, every Event kept or withheld counted as stored payload + type + 64 and every revision as content + 64",
+      "source": "#1402 (ADR-142 P15): bytes the build of one volume of a series reads (a volume ends before it is passed; no request is refused for it), every Event kept or withheld counted as stored payload + type + 64 and every revision as content + 64",
       "surface": "served",
       "direction": "request",
       "enforced_by": {
@@ -13385,11 +13449,11 @@
       }
     },
     "export_bytes": {
-      "value": 8388608,
+      "value": 16777216,
       "unit": "bytes",
       "scope": "per-input",
       "origin": "new",
-      "source": "#1402 (ADR-142 P15, D10): the data-member bytes of one export, counted by the build itself, sized to one build within its 2-second budget",
+      "source": "#1402 (ADR-142 P15, D10): the data-member bytes of one volume of a series, counted by the build itself, sized to one build within its 8-second deadline; a volume ends before it is passed, and no request is refused for it",
       "surface": "served",
       "direction": "request",
       "enforced_by": {

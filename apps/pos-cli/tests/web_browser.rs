@@ -15,6 +15,8 @@ pub mod signing;
 
 #[path = "web_client/answers.rs"]
 pub mod answers;
+#[path = "web_client/authoring_helper.rs"]
+mod authoring_helper;
 #[path = "web_client/cdp.rs"]
 pub mod cdp;
 #[path = "web_client/clean_room.rs"]
@@ -25,6 +27,8 @@ pub mod comparison;
 pub mod failures;
 #[path = "web_client/journey.rs"]
 pub mod journey;
+#[path = "web_client/keyed_client.rs"]
+mod keyed_client;
 #[path = "web_client/late.rs"]
 mod late;
 #[path = "web_client/launch_path.rs"]
@@ -35,6 +39,8 @@ pub mod replay;
 pub mod rules;
 #[path = "web_client/saved_export.rs"]
 mod saved_export;
+#[path = "web_client/series_export.rs"]
+mod series_export;
 #[path = "web_client/sources.rs"]
 mod sources;
 #[path = "web_client/starter_worlds.rs"]

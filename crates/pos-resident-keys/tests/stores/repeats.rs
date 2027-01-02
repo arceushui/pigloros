@@ -411,7 +411,7 @@ fn an_erasure_that_the_confirmed_copy_holds_is_noted_as_logged<D: Database>() ->
     town.put_data(older)?;
     let copy = town.copy_file();
     let plan = town.start()?;
-    assert!(plan.file.log.is_empty());
+    assert!(plan.file.actions.log.is_empty());
     let logged: Vec<ErasureReferenceV1> = plan
         .store
         .file

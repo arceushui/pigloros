@@ -151,11 +151,38 @@ fieldset {
 }
 
 form,
-.starter-worlds {
+.starter-worlds,
+.authoring-helper {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 0.5rem;
   padding: 0 1rem 1rem;
+}
+
+.authoring-helper textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--page);
+  border: 1px solid var(--line);
+  border-radius: 0.35rem;
+  padding: 0.4rem 0.6rem;
+  width: 100%;
+  min-height: 7rem;
+  resize: vertical;
+}
+
+.disclosure,
+.review-panel {
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--page);
+  padding: 0.75rem 1rem;
+  margin: 0.75rem 0;
+  overflow-x: auto;
+}
+
+.review-actions {
+  margin-top: 0.75rem;
 }
 
 .digest {

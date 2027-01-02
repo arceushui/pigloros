@@ -17,10 +17,10 @@ use std::time::Duration;
 use pos_core::{
     AppendDedupKey, AppendDedupScope, AppendIdentity, CanonicalBytes, CoreError,
     DependencyNodeRecordV1, EntityId, ErasureContainmentGateV1, EventDraft, FactualCutV1,
-    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, Hash, Kind, PipelineAdmissionBasisV1, PipelineAdmissionPortV1,
-    PipelineAttemptIdV1, PipelineEvidenceRefV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
-    PipelineSecurityRevisionsV1, RecordedSetCountsV1, Seq, TimelineId, TimelineMeta,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualNextSegmentV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, Kind, PipelineAdmissionBasisV1,
+    PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineEvidenceRefV1, PipelineOutcomeV1,
+    PipelineReceiptLookupV1, PipelineSecurityRevisionsV1, Seq, TimelineId, TimelineMeta,
     HOST_CONSENT_CLOSED_EVENT_TYPE,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
@@ -129,8 +129,11 @@ impl FactualPrefixReadPortV1 for CountingPort<'_> {
         self.inner.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.inner.factual_set_counts(timeline)
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.inner.next_factual_segment(timeline)
     }
 
     fn fold_cursor(&self, timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError> {
