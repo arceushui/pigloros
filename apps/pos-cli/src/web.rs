@@ -8,13 +8,15 @@ pub mod setup;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
-use std::{collections::BTreeMap, error::Error, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap, error::Error, net::SocketAddr, path::Path, sync::Arc, time::Duration,
+};
 
-use axum::Router;
+use axum::{extract::Request, Router};
 
 use client_folder::ClientFolder;
 
-const USAGE: &str = "Usage: pos web <client-folder> [--port <port>] [--gateway <loopback-address>]\n       pos web check <client-folder> --setup <setup-document>\n       pos web setup-files <client-folder> --out <directory>";
+const USAGE: &str = "Usage: pos web <client-folder> [--port <port>] [--gateway <loopback-address>] [--authoring-helper <loopback-address>]\n       pos web check <client-folder> --setup <setup-document>\n       pos web setup-files <client-folder> --out <directory>";
 const DEFAULT_PORT: u16 = 8081;
 const DEFAULT_GATEWAY: &str = "127.0.0.1:8080";
 /// How long a call waits for the Gateway's answer, and for each further piece of it.
@@ -91,7 +93,7 @@ fn setup_files(args: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
-    let (folder, flags) = folder_and_flags(args, &["--port", "--gateway"])?;
+    let (folder, flags) = folder_and_flags(args, &["--port", "--gateway", "--authoring-helper"])?;
     let port = flags
         .get("--port")
         .map_or(Ok(DEFAULT_PORT), |port| port.parse())?;
@@ -99,6 +101,16 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
     if !gateway.ip().is_loopback() {
         return Err("--gateway takes a loopback address".into());
     }
+    let authoring_helper: Option<SocketAddr> = match flags.get("--authoring-helper") {
+        Some(raw) => {
+            let addr: SocketAddr = raw.parse()?;
+            if !addr.ip().is_loopback() {
+                return Err("--authoring-helper takes a loopback address".into());
+            }
+            Some(addr)
+        }
+        None => None,
+    };
     let client = ClientFolder::load(folder)?;
     describe(&client);
     tokio::runtime::Builder::new_multi_thread()
@@ -112,7 +124,20 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
                     listeners.port()
                 );
                 let gateway = proxy::Gateway::new(gateway, ANSWER_TIMEOUT);
-                let app = server::site_router(Router::new(), listeners.port(), client, gateway);
+                let own_routes = match authoring_helper {
+                    Some(addr) => {
+                        let helper = Arc::new(proxy::Gateway::new(addr, ANSWER_TIMEOUT));
+                        Router::new().route(
+                            "/authoring/{*rest}",
+                            axum::routing::any(move |request: Request| {
+                                let helper = Arc::clone(&helper);
+                                async move { helper.forward(request).await }
+                            }),
+                        )
+                    }
+                    None => Router::new(),
+                };
+                let app = server::site_router(own_routes, listeners.port(), client, gateway);
                 listeners.serve(app).await
             })
         })

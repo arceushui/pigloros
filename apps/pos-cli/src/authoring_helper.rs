@@ -7,10 +7,16 @@
 
 pub mod cli;
 pub mod config;
+pub mod gateway_client;
 pub mod sanitize;
+pub mod server;
 pub mod spend_ledger;
+pub mod transport;
 pub mod validate;
 
+#[cfg(all(test, unix))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod server_tests;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;

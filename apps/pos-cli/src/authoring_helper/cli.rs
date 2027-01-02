@@ -1,6 +1,13 @@
 //! Offline CLI subcommands for `pos authoring-helper`.
 
-use std::{error::Error, fs::File, io::Read as _, path::Path};
+use std::{
+    error::Error,
+    fs::File,
+    io::Read as _,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+};
 
 use serde_json::json;
 
@@ -8,8 +15,14 @@ use crate::starter_worlds::bind::GatewayBindingContext;
 
 use super::{
     config::{check_hosted_policy, load_provider_secrets, ActiveProvider, HostedDisclosureAck},
+    gateway_client::ReadOnlyGatewayClient,
     sanitize::{sanitize_user_bytes, MAX_USER_TEXT_BYTES},
+    server::{
+        authoring_router, generate_token_hex64, write_private_token_file, AuthoringServerState,
+        SystemUtcDayClock,
+    },
     spend_ledger::SpendLedger,
+    transport::LoopbackCompletionTransport,
     validate::{parse_and_validate_nl_draft, MAX_MODEL_OUTPUT_BYTES},
     AuthoringError,
 };
@@ -21,7 +34,8 @@ Usage:
   pos authoring-helper sanitize <file> [--strict-no-urls]
   pos authoring-helper check-config <provider-secrets.toml> [--gateway-mode <mode>] [--gateway-network <net>] [--ack-vendor <v> --ack-origin <o> --ack-model <m> --ack-terms <d>] [--ledger-dir <dir>]
   pos authoring-helper validate-draft <draft.json> --session <session.json> --context <context.json> [--warning <text>]
-  pos authoring-helper spend-check --dir <dir> --day <YYYY-MM-DD> --prompt-bytes <n> --max-output-tokens <n> --input-price <n> --output-price <n> --daily-cap <n> [--actual-micros <n>]";
+  pos authoring-helper spend-check --dir <dir> --day <YYYY-MM-DD> --prompt-bytes <n> --max-output-tokens <n> --input-price <n> --output-price <n> --daily-cap <n> [--actual-micros <n>]
+  pos authoring-helper serve --gateway <loopback-addr> --actor <ulid> --config <provider-secrets.toml> --ledger-dir <dir> [--port <port>] [--token-file <path>]";
 
 pub(crate) fn handle_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
     let Some((command, rest)) = args.split_first() else {
@@ -32,6 +46,7 @@ pub(crate) fn handle_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
         "check-config" => cmd_check_config(rest),
         "validate-draft" => cmd_validate_draft(rest),
         "spend-check" => cmd_spend_check(rest),
+        "serve" => cmd_serve(rest),
         _ => Err(USAGE.into()),
     }
 }
@@ -312,4 +327,83 @@ fn cmd_spend_check(args: &[String]) -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+struct ServeArgs<'a> {
+    gateway: SocketAddr,
+    actor: &'a str,
+    config_path: &'a str,
+    ledger_dir: &'a str,
+    port: u16,
+    token_file: Option<&'a str>,
+}
+
+fn parse_serve_args(args: &[String]) -> Result<ServeArgs<'_>, Box<dyn Error>> {
+    let mut gateway = None;
+    let mut actor = None;
+    let mut config_path = None;
+    let mut ledger_dir = None;
+    let mut port: u16 = 0;
+    let mut token_file = None;
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--gateway" => gateway = Some(take_value(&mut iter)?.parse::<SocketAddr>()?),
+            "--actor" => actor = Some(take_value(&mut iter)?),
+            "--config" => config_path = Some(take_value(&mut iter)?),
+            "--ledger-dir" => ledger_dir = Some(take_value(&mut iter)?),
+            "--port" => port = take_value(&mut iter)?.parse()?,
+            "--token-file" => token_file = Some(take_value(&mut iter)?),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let (Some(gateway), Some(actor), Some(config_path), Some(ledger_dir)) =
+        (gateway, actor, config_path, ledger_dir)
+    else {
+        return Err(USAGE.into());
+    };
+    Ok(ServeArgs {
+        gateway,
+        actor,
+        config_path,
+        ledger_dir,
+        port,
+        token_file,
+    })
+}
+
+fn cmd_serve(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let parsed = parse_serve_args(args)?;
+    let secrets = load_provider_secrets(Path::new(parsed.config_path))?;
+    let gateway = ReadOnlyGatewayClient::new(parsed.gateway)?;
+    let bootstrap_code = generate_token_hex64()?;
+    let helper_token = generate_token_hex64()?;
+    if let Some(token_path) = parsed.token_file {
+        write_private_token_file(Path::new(token_path), &helper_token)?;
+    }
+    let state = Arc::new(AuthoringServerState::new(
+        parsed.actor.to_owned(),
+        secrets,
+        gateway,
+        SpendLedger::new(parsed.ledger_dir),
+        Arc::new(LoopbackCompletionTransport::new()),
+        Arc::new(SystemUtcDayClock),
+        bootstrap_code.clone(),
+        helper_token,
+    ));
+    let app = authoring_router(state);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .and_then(|runtime| {
+            runtime.block_on(async {
+                let listener =
+                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, parsed.port)).await?;
+                let bound = listener.local_addr()?;
+                output_stdout!("listening on http://{bound}");
+                output_stdout!("bootstrap_code {bootstrap_code}");
+                axum::serve(listener, app).await
+            })
+        })
+        .map_err(Into::into)
 }
