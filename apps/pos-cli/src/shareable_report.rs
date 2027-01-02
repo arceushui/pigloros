@@ -550,7 +550,7 @@ fn build_timeline_artifacts(
             });
         }
     }
-    cuts.sort_by(|a, b| (a.role, a.timeline_id).cmp(&(b.role, b.timeline_id)));
+    cuts.sort_by_key(|a| (a.role, a.timeline_id));
     Ok((cuts, members, files, viewer_tls))
 }
 

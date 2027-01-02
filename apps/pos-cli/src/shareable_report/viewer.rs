@@ -165,7 +165,7 @@ fn truncate_events(events: &[ViewerEvent]) -> (Vec<&ViewerEvent>, bool) {
 /// and `U+2029` so embedding inside `<script type="application/json">` is safe.
 #[must_use]
 pub(crate) fn escape_rfc8259_for_script(value: &JsonValue) -> String {
-    let raw = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+    let raw = serde_json::to_string(value).unwrap_or_default();
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
