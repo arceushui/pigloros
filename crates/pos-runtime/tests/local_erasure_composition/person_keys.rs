@@ -258,6 +258,9 @@ fn a_held_subject_is_assigned_no_person_key() -> TestResult {
     assert_eq!(active(&mut host, other_actor())?, Ok(None));
     assert_eq!(assigned(&mut host, 0x7d, other_actor())?, Ok(()));
     assert_eq!(active(&mut host, other_actor())?, Ok(Some(([0x7d; 16], 1))));
+    // Another person's key is not handed to someone without one.
+    let third = EntityId::from_ulid(ulid::Ulid::from_bytes([0x33; 16]));
+    assert_eq!(active(&mut host, third)?, Ok(None));
     // Room keys: a held subject has none, and the room's own speech does.
     let room = other_actor();
     let speech = ResidentKeyAssignmentV1::RoomSpeech { room };

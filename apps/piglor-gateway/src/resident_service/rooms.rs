@@ -223,6 +223,24 @@ fn usable_keys(
     }
 }
 
+/// Make the row of one key wait to be destroyed, for `reason`.
+fn begin(
+    host: &mut ErasureExecutionHostV1,
+    key_id: [u8; 16],
+    reason: ResidentDestructionReasonV1,
+) -> Result<(), ResidentRoomKeyErrorV1> {
+    let begun = host.command_sender().and_then(|mut sender| {
+        sender.with_resident_key_store(|rows| rows.begin_resident_key_destruction(key_id, reason))
+    });
+    match begun {
+        Ok(Ok(())) => Ok(()),
+        Err(_) | Ok(Err(ResidentKeyStoreErrorV1::Unavailable)) => {
+            Err(ResidentRoomKeyErrorV1::Unavailable)
+        }
+        Ok(Err(_)) => Err(ResidentRoomKeyErrorV1::Refused),
+    }
+}
+
 /// The log entry of the keys that wait for `reason`, and the time the store
 /// recorded for it.
 fn entry_of(
@@ -255,7 +273,9 @@ fn entry_of(
                 let deletion = ResidentDeletionV1::RetentionEnded { room, key_ids };
                 (deletion, ending.time)
             }),
-        ResidentDestructionReasonV1::GrantEnding(_) => None,
+        ResidentDestructionReasonV1::GrantEnding(_) | ResidentDestructionReasonV1::LogEntry(_) => {
+            None
+        }
     }
 }
 
@@ -312,10 +332,9 @@ impl ResidentKeysV1 {
         let taken = if kept_out_of_copy {
             running.holder.make_kept_out_key(role).map(Some)
         } else {
-            running
-                .holder
-                .make_keys()
-                .and_then(|_| running.holder.take_ready(role))
+            // Keys that are ready are given also while no more can be made.
+            running.holder.make_keys().ok();
+            running.holder.take_ready(role)
         };
         drop(running);
         let key_id = taken
@@ -346,21 +365,21 @@ impl ResidentKeysV1 {
         host: &mut ErasureExecutionHostV1,
         end: &ResidentRoomKeyEndV1,
     ) -> Result<(), ResidentRoomKeyErrorV1> {
-        let ids = match end {
+        let (ids, begun) = match end {
             ResidentRoomKeyEndV1::Retention { room } => {
-                in_host_store(host, |rows| rows.end_resident_room_retention(*room))
-                    .or(Err(ResidentRoomKeyErrorV1::Unavailable))?
-                    .keys
+                let ending = in_host_store(host, |rows| rows.end_resident_room_retention(*room))
+                    .or(Err(ResidentRoomKeyErrorV1::Unavailable))?;
+                (ending.keys, Ok(()))
             }
+            // A key that is refused doesn't keep the others: each one that
+            // the erasure covers goes on to be destroyed.
             ResidentRoomKeyEndV1::Erasure { request, keys } => {
                 let reason = ResidentDestructionReasonV1::Erasure(*request);
+                let mut begun = Ok(());
                 for &key_id in keys {
-                    in_host_store(host, |rows| {
-                        rows.begin_resident_key_destruction(key_id, reason)
-                    })
-                    .or(Err(ResidentRoomKeyErrorV1::Refused))?;
+                    begun = begun.and(begin(host, key_id, reason));
                 }
-                keys.clone()
+                (keys.clone(), begun)
             }
         };
         // Whatever keeps content under these keys flushes it here, before a
@@ -368,6 +387,7 @@ impl ResidentKeysV1 {
         self.settle(host)
             .ok_or(ResidentRoomKeyErrorV1::Unavailable)?;
         self.wake.notify_one();
+        begun?;
         // The provenance key of the room, if it has one, is the inference
         // service's to delete.
         for key_id in ids {
@@ -407,7 +427,7 @@ impl ResidentKeysV1 {
     ///
     /// A person key is left to its erasure's command. A key that found no room
     /// in the log is tried again only after another write of the key file.
-    fn delete_pending_keys(&self, facts: &ResidentStartFactsV1) -> Vec<[u8; 16]> {
+    pub(super) fn delete_pending_keys(&self, facts: &ResidentStartFactsV1) -> Vec<[u8; 16]> {
         let mut running = self.lock();
         let mut waiting: Vec<(ResidentDestructionReasonV1, Vec<[u8; 16]>)> = Vec::new();
         for row in &facts.keys {

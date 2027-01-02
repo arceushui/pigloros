@@ -487,7 +487,7 @@ impl LocalErasureDriverTaskV1 {
                 let driving = drive(
                     gateway.store.downgrade(),
                     Arc::new(driver),
-                    Arc::clone(&wake),
+                    (Arc::clone(&wake), started.keys.clone()),
                     every,
                     gateway.telemetry.clone(),
                 );
@@ -534,7 +534,7 @@ impl LocalErasureDriverTaskV1 {
 async fn drive(
     executor: WeakStoreExecutor,
     driver: Arc<LocalErasureDriverV1>,
-    wake: Arc<Notify>,
+    (wake, keys): (Arc<Notify>, Option<Arc<ResidentKeysV1>>),
     every: Duration,
     telemetry: TelemetryV1,
 ) {
@@ -543,14 +543,19 @@ async fn drive(
     loop {
         // Each arm binds its future's output: the tick's instant, the
         // notification's unit.
-        tokio::select! {
-            _instant = tick.tick() => {}
-            () = wake.notified() => {}
-        }
+        let admitted = tokio::select! {
+            _instant = tick.tick() => false,
+            () = wake.notified() => true,
+        };
         let Some(store) = executor.upgrade().filter(StoreExecutor::is_ready) else {
             break;
         };
         let (deferred, unfinished) = wake_once(&store, &driver).await;
+        // The request that woke the driver is frozen now. Its log entry is
+        // written when the key file is looked after.
+        if let Some(keys) = keys.as_ref().filter(|_| admitted) {
+            keys.nudge();
+        }
         log_wake(&telemetry, deferred);
         show_unfinished(&telemetry, unfinished);
     }

@@ -951,7 +951,7 @@ fn facts_of(
         log_grants: Vec::new(),
         withdrawn: Vec::new(),
         repeats: Vec::new(),
-        highest_time: None,
+        highest_time: WallTime::from_micros(0),
         principal_actors: Vec::new(),
     }
 }
@@ -993,7 +993,12 @@ async fn only_an_erasure_that_takes_no_key_is_logged_without_one() -> TestResult
     let (person, other) = (actor()?, other_actor()?);
 
     // The key step of this one takes the person's key and logs it.
-    let taking = facts_of(vec![row], vec![unlogged(1, person, PrivateSubjectData)]);
+    let frozen_at = |number, micros| ResidentStoredErasureV1 {
+        time: Some(WallTime::from_micros(micros)),
+        ..unlogged(number, person, PrivateSubjectData)
+    };
+    let read = row.highest_time_read.as_micros();
+    let taking = facts_of(vec![row], vec![frozen_at(1, read + 1)]);
     keys.log_keyless(&taking);
     assert_eq!(logged_requests(&host)?, Vec::<u8>::new());
 
@@ -1011,19 +1016,42 @@ async fn only_an_erasure_that_takes_no_key_is_logged_without_one() -> TestResult
         ],
     );
     keys.log_keyless(&without);
-    let gone = facts_of(
-        vec![destroyed],
-        vec![unlogged(4, person, PrivateSubjectData)],
-    );
+    let gone = facts_of(vec![destroyed], vec![frozen_at(4, read + 1)]);
     keys.log_keyless(&gone);
-    assert_eq!(logged_requests(&host)?, [2, 3, 4]);
+    // A key assigned after an erasure froze is not one that it takes.
+    let later = facts_of(vec![row], vec![frozen_at(6, read)]);
+    keys.log_keyless(&later);
+    assert_eq!(logged_requests(&host)?, [2, 3, 4, 6]);
 
     // What the log tells of already is not written again.
     let status = host.paths().status_file;
     fs::write(&status, "kept")?;
     keys.log_keyless(&without);
     assert!(status.exists());
-    assert_eq!(logged_requests(&host)?, [2, 3, 4]);
+    assert_eq!(logged_requests(&host)?, [2, 3, 4, 6]);
+    Ok(())
+}
+
+/// The driver has the key file looked after once it has frozen a request, and
+/// doesn't leave that to the next tick.
+#[tokio::test]
+async fn a_frozen_erasure_is_logged_without_waiting_for_a_tick() -> TestResult {
+    let host = Host::new()?;
+    let (gateway, started, _) = host.composed(ResidentPlaceRunnerV1::default())?;
+    let hour = Duration::from_hours(1);
+    let serving = Serving {
+        app: router(state_of(&gateway)),
+        driver: LocalErasureDriverTaskV1::spawn_every(&gateway, started, hour),
+        gateway,
+    };
+    let stopped = {
+        // The status is written at the end of the first look at the key file.
+        host.status_with("New erasure requests: accepted").await?;
+        serving.erase("consented-shared-data").await?;
+        eventually!("no entry was written", !logged_requests(&host)?.is_empty());
+        serving.stop().await
+    };
+    stopped?;
     Ok(())
 }
 

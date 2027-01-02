@@ -6,8 +6,8 @@ use std::sync::Arc;
 use pos_core::fork_authentication::principal_digest_v1;
 use pos_core::{
     local_erasure_id_v1, EntityId, ErasureReferenceV1, ErasureScopeV1, Hash,
-    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentRoleV1, ResidentStartFactsV1, WallTime,
+    ResidentErasureClassV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentRoleV1, ResidentStartFactsV1, ResidentStoredErasureV1, WallTime,
 };
 use pos_crypto::resident::key_file::ResidentDeletionV1;
 use pos_resident_keys::ResidentKeyErrorV1;
@@ -103,14 +103,17 @@ async fn active_person_key(store: &StoreExecutor, person: EntityId) -> Option<Op
 }
 
 /// Whether the key step of this erasure will take a person key with it, and
-/// so write the erasure's log entry.
-fn takes_a_key(rows: &[ResidentKeyRowV1], erasure: ResidentErasureIdentityV1) -> bool {
-    erasure.class == ResidentErasureClassV1::PrivateSubjectData
+/// so write the erasure's log entry. A key that was assigned after the erasure
+/// froze is not one that it covers.
+fn takes_a_key(rows: &[ResidentKeyRowV1], erasure: ResidentStoredErasureV1) -> bool {
+    let identity = erasure.identity;
+    identity.class == ResidentErasureClassV1::PrivateSubjectData
         && rows.iter().any(|row| {
             row.state != ResidentKeyStateV1::Destroyed
+                && erasure.time > Some(row.highest_time_read)
                 && matches!(
                     row.assignment,
-                    ResidentKeyAssignmentV1::PersonData { person, .. } if person == erasure.person
+                    ResidentKeyAssignmentV1::PersonData { person, .. } if person == identity.person
                 )
         })
 }
@@ -231,7 +234,7 @@ impl ResidentKeysV1 {
             .filter(|erasure| {
                 !erasure.logged
                     && !told.contains(&erasure.identity.request)
-                    && !takes_a_key(&facts.keys, erasure.identity)
+                    && !takes_a_key(&facts.keys, **erasure)
             })
             .collect();
         if waiting.is_empty() {

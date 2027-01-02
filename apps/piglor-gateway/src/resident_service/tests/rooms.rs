@@ -1,6 +1,6 @@
 //! The keys of what is said and remembered in a room, and their end.
 
-use pos_core::ResidentGrantRefV1;
+use pos_core::{ResidentGrantRefV1, ResidentRetentionEndV1};
 use pos_crypto::resident::record::SealedResidentRecordV1;
 
 use super::*;
@@ -282,6 +282,86 @@ async fn a_held_subject_is_sealed_nothing() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_gateway_without_resident_keys_seals_nothing() -> TestResult {
+    let gateway = Gateway::new(Box::new(MemoryStore::default()));
+    let unavailable = ResidentRoomKeyErrorV1::Unavailable;
+    let sealed = gateway
+        .seal_resident_record(
+            vec![speech(1)],
+            false,
+            RECORD,
+            Vec::new(),
+            Zeroizing::default(),
+        )
+        .await;
+    assert_eq!(sealed.map(|_| ()), Err(unavailable));
+    let opened = gateway
+        .open_resident_record(entity(1), RECORD, Vec::new(), Vec::new())
+        .await;
+    assert_eq!(opened.map(|_| ()), Err(unavailable));
+    let end = ResidentRoomKeyEndV1::Retention { room: entity(1) };
+    assert_eq!(gateway.end_resident_room_keys(end).await, Err(unavailable));
+    Ok(())
+}
+
+/// Only rows of rooms that wait to be destroyed leave the key file, and none
+/// for a reason that the log can't tell of.
+#[tokio::test]
+async fn only_pending_rows_of_rooms_leave_the_key_file() -> TestResult {
+    let host = Host::new()?;
+    let ids = {
+        let serving = host.serve()?;
+        let person_key = serving.person_key(actor()?).await?;
+        serving.sealed(&[speech(1)], "said", "quokka").await?;
+        let key_id = serving.room_keys(1).await?.remove(0).key_id;
+        serving.stop().await.map(|()| (key_id, person_key))
+    };
+    let (key_id, person_key) = ids?;
+    let (mut bound, source) = host.bound_source()?;
+    let keys = source.hold(&mut bound)?.ok_or("no resident keys")?;
+    let room = in_host_store(&mut bound, |store| store.resident_key(key_id))?.ok_or("no row")?;
+    let person =
+        in_host_store(&mut bound, |store| store.resident_key(person_key))?.ok_or("no row")?;
+    let ending = ResidentDestructionReasonV1::RetentionEnding(entity(1));
+    let pending = |row: ResidentKeyRowV1, reason| ResidentKeyRowV1 {
+        state: ResidentKeyStateV1::DestructionPending,
+        reason: Some(reason),
+        ..row
+    };
+    let destroyed = ResidentKeyRowV1 {
+        state: ResidentKeyStateV1::Destroyed,
+        reason: Some(ending),
+        ..room
+    };
+    let mut facts = facts_of(Vec::new(), Vec::new());
+    facts.retentions = vec![ResidentRetentionEndV1 {
+        room: entity(1),
+        time: WallTime::now(),
+        keys: vec![key_id],
+    }];
+    let status = host.paths().status_file;
+    fs::write(&status, "kept")?;
+    for rows in [vec![destroyed], vec![pending(person, ending)], vec![room]] {
+        facts.keys = rows;
+        assert_eq!(keys.delete_pending_keys(&facts), Vec::<[u8; 16]>::new());
+    }
+    assert_eq!(fs::read_to_string(&status)?, "kept");
+
+    let grant = ResidentGrantRefV1 {
+        timeline: TimelineId::from_ulid(Ulid::from_bytes([1; 16])),
+        event: EventId::from_ulid(Ulid::from_bytes([1; 16])),
+    };
+    let ended = ResidentDestructionReasonV1::GrantEnding(grant);
+    facts.keys = vec![pending(room, ended)];
+    assert_eq!(keys.delete_pending_keys(&facts), Vec::<[u8; 16]>::new());
+    assert!(host.holds(key_id)?);
+    facts.keys = vec![pending(room, ending)];
+    assert_eq!(keys.delete_pending_keys(&facts), [key_id]);
+    assert!(!host.holds(key_id)?);
+    Ok(())
+}
+
 /// The end of a room's retention deletes its keys under one log entry, and no
 /// key is given to it again.
 #[tokio::test]
@@ -361,10 +441,15 @@ async fn an_erasure_takes_the_named_keys_of_its_subject() -> TestResult {
         let rooms: Vec<[u8; 16]> = rooms.iter().map(|row| row.key_id).collect();
         let take = |keys| ResidentRoomKeyEndV1::Erasure { request, keys };
 
+        // A key that the erasure doesn't cover is refused, and doesn't keep
+        // the one it does.
+        let both = rooms.iter().chain(&theirs).copied().collect();
         assert_eq!(
-            serving.gateway.end_resident_room_keys(take(rooms)).await,
+            serving.gateway.end_resident_room_keys(take(both)).await,
             Err(ResidentRoomKeyErrorV1::Refused)
         );
+        assert!(host.holds(rooms[0])?);
+        assert!(!host.holds(theirs[0])?);
         serving
             .gateway
             .end_resident_room_keys(take(theirs.clone()))

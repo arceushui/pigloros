@@ -179,6 +179,11 @@ impl ResidentKeysV1 {
         }
     }
 
+    /// Look after the key file now.
+    pub(crate) fn nudge(&self) {
+        self.wake.notify_one();
+    }
+
     fn lock(&self) -> MutexGuard<'_, RunningV1> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -319,17 +324,17 @@ impl RunningV1 {
     ) -> bool {
         match self.holder.destroy(deletion, time, now) {
             Ok(note) => {
-                key_ids.iter().for_each(|key_id| {
+                for key_id in key_ids {
                     self.refused.remove(key_id);
-                });
+                }
                 self.notes.extend(note);
                 true
             }
             Err(error) => {
                 let why = removal_error(error);
-                key_ids
-                    .iter()
-                    .for_each(|key_id| self.refuse(*key_id, time, why));
+                for key_id in key_ids {
+                    self.refuse(*key_id, time, why);
+                }
                 false
             }
         }
