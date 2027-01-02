@@ -393,11 +393,12 @@ async fn authoring_router_bootstrap_session_guard_and_local_draft() -> TestResul
     ));
     let app = authoring_router(state);
 
-    // Guard: Cookie, cross-site Sec-Fetch-Site, and non-loopback Origin are refused (403).
+    // Guard: Cookie, cross-site Sec-Fetch-Site, non-loopback Origin, and non-loopback Host are refused (403).
     for (hdr, val) in [
         ("cookie", "a=b"),
         ("sec-fetch-site", "cross-site"),
         ("origin", "https://evil.example"),
+        ("host", "evil.example:8080"),
     ] {
         let req = Request::builder()
             .method(Method::GET)
@@ -647,14 +648,101 @@ async fn hosted_disconnect_keeps_reservation_and_triggers_429() -> TestResult {
 }
 
 #[test]
-fn cli_serve_rejects_missing_or_invalid_flags() {
+fn cli_serve_and_web_reject_missing_or_invalid_flags() {
     for bad in [
         vec!["serve"],
         vec!["serve", "--unknown"],
         vec!["serve", "--gateway", "not-an-addr"],
         vec!["serve", "--gateway", "127.0.0.1:8080", "--port", "bad"],
+        vec![
+            "serve",
+            "--gateway",
+            "127.0.0.1:8080",
+            "--actor",
+            "not-a-ulid",
+            "--config",
+            "c.toml",
+            "--ledger-dir",
+            "/tmp",
+        ],
     ] {
         let args: Vec<String> = bad.into_iter().map(str::to_owned).collect();
         assert!(handle_cli(&args).is_err());
     }
+    let bad_web: Vec<String> = ["deploy/web/client", "--authoring-helper", "8.8.8.8:9090"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(crate::web::handle_web(&bad_web).is_err());
+}
+
+#[tokio::test]
+async fn pre_call_gates_reject_bad_actor_missing_governance_and_missing_consent() -> TestResult {
+    let dir = private_dir()?;
+    let draft_bytes = valid_nl_draft_bytes()?;
+
+    // Missing governance_record_id fails closed BEFORE calling transport or burning spend.
+    let (session_ok, mut ctx_no_gov) = sample_gateway_bodies("local", "denied")?;
+    ctx_no_gov["governance_record_id"] = JsonValue::Null;
+    let gw_no_gov = Router::new()
+        .route(
+            "/v1/session",
+            get(move || {
+                let s = session_ok.clone();
+                async move { (StatusCode::OK, s.to_string()).into_response() }
+            }),
+        )
+        .route(
+            "/v1/authoring-context",
+            get(move || {
+                let c = ctx_no_gov.clone();
+                async move { (StatusCode::OK, c.to_string()).into_response() }
+            }),
+        );
+    let l1 = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let a1 = l1.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(l1, gw_no_gov).await;
+    });
+    let t1 = MockTransport::ok(draft_bytes.clone(), Some(10), Some(10));
+    let app1 = authoring_router(Arc::new(AuthoringServerState::new(
+        SAMPLE_ACTOR.to_owned(),
+        hosted_secrets(100_000)?,
+        ReadOnlyGatewayClient::new(a1)?,
+        SpendLedger::new(dir.path()),
+        t1.clone(),
+        Arc::new(FixedClock("2027-01-02")),
+        "b1".to_owned(),
+        "h1".to_owned(),
+    )));
+
+    // Invalid actor ULID rejected 400 before calling Gateway or transport.
+    let bad_actor = Request::builder()
+        .method(Method::POST)
+        .uri("/authoring/draft")
+        .header("x-piglor-helper-token", "h1")
+        .body(Body::from(
+            json!({ "user_text": "hello", "actor_entity_id": "bad-ulid" }).to_string(),
+        ))?;
+    let (status, body) = send_router(&app1, bad_actor).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], json!("invalid-input"));
+
+    let no_gov_req = Request::builder()
+        .method(Method::POST)
+        .uri("/authoring/draft")
+        .header("x-piglor-helper-token", "h1")
+        .body(Body::from(
+            json!({
+                "user_text": "hello",
+                "actor_entity_id": SAMPLE_ACTOR,
+                "hosted_disclosure_ack": valid_ack()
+            })
+            .to_string(),
+        ))?;
+    let (status, body) = send_router(&app1, no_gov_req).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], json!("missing-governance-record"));
+    assert_eq!(t1.call_count(), 0);
+    Ok(())
 }

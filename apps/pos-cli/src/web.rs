@@ -124,19 +124,16 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
                     listeners.port()
                 );
                 let gateway = proxy::Gateway::new(gateway, ANSWER_TIMEOUT);
-                let own_routes = match authoring_helper {
-                    Some(addr) => {
-                        let helper = Arc::new(proxy::Gateway::new(addr, ANSWER_TIMEOUT));
-                        Router::new().route(
-                            "/authoring/{*rest}",
-                            axum::routing::any(move |request: Request| {
-                                let helper = Arc::clone(&helper);
-                                async move { helper.forward(request).await }
-                            }),
-                        )
-                    }
-                    None => Router::new(),
-                };
+                let own_routes = authoring_helper.map_or_else(Router::new, |addr| {
+                    let helper = Arc::new(proxy::Gateway::new(addr, ANSWER_TIMEOUT));
+                    Router::new().route(
+                        "/authoring/{*rest}",
+                        axum::routing::any(move |request: Request| {
+                            let helper = Arc::clone(&helper);
+                            async move { helper.forward(request).await }
+                        }),
+                    )
+                });
                 let app = server::site_router(own_routes, listeners.port(), client, gateway);
                 listeners.serve(app).await
             })

@@ -14,7 +14,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use serde_json::Value as JsonValue;
+use serde_json::{json, Value as JsonValue};
 use tokio::time::timeout;
 
 use crate::starter_worlds::bind::GatewayBindingContext;
@@ -29,7 +29,30 @@ const GATEWAY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct AuthenticatedGatewaySnapshot {
     pub(crate) gateway_mode: String,
     pub(crate) gateway_network: String,
+    pub(crate) governance_record_id: Option<String>,
+    pub(crate) granted_consents: Vec<String>,
+    pub(crate) admitted_plugins: Vec<(String, String)>,
+    pub(crate) world_bodies: Vec<String>,
     pub(crate) binding_context: GatewayBindingContext,
+}
+
+impl AuthenticatedGatewaySnapshot {
+    /// Deterministic JSON summary of host authoring context included in the
+    /// outbound model prompt (and counted in pre-call spend estimation).
+    pub(crate) fn authoring_context_summary(&self) -> String {
+        let plugins: Vec<JsonValue> = self
+            .admitted_plugins
+            .iter()
+            .map(|(plugin_id, version)| json!({ "plugin_id": plugin_id, "version": version }))
+            .collect();
+        json!({
+            "governance_record_id": self.governance_record_id,
+            "granted_consents": self.granted_consents,
+            "admitted_plugins": plugins,
+            "world_bodies": self.world_bodies,
+        })
+        .to_string()
+    }
 }
 
 /// Read-only loopback Gateway client used by `pos authoring-helper serve`.
@@ -79,6 +102,12 @@ impl ReadOnlyGatewayClient {
                 format!("failed to parse /v1/session JSON: {error}"),
             )
         })?;
+        let context_value: JsonValue = serde_json::from_slice(&context_bytes).map_err(|error| {
+            AuthoringError::new(
+                "gateway-invalid-response",
+                format!("failed to parse /v1/authoring-context JSON: {error}"),
+            )
+        })?;
         let mode_profile = session_value
             .get("mode_profile")
             .and_then(JsonValue::as_object)
@@ -113,15 +142,52 @@ impl ReadOnlyGatewayClient {
             GatewayBindingContext::from_gateway_json(&session_bytes, &context_bytes)
                 .map_err(|error| AuthoringError::new(error.code(), error.detail()))?;
 
+        let governance_record_id = context_value
+            .get("governance_record_id")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        let granted_consents = session_value
+            .get("consents")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.get("state").and_then(JsonValue::as_str) == Some("granted"))
+            .filter_map(|entry| entry.get("consent_ref").and_then(JsonValue::as_str))
+            .map(str::to_owned)
+            .collect();
+        let admitted_plugins = context_value
+            .get("admitted_plugins")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let id = entry.get("plugin_id").and_then(JsonValue::as_str)?;
+                let ver = entry.get("version").and_then(JsonValue::as_str)?;
+                Some((id.to_owned(), ver.to_owned()))
+            })
+            .collect();
+        let world_bodies = context_value
+            .get("world_bodies")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(JsonValue::as_str)
+            .map(str::to_owned)
+            .collect();
+
         Ok(AuthenticatedGatewaySnapshot {
             gateway_mode,
             gateway_network,
+            governance_record_id,
+            granted_consents,
+            admitted_plugins,
+            world_bodies,
             binding_context,
         })
     }
 
     async fn get_json(&self, path: &str, actor_entity_id: &str) -> Result<Vec<u8>, AuthoringError> {
-        let host = format!("{}", self.address);
+        let host = self.address.to_string();
         let uri: Uri = format!("http://{host}{path}").parse().map_err(|error| {
             AuthoringError::new(
                 "invalid-gateway-address",

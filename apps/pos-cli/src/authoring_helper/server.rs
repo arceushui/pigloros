@@ -84,7 +84,7 @@ pub(crate) fn unix_days_to_iso_date(days_since_epoch: u64) -> String {
 pub(crate) fn generate_token_hex64() -> Result<String, AuthoringError> {
     #[cfg(unix)]
     {
-        use std::io::Read as _;
+        use std::{fmt::Write as _, io::Read as _};
         let mut bytes = [0_u8; 32];
         let mut file = std::fs::File::open("/dev/urandom").map_err(|error| {
             AuthoringError::new("rng-unavailable", format!("failed to open CSPRNG: {error}"))
@@ -92,7 +92,11 @@ pub(crate) fn generate_token_hex64() -> Result<String, AuthoringError> {
         file.read_exact(&mut bytes).map_err(|error| {
             AuthoringError::new("rng-unavailable", format!("failed to read CSPRNG: {error}"))
         })?;
-        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+        let mut hex = String::with_capacity(64);
+        for byte in bytes {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Ok(hex)
     }
     #[cfg(not(unix))]
     {
@@ -207,7 +211,7 @@ pub(crate) struct AuthoringServerState {
 }
 
 impl AuthoringServerState {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         actor_entity_id: String,
         secrets: ProviderSecrets,
         gateway: ReadOnlyGatewayClient,
@@ -264,16 +268,29 @@ impl AuthoringServerState {
 pub(crate) fn authoring_router(state: Arc<AuthoringServerState>) -> Router {
     Router::new()
         .route("/authoring/bootstrap", post(handle_bootstrap))
-        .route("/authoring/session", get(handle_session))
+        .route(
+            "/authoring/session",
+            get(|state, headers| std::future::ready(handle_session(state, headers))),
+        )
         .route("/authoring/draft", post(handle_draft))
         .with_state(state)
         .layer(middleware::from_fn(origin_and_cookie_guard))
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    let Some(authority) = origin.strip_prefix("http://") else {
-        return false;
-    };
+/// Validate canonical 26-character uppercase Crockford Base32 ULID syntax.
+pub(crate) fn is_canonical_ulid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 26
+        && matches!(bytes[0], b'0'..=b'7')
+        && bytes[1..].iter().all(|b| {
+            matches!(
+                b,
+                b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z'
+            )
+        })
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
     if authority.contains('/') || authority.contains('@') {
         return false;
     }
@@ -283,17 +300,32 @@ fn is_loopback_origin(origin: &str) -> bool {
                 .strip_prefix(':')
                 .is_some_and(|port| port.parse::<u16>().is_ok());
     }
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
+    let (host, port) = authority
+        .split_once(':')
+        .map_or((authority, None), |(h, p)| (h, Some(p)));
     matches!(host, "localhost" | "127.0.0.1") && port.is_none_or(|p| p.parse::<u16>().is_ok())
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    origin
+        .strip_prefix("http://")
+        .is_some_and(is_loopback_authority)
 }
 
 async fn origin_and_cookie_guard(request: Request, next: Next) -> Response {
     let headers = request.headers();
     let refused = if headers.contains_key(header::COOKIE) {
         Some("cookie authentication is prohibited on authoring routes")
+    } else if headers.get_all(header::HOST).iter().count() != 1
+        || headers.get_all(header::ORIGIN).iter().count() > 1
+        || headers.get_all("sec-fetch-site").iter().count() > 1
+    {
+        Some("missing or duplicate Host/Origin/Sec-Fetch-Site header")
+    } else if headers
+        .get(header::HOST)
+        .is_none_or(|v| !is_loopback_authority(v.to_str().unwrap_or_default()))
+    {
+        Some("Host must be a loopback authority")
     } else if headers
         .get("sec-fetch-site")
         .is_some_and(|v| v.to_str().unwrap_or_default() != "same-origin")
@@ -348,31 +380,32 @@ async fn handle_bootstrap(State(state): State<Arc<AuthoringServerState>>, body: 
         Ok(token) => token,
         Err(error) => return error_response(&error),
     };
-    let Ok(mut store) = state.tokens.lock() else {
-        return error_response(&AuthoringError::new(
-            "internal-safe-failure",
-            "token store lock poisoned",
-        ));
+    let redeemed = {
+        let Ok(mut store) = state.tokens.lock() else {
+            return error_response(&AuthoringError::new(
+                "internal-safe-failure",
+                "token store lock poisoned",
+            ));
+        };
+        let matched = store.bootstrap_code.as_ref().is_some_and(|expected| {
+            constant_time_eq(expected.as_bytes(), req.bootstrap_code.as_bytes())
+        });
+        if matched {
+            store.bootstrap_code = None;
+            store.browser_tokens.insert(new_token.clone());
+        }
+        matched
     };
-    let matched = store.bootstrap_code.as_ref().is_some_and(|expected| {
-        constant_time_eq(expected.as_bytes(), req.bootstrap_code.as_bytes())
-    });
-    if !matched {
+    if !redeemed {
         return error_response(&AuthoringError::new(
             "unauthenticated",
             "invalid or already-used bootstrap_code",
         ));
     }
-    store.bootstrap_code = None;
-    store.browser_tokens.insert(new_token.clone());
-    drop(store);
     json_ok(&json!({ "browser_token": new_token }))
 }
 
-async fn handle_session(
-    State(state): State<Arc<AuthoringServerState>>,
-    headers: HeaderMap,
-) -> Response {
+fn handle_session(State(state): State<Arc<AuthoringServerState>>, headers: HeaderMap) -> Response {
     if !state.is_authenticated(&headers) {
         return error_response(&AuthoringError::new(
             "unauthenticated",
@@ -447,15 +480,82 @@ async fn handle_draft(
     }
 }
 
+async fn run_hosted_completion(
+    state: &AuthoringServerState,
+    cfg: &super::config::HostedHttpConfig,
+    snapshot: &super::gateway_client::AuthenticatedGatewaySnapshot,
+    ack: Option<&HostedDisclosureAck>,
+    user_prompt: String,
+) -> Result<super::transport::CompletionResponse, AuthoringError> {
+    check_hosted_policy(cfg, &snapshot.gateway_mode, &snapshot.gateway_network, ack)?;
+    if !state.transport.supports_hosted() {
+        return Err(AuthoringError::new(
+            "provider-unavailable",
+            "hosted HTTPS completion transport is not configured in this build",
+        ));
+    }
+    let comp_req = CompletionRequest {
+        system_prompt: SYSTEM_PROMPT.to_owned(),
+        user_prompt,
+        model_id: cfg.model_id.clone(),
+        max_output_tokens: cfg.max_output_tokens,
+    };
+    let worst_case = SpendLedger::worst_case_cost_usd_micros(
+        comp_req.serialized_body().len(),
+        cfg.max_output_tokens,
+        cfg.input_price_usd_micros_per_million_tokens,
+        cfg.output_price_usd_micros_per_million_tokens,
+    )?;
+    let today = state.clock.today_utc();
+    let reservation = state
+        .ledger
+        .reserve(&today, worst_case, cfg.daily_spend_cap_usd_micros)?;
+    // If completion fails or client disconnects, the worst-case reservation stays durable.
+    let resp = state
+        .transport
+        .complete(CompletionTarget::HostedHttp(cfg), &comp_req)
+        .await?;
+    if let (Some(in_tok), Some(out_tok)) = (resp.input_tokens, resp.output_tokens) {
+        let actual = SpendLedger::worst_case_cost_usd_micros(
+            usize::try_from(in_tok).unwrap_or(usize::MAX),
+            u32::try_from(out_tok).unwrap_or(u32::MAX),
+            cfg.input_price_usd_micros_per_million_tokens,
+            cfg.output_price_usd_micros_per_million_tokens,
+        )?;
+        let _ = state.ledger.reconcile(&reservation, actual)?;
+    }
+    Ok(resp)
+}
+
 async fn run_draft_pipeline(
     state: &AuthoringServerState,
     req: &DraftRequest,
 ) -> Result<JsonValue, AuthoringError> {
+    if !is_canonical_ulid(&req.actor_entity_id) {
+        return Err(AuthoringError::new(
+            "invalid-input",
+            "actor_entity_id must be a canonical uppercase ULID",
+        ));
+    }
     let sanitized = sanitize_user_bytes(req.user_text.as_bytes(), req.strict_no_urls)?;
     let snapshot = state.gateway.fetch_snapshot(&req.actor_entity_id).await?;
+    if snapshot.governance_record_id.is_none() {
+        return Err(AuthoringError::new(
+            "missing-governance-record",
+            "host AuthoringContext has no governance_record_id",
+        ));
+    }
+    if snapshot.granted_consents.is_empty() {
+        return Err(AuthoringError::new(
+            "missing-consent",
+            "Session has zero active granted consents",
+        ));
+    }
     let user_prompt = format!(
-        "Actor: {}\nUser request:\n{}",
-        req.actor_entity_id, sanitized.text
+        "Actor: {}\nAuthoringContext: {}\nUser request:\n{}",
+        req.actor_entity_id,
+        snapshot.authoring_context_summary(),
+        sanitized.text
     );
     let completion = match &state.secrets.active_provider {
         ActiveProvider::None => {
@@ -477,45 +577,14 @@ async fn run_draft_pipeline(
                 .await?
         }
         ActiveProvider::HostedHttp(cfg) => {
-            check_hosted_policy(
+            run_hosted_completion(
+                state,
                 cfg,
-                &snapshot.gateway_mode,
-                &snapshot.gateway_network,
+                &snapshot,
                 req.hosted_disclosure_ack.as_ref(),
-            )?;
-            let comp_req = CompletionRequest {
-                system_prompt: SYSTEM_PROMPT.to_owned(),
                 user_prompt,
-                model_id: cfg.model_id.clone(),
-                max_output_tokens: cfg.max_output_tokens,
-            };
-            let serialized_bytes = comp_req.serialized_body().len();
-            let worst_case = SpendLedger::worst_case_cost_usd_micros(
-                serialized_bytes,
-                cfg.max_output_tokens,
-                cfg.input_price_usd_micros_per_million_tokens,
-                cfg.output_price_usd_micros_per_million_tokens,
-            )?;
-            let today = state.clock.today_utc();
-            let reservation =
-                state
-                    .ledger
-                    .reserve(&today, worst_case, cfg.daily_spend_cap_usd_micros)?;
-            // If completion fails or client disconnects, the worst-case reservation stays durable.
-            let resp = state
-                .transport
-                .complete(CompletionTarget::HostedHttp(cfg), &comp_req)
-                .await?;
-            if let (Some(in_tok), Some(out_tok)) = (resp.input_tokens, resp.output_tokens) {
-                let actual = SpendLedger::worst_case_cost_usd_micros(
-                    usize::try_from(in_tok).unwrap_or(usize::MAX),
-                    u32::try_from(out_tok).unwrap_or(u32::MAX),
-                    cfg.input_price_usd_micros_per_million_tokens,
-                    cfg.output_price_usd_micros_per_million_tokens,
-                )?;
-                let _ = state.ledger.reconcile(&reservation, actual)?;
-            }
-            resp
+            )
+            .await?
         }
     };
     parse_and_validate_nl_draft(

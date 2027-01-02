@@ -1,4 +1,4 @@
-//! Offline CLI subcommands for `pos authoring-helper`.
+//! CLI subcommands for `pos authoring-helper`.
 
 use std::{
     error::Error,
@@ -362,6 +362,13 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs<'_>, Box<dyn Error>> {
     else {
         return Err(USAGE.into());
     };
+    if !super::server::is_canonical_ulid(actor) {
+        return Err(AuthoringError::new(
+            "invalid-input",
+            "actor must be a canonical uppercase ULID",
+        )
+        .into());
+    }
     Ok(ServeArgs {
         gateway,
         actor,

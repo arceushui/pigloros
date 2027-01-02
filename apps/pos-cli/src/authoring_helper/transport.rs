@@ -14,7 +14,7 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use serde_json::{json, Value as JsonValue};
-use tokio::time::timeout;
+use tokio::time::{timeout_at, Instant};
 
 use super::{
     config::{HostedHttpConfig, LocalHttpConfig},
@@ -72,6 +72,10 @@ pub(crate) type CompletionFuture<'a> =
 /// Abstract completion transport so tests can exercise hosted policy,
 /// spend-ledger reservation/reconciliation, timeouts, and disconnects in-process.
 pub(crate) trait CompletionTransport: Send + Sync {
+    fn supports_hosted(&self) -> bool {
+        true
+    }
+
     fn complete<'a>(
         &'a self,
         target: CompletionTarget<'a>,
@@ -120,7 +124,8 @@ impl LoopbackCompletionTransport {
                     format!("failed to construct completion request: {error}"),
                 )
             })?;
-        let response = timeout(COMPLETION_TIMEOUT, self.client.request(http_req))
+        let deadline = Instant::now() + COMPLETION_TIMEOUT;
+        let response = timeout_at(deadline, self.client.request(http_req))
             .await
             .map_err(|_| {
                 AuthoringError::new(
@@ -149,8 +154,8 @@ impl LoopbackCompletionTransport {
         }
         // Allow small JSON envelope overhead around the 128 KiB model output cap.
         let envelope_cap = MAX_MODEL_OUTPUT_BYTES.saturating_add(16_384);
-        let bytes = timeout(
-            COMPLETION_TIMEOUT,
+        let bytes = timeout_at(
+            deadline,
             to_bytes(Body::new(response.into_body()), envelope_cap),
         )
         .await
@@ -171,6 +176,10 @@ impl LoopbackCompletionTransport {
 }
 
 impl CompletionTransport for LoopbackCompletionTransport {
+    fn supports_hosted(&self) -> bool {
+        false
+    }
+
     fn complete<'a>(
         &'a self,
         target: CompletionTarget<'a>,
