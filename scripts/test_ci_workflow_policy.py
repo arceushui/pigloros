@@ -1915,7 +1915,7 @@ def assert_codeql_preparation_contract(workflow: dict) -> None:
          "with": {"toolchain": "1.97.1"}},
         {"uses": "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
          "with": {"languages": "rust", "build-mode": "none"}},
-        {"uses": "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
+        {"uses": "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
          "with": {"category": "/language:rust"}},
     ]:
         raise AssertionError("retain the unchanged full CodeQL initialization and analysis")
