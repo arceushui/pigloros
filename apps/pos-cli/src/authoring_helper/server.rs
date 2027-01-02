@@ -184,7 +184,7 @@ pub(crate) fn write_private_token_file(path: &Path, token: &str) -> Result<(), A
     }
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -296,7 +296,7 @@ pub(crate) fn is_canonical_ulid(value: &str) -> bool {
         })
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
+pub(super) fn is_loopback_authority(authority: &str) -> bool {
     if authority.contains('/') || authority.contains('@') {
         return false;
     }
@@ -609,7 +609,7 @@ fn json_ok(value: &JsonValue) -> Response {
         .into_response()
 }
 
-fn status_for_error(code: &str) -> (StatusCode, bool) {
+pub(super) fn status_for_error(code: &str) -> (StatusCode, bool) {
     match code {
         "unauthenticated" => (StatusCode::UNAUTHORIZED, false),
         "unauthorized"

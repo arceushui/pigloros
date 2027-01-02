@@ -92,6 +92,32 @@ fn setup_files(args: &[String]) -> Result<(), Box<dyn Error>> {
     setup::write_setup_files(&client.manifest, Path::new(directory))
 }
 
+pub(crate) fn parse_authoring_helper_addr(
+    raw: Option<&String>,
+) -> Result<Option<SocketAddr>, Box<dyn Error>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let addr: SocketAddr = raw.parse()?;
+    if !addr.ip().is_loopback() {
+        return Err("--authoring-helper takes a loopback address".into());
+    }
+    Ok(Some(addr))
+}
+
+pub(crate) fn authoring_proxy_routes(authoring_helper: Option<SocketAddr>) -> Router {
+    authoring_helper.map_or_else(Router::new, |addr| {
+        let helper = Arc::new(proxy::Gateway::new(addr, ANSWER_TIMEOUT));
+        Router::new().route(
+            "/authoring/{*rest}",
+            axum::routing::any(move |request: Request| {
+                let helper = Arc::clone(&helper);
+                async move { helper.forward(request).await }
+            }),
+        )
+    })
+}
+
 fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
     let (folder, flags) = folder_and_flags(args, &["--port", "--gateway", "--authoring-helper"])?;
     let port = flags
@@ -101,16 +127,7 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
     if !gateway.ip().is_loopback() {
         return Err("--gateway takes a loopback address".into());
     }
-    let authoring_helper: Option<SocketAddr> = match flags.get("--authoring-helper") {
-        Some(raw) => {
-            let addr: SocketAddr = raw.parse()?;
-            if !addr.ip().is_loopback() {
-                return Err("--authoring-helper takes a loopback address".into());
-            }
-            Some(addr)
-        }
-        None => None,
-    };
+    let authoring_helper = parse_authoring_helper_addr(flags.get("--authoring-helper"))?;
     let client = ClientFolder::load(folder)?;
     describe(&client);
     tokio::runtime::Builder::new_multi_thread()
@@ -124,16 +141,7 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
                     listeners.port()
                 );
                 let gateway = proxy::Gateway::new(gateway, ANSWER_TIMEOUT);
-                let own_routes = authoring_helper.map_or_else(Router::new, |addr| {
-                    let helper = Arc::new(proxy::Gateway::new(addr, ANSWER_TIMEOUT));
-                    Router::new().route(
-                        "/authoring/{*rest}",
-                        axum::routing::any(move |request: Request| {
-                            let helper = Arc::clone(&helper);
-                            async move { helper.forward(request).await }
-                        }),
-                    )
-                });
+                let own_routes = authoring_proxy_routes(authoring_helper);
                 let app = server::site_router(own_routes, listeners.port(), client, gateway);
                 listeners.serve(app).await
             })

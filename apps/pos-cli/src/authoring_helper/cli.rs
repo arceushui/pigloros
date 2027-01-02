@@ -379,7 +379,9 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs<'_>, Box<dyn Error>> {
     })
 }
 
-fn cmd_serve(args: &[String]) -> Result<(), Box<dyn Error>> {
+pub(super) fn build_serve_router(
+    args: &[String],
+) -> Result<(axum::Router, u16, String), Box<dyn Error>> {
     let parsed = parse_serve_args(args)?;
     let secrets = load_provider_secrets(Path::new(parsed.config_path))?;
     let gateway = ReadOnlyGatewayClient::new(parsed.gateway)?;
@@ -398,14 +400,17 @@ fn cmd_serve(args: &[String]) -> Result<(), Box<dyn Error>> {
         bootstrap_code.clone(),
         helper_token,
     ));
-    let app = authoring_router(state);
+    Ok((authoring_router(state), parsed.port, bootstrap_code))
+}
+
+fn cmd_serve(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let (app, port, bootstrap_code) = build_serve_router(args)?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .and_then(|runtime| {
             runtime.block_on(async {
-                let listener =
-                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, parsed.port)).await?;
+                let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
                 let bound = listener.local_addr()?;
                 output_stdout!("listening on http://{bound}");
                 output_stdout!("bootstrap_code {bootstrap_code}");
